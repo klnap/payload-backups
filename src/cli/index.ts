@@ -32,9 +32,11 @@ import {
   unpinSnapshot,
   verifySnapshot,
 } from "../core/snapshots.js";
+import { applyReconcile, hasWork, needsOperator, planReconcile } from "../core/reconcile.js";
 import { assertNamespace } from "../core/storage.js";
 import { runDoctor } from "../doctor/doctor.js";
 import { createFilesystemStorage } from "../storage/filesystem.js";
+import { describeActions, renderReconcile } from "./reconcile-report.js";
 import { confirmAction, isInteractive, UsageError } from "./prompt.js";
 
 const USAGE = `Usage: payload-backups <command> [options]
@@ -50,6 +52,8 @@ Commands:
                               among the 3 newest completed snapshots)
   prune [--dry-run]           Apply the retention policy (or only show the plan)
   cleanup [--dry-run]         Abort expired reservations and remove orphaned uploads (or only show the plan)
+  reconcile [--dry-run]       Classify unresolved storage obligations, then resolve the provably safe ones
+                              (exit 1 when an operator must intervene; the plan prints each procedure)
   restore <id>                Restore into an empty target database (confirm by typing its name)
   doctor                      Read-only health checks
   init cloudflare [--name <name>] [--dir <dir>] [--overwrite]
@@ -314,6 +318,39 @@ const commandCleanup = async (ctx: SnapshotContext): Promise<number> => {
   return 0;
 };
 
+/**
+ * Previews, then applies, the reconciliation plan. Nothing changes without a confirmation: `--yes`, or a terminal
+ * answer. Refusals (a live lease, insufficient headroom, no confirmation) exit 2 before any write. Exit 1 means an
+ * item still needs an operator after the run, and its procedure is printed.
+ */
+const commandReconcile = async (ctx: SnapshotContext): Promise<number> => {
+  const plan = await planReconcile(ctx, { verify: true });
+  if (values["dry-run"]) {
+    emit(plan, `${renderReconcile(plan, "Dry run: nothing changed.")}\n${describeActions(plan)}`);
+    return 0;
+  }
+  if (hasWork(plan)) {
+    if (plan.refusal) throw new UsageError(`${plan.refusal}. Nothing changed.`);
+    if (!values.yes && !isInteractive()) {
+      throw new UsageError(
+        "Reconcile changes storage and needs confirmation: run in a terminal, pass --yes to apply, or pass --dry-run to preview. Nothing changed.",
+      );
+    }
+    say(`${renderReconcile(plan, "Plan:")}\n${describeActions(plan)}`);
+    await confirmAction({
+      yes: values.yes,
+      question: "Apply this reconciliation? Type y to confirm [y/N]: ",
+    });
+    await applyReconcile(ctx, plan);
+  }
+  const after = await planReconcile(ctx, { verify: true });
+  emit(
+    { applied: hasWork(plan), plan: after },
+    renderReconcile(after, hasWork(plan) ? "After reconciliation:" : "Nothing to reconcile."),
+  );
+  return needsOperator(after) ? 1 : 0;
+};
+
 /** Refusals are usage errors (exit 2). Failures such as incomplete deletes keep exit 1. */
 const refusedAsUsage = async <T>(work: () => Promise<T>): Promise<T> => {
   try {
@@ -491,6 +528,8 @@ const main = async (): Promise<number> => {
       return commandPrune(contextFromOptions());
     case "cleanup":
       return commandCleanup(contextFromOptions());
+    case "reconcile":
+      return commandReconcile(contextFromOptions());
     case "pin":
     case "unpin": {
       const id = positional(1, "id");
