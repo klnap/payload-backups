@@ -12,7 +12,10 @@
  *   this package and must document a bounded upload window instead.
  * - An outcome that the client did not receive (timeout, lost response) is ambiguous. The caller
  *   must not conclude that the write failed from a missing object. Publication is decided only by
- *   the coordination ledger.
+ *   the newest coordination state version, read back after the ambiguous write.
+ * - A create (`overwrite: false`) whose request was abandoned must not become visible later. Otherwise
+ *   a read-back that concluded "not applied" could be contradicted after the fact. Adapters that cannot
+ *   guarantee this must say so in their documentation and must not be used for coordination state.
  * - `list` returns every key under the prefix, with no reliance on ordering.
  */
 

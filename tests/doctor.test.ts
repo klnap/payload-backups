@@ -42,7 +42,7 @@ describe("doctor checks", () => {
   });
 
   test("capacity warns at 80% and fails above the budget", async () => {
-    // Physical bytes count even before any ledger exists, so a bare object sets the usage.
+    // Physical bytes count even before any coordination state exists, so a bare object sets the usage.
     const key = join(
       root,
       NAMESPACE,
