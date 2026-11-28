@@ -22,6 +22,7 @@ Connection strings are never printed. Restore prints only `host:port/database`.
 | `pin <id>` / `unpin <id>`                                     | none                                                                                                        | runs                                              | Pinned snapshots are never pruned.                                                                                                                                                                                                                                                                                                                                   |
 | `prune [--dry-run]`                                           | `y` prompt, default No; shows the plan first                                                                | exit 2 unless `--yes`                             | `--dry-run` prints the plan and reclaimable bytes only. Nothing to prune runs without a prompt.                                                                                                                                                                                                                                                                      |
 | `cleanup [--dry-run]`                                         | `y` prompt, default No; shows the plan first                                                                | exit 2 unless `--yes`                             | Aborts reservations whose upload window and skew margin have passed, and removes orphaned uploads older than 24 hours. Committed snapshots are never touched. `--dry-run` prints the plan only: `{ abort, remove }` with `--json`, otherwise a text list. Runs under the namespace lease, like `prune`. Each backup also runs this cleanup before it reserves space. |
+| `reconcile [--dry-run]`                                       | `y` prompt, default No; shows the plan first                                                                | exit 2 unless `--yes` or `--dry-run`              | Classifies unresolved storage obligations per namespace and applies the safe ones. Exit 1 when an operator must intervene; see [Reconcile](#reconcile).                                                                                                                                                                                                              |
 | `delete <id>`                                                 | `y` prompt, default No; shows id, namespace, creation date, size, pinned state, and that it is irreversible | exit 2 unless `--yes`                             | Deletes one committed snapshot. Refused with exit 2 when the snapshot is pinned (unpin first), is one of the 3 newest completed snapshots, is not committed, or does not exist. These refusals hold with `--yes`. An interrupted delete leaves the snapshot unlisted; running `delete <id>` again removes the leftover objects.                                      |
 | `restore <id>`                                                | type the exact target database name                                                                         | exit 2 unless `--yes --confirm-target <database>` | Reads `PAYLOAD_BACKUPS_TARGET_URL`. Shows the source snapshot, target, verification result, and whether the target is empty. Refuses a target that has user tables. Encrypted snapshots need `--identity <file>` or `--identity-env <name>`.                                                                                                                         |
 | `doctor`                                                      | none (read-only)                                                                                            | runs                                              | Exit 1 when any check fails.                                                                                                                                                                                                                                                                                                                                         |
@@ -47,10 +48,61 @@ from the source or from the environment of the Payload application.
 | `snapshot:latest`                              | newest committed snapshot is under 26 hours old | no committed snapshot, or older than 26 hours | -                                         |
 | `capacity`                                     | under 80% of `--max-bytes`, or no budget set    | 80% or more                                   | above `--max-bytes`                       |
 | `lease`                                        | no holder                                       | a holder currently owns the namespace lease   | -                                         |
+| `reconcile`                                    | no unresolved obligations                       | unresolved obligations, counted per category  | an item needs an operator                 |
 | `tool:pg_dump`, `tool:pg_restore`, `tool:psql` | version reported                                | -                                             | not on PATH, or no version                |
 | `schedule`                                     | UTC note                                        | -                                             | -                                         |
 
 Each warn or fail carries one remediation sentence. Doctor never writes storage and never connects
-to a database.
+to a database. The `reconcile` check reads each landed artifact to verify it; it writes nothing.
+
+## Reconcile
+
+`payload-backups reconcile` resolves unresolved physical storage obligations for one namespace. It
+classifies every obligation first, then applies only what the coordination protocol proves safe.
+
+```sh
+payload-backups reconcile --dry-run --storage-dir ./backups --namespace acme/production
+payload-backups reconcile --storage-dir ./backups --namespace acme/production
+```
+
+It reports these categories, each with a count and one line per item:
+
+| Category                                     | Meaning                                                                                    | Apply                                  |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------- |
+| committed artifacts                          | committed snapshots, with their bytes and pin state                                        | none                                   |
+| pending uploads                              | reserved; the lease is live and the upload deadline has not passed                         | none; wait for the backup              |
+| ambiguous uploads                            | reserved, artifact landed and verified against its manifest                                | commits the reservation                |
+| incomplete multipart uploads                 | in-progress uploads for a key with no committed snapshot; "not observable" without listing | aborts the upload                      |
+| aborted                                      | a zero-byte fence at the artifact key with no state entry                                  | none; the fence stays                  |
+| confirmed orphan artifacts                   | objects with no state entry, past the 24-hour incomplete grace                             | removes the objects                    |
+| reclaimable reservations                     | reserved, artifact absent or fenced, no in-flight upload                                   | fences the key, aborts the reservation |
+| reservations requiring operator intervention | landed artifact whose size or SHA-256 does not match its manifest                          | none; prints the procedure and exits 1 |
+
+Two more lines are reported outside the categories: orphans still inside the grace, and interrupted
+deletes. Apply finishes an interrupted delete, because that delete was already chosen.
+
+Reconcile never removes a committed or pinned snapshot, never removes the three newest completed
+snapshots or a snapshot within retention, and never releases a reservation because it expired.
+Capacity is released only by a proof: a fence, an aborted upload, or a verified commit.
+
+Reserved bytes are shown against `--max-bytes`. A commit needs 64 KiB of headroom for its manifest.
+When the budget cannot give that headroom, the run refuses with exit 2 and deletes nothing. Reconcile
+never deletes history to make room.
+
+| Flag        | Behavior                                                                                                         |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| (none)      | Prints the plan. When it would change storage, asks for `y` (default No) in a terminal, and exits 2 without one. |
+| `--yes`     | Applies the plan without the prompt. Refused items stay as they are and are reported.                            |
+| `--dry-run` | Prints the plan and the actions it would take. Writes nothing and exits 0.                                       |
+
+Exit codes: `0` nothing needs an operator after the run (pending items and orphans within the grace
+are expected); `1` an item still needs an operator, and its procedure is printed; `2` refused (a
+backup holds the namespace lease, the headroom is unavailable, or no confirmation was given).
+
+Reconcile has no flag that releases a reservation without proof. Running it twice gives the same
+classification, and the second run removes nothing.
+
+The operator procedure for an item that needs intervention is in
+[Operator procedure](coordination.md#operator-procedure-for-unresolved-reservations).
 
 Schedules run in UTC. A cron of `0 2 * * *` means 02:00 UTC.
