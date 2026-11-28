@@ -66,6 +66,8 @@ export type SnapshotState =
 export type NamespaceState = {
   /** Random per write. Lets an ambiguous create be confirmed by reading the version back. */
   changeId: string;
+  /** changeId of the version this one was computed from. Links versions into one chain. */
+  prevChangeId: string;
   epoch: number;
   lease: LeaseRecord | undefined;
   snapshots: Record<string, SnapshotState>;
@@ -119,6 +121,7 @@ const versionPattern = (ns: string) => new RegExp(`^${ns}/state/(\\d{12})\\.json
 
 const emptyState = (): NamespaceState => ({
   changeId: "",
+  prevChangeId: "",
   epoch: 0,
   lease: undefined,
   snapshots: {},
@@ -128,6 +131,7 @@ const parseState = (text: string): NamespaceState => {
   const value = JSON.parse(text) as Partial<NamespaceState>;
   if (
     typeof value.changeId !== "string" ||
+    typeof value.prevChangeId !== "string" ||
     !Number.isSafeInteger(value.epoch) ||
     typeof value.snapshots !== "object" ||
     value.snapshots === null
@@ -236,6 +240,31 @@ const pruneVersions = async (
  * Only the stored version carrying this write's change ID counts. An unreadable outcome is never
  * assumed to be a failure or a success.
  */
+/**
+ * Throws `LeaseError("lost")` unless version `version` (written with `changeId`) is part of the current
+ * chain. Part of the chain means: it is the head, or the next version exists and links back to it.
+ * A next version that does not link back, or a missing next version while the head is ahead, means the
+ * write was superseded (for example, a stale create after pruning) and must not be reported as applied.
+ */
+const requireLinked = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+  version: number,
+  changeId: string,
+): Promise<void> => {
+  const head = await readState(storage, namespace);
+  if (head.version === version) return;
+  const next = await storage.stat(stateKey(namespace, version + 1));
+  if (next) {
+    const successor = await loadVersion(storage, namespace, version + 1);
+    if (successor.prevChangeId === changeId) return;
+  }
+  throw new LeaseError(
+    "lost",
+    `State version ${version} of ${namespace} is not part of the current chain: a successor does not link to it.`,
+  );
+};
+
 const confirmVersion = async (
   storage: BackupStorageAdapter,
   namespace: string,
@@ -271,7 +300,11 @@ const transition = async (
     const { version, state } = await readState(storage, namespace);
     const draft = await apply(state);
     if (!draft) return undefined;
-    const next: NamespaceState = { ...draft, changeId: randomBytes(16).toString("hex") };
+    const next: NamespaceState = {
+      ...draft,
+      changeId: randomBytes(16).toString("hex"),
+      prevChangeId: state.changeId,
+    };
     // Checked as late as possible: a stall between this check and the create is bounded by WRITE_DEADLINE_MS.
     beforeCreate?.();
     try {
@@ -279,11 +312,15 @@ const transition = async (
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "exists") continue;
       if (await confirmVersion(storage, namespace, version + 1, next.changeId)) {
+        await requireLinked(storage, namespace, version + 1, next.changeId);
         await pruneVersions(storage, namespace, version + 1);
         return next;
       }
       throw error;
     }
+    // A create can succeed after a stalled writer's successors already pruned its version number. The
+    // chain check rejects such a version: it must be linked to by the next version, or be the head.
+    await requireLinked(storage, namespace, version + 1, next.changeId);
     await pruneVersions(storage, namespace, version + 1);
     return next;
   }
