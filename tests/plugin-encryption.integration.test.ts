@@ -3,16 +3,22 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import { listSnapshots, verifySnapshot } from "../src/core/snapshots.js";
 import { runBackup } from "../src/plugin/operations.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { generateIdentity } from "./support/age-keys.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 const run = promisify(execFile);
 const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
-const suite = ADMIN_URL ? describe : describe.skip;
+const suite = suiteWith(
+  missingPrerequisites(
+    ["age", "age-keygen", "pg_dump", "psql"],
+    ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"],
+  ),
+);
 
 /**
  * Regression: the plugin runner must pass the configured encryption to createSnapshot. Before the fix,

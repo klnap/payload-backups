@@ -30,6 +30,11 @@ bun install --frozen-lockfile
 bun run check
 ```
 
+The `test` script sets `PAYLOAD_BACKUPS_REQUIRE_TOOLS=1`, so `bun run check` fails instead of skipping when
+`age`, `age-keygen`, `pg_dump`, `pg_restore`, or `psql` is missing, or when `PAYLOAD_BACKUPS_TEST_POSTGRES_URL`
+is unset. The encryption and packed-artifact suites follow this rule. To run the tests without a database,
+use plain `bun test`: it leaves the variable unset, and those suites then skip and print the missing items.
+
 Run `bunx changeset status` to review the pending release plan. Never add a Changeset for
 documentation-only, test-only, or infrastructure-only work unless distributed files or consumer
 behavior change.
