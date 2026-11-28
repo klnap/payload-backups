@@ -1,7 +1,17 @@
 "use client";
 
-import { Banner, Button, Gutter, Link, Pagination, Pill, useConfig } from "@payloadcms/ui";
+import {
+  Banner,
+  Button,
+  ConfirmationModal,
+  Gutter,
+  Link,
+  Pill,
+  useConfig,
+  useModal,
+} from "@payloadcms/ui";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from "react";
+import { PROTECTED_RECENT_SNAPSHOTS } from "../core/retention.js";
 import {
   eventFieldName,
   NOTIFICATION_EVENTS,
@@ -51,9 +61,19 @@ type SnapshotRow = {
   retention: string[];
   pinned: boolean;
   encryption: string;
+  /** Set only for callers with manage access. `refusal` is the core's reason, or null when allowed. */
+  deletion: { refusal: string | null } | null;
 };
 
-type SnapshotPage = { items: SnapshotRow[]; page: number; totalPages: number; totalDocs: number };
+type SnapshotPage = {
+  namespace: string;
+  items: SnapshotRow[];
+  totalDocs: number;
+  nextCursor: string | null;
+};
+
+const PAGE_SIZE = 10;
+const DELETE_MODAL = "backups-delete-snapshot";
 
 type CleanupPreview = {
   remove: { snapshotId: string; storedBytes: number; createdAt: string }[];
@@ -113,12 +133,23 @@ const RETENTION_LABEL: Record<string, string> = {
   "removal-candidate": "removal candidate",
 };
 
+/** Wording for the core's refusal codes, shown before and after a delete attempt. */
+const REFUSAL_TEXT: Record<string, string> = {
+  pinned: "Pinned. Unpin the snapshot before deleting it.",
+  "retention-floor": `One of the ${PROTECTED_RECENT_SNAPSHOTS} newest snapshots. Retention always keeps it.`,
+  "not-committed": "Only committed snapshots can be deleted.",
+  "not-found": "This snapshot no longer exists.",
+};
+
 const describeError = async (response: Response): Promise<string> => {
   if (response.status === 403) return "Access denied. Your account lacks the backup permission.";
   try {
     const body = (await response.json()) as { errors?: { message: string }[]; error?: string };
     return (
-      body.errors?.[0]?.message ?? body.error ?? `Request failed with status ${response.status}.`
+      body.errors?.[0]?.message ??
+      (body.error ? REFUSAL_TEXT[body.error] : undefined) ??
+      body.error ??
+      `Request failed with status ${response.status}.`
     );
   } catch {
     return `Request failed with status ${response.status}.`;
@@ -180,10 +211,16 @@ export const BackupsClient = () => {
   const [statusError, setStatusError] = useState<string | null>(null);
   const [snapshots, setSnapshots] = useState<SnapshotPage | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
-  const [page, setPage] = useState(1);
-  const [message, setMessage] = useState<string | null>(null);
+  /** Cursors of the pages after the first, in order. The last entry is the current page's cursor. */
+  const [trail, setTrail] = useState<string[]>([]);
+  const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [cleanup, setCleanup] = useState<CleanupPreview | null>(null);
+  const [target, setTarget] = useState<SnapshotRow | null>(null);
+  const { openModal } = useModal();
+  const cursor = trail[trail.length - 1];
+  // The cursor that produced the list on screen. Paging waits until it matches the current cursor.
+  const [loadedCursor, setLoadedCursor] = useState<string | undefined>(undefined);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -195,15 +232,20 @@ export const BackupsClient = () => {
   }, [request]);
 
   const loadSnapshots = useCallback(async () => {
+    const query = cursor ? `&cursor=${encodeURIComponent(cursor)}` : "";
     try {
       setSnapshots(
-        (await request("GET", `/payload-backups/snapshots?page=${page}&limit=10`)) as SnapshotPage,
+        (await request(
+          "GET",
+          `/payload-backups/snapshots?limit=${PAGE_SIZE}${query}`,
+        )) as SnapshotPage,
       );
+      setLoadedCursor(cursor);
       setSnapshotError(null);
     } catch (error) {
       setSnapshotError((error as Error).message);
     }
-  }, [request, page]);
+  }, [request, cursor]);
 
   const refresh = useCallback(async () => {
     await Promise.all([loadStatus(), loadSnapshots()]);
@@ -227,9 +269,9 @@ export const BackupsClient = () => {
     setMessage(null);
     try {
       await work();
-      setMessage(done);
+      setMessage({ type: "success", text: done });
     } catch (error) {
-      setMessage(`${label} failed: ${(error as Error).message}`);
+      setMessage({ type: "error", text: `${label} failed: ${(error as Error).message}` });
     } finally {
       setBusy(false);
       await refresh();
@@ -257,13 +299,29 @@ export const BackupsClient = () => {
       pinned ? "Snapshot pinned." : "Snapshot unpinned.",
     );
 
+  // The server runs the refusals first. The dialog opens only when the server allows the delete.
+  const requestDelete = async (row: SnapshotRow) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      await request("GET", `/payload-backups/snapshots/${row.id}/delete-check`);
+      setTarget(row);
+      openModal(DELETE_MODAL);
+    } catch (error) {
+      setMessage({ type: "error", text: `Delete refused. ${(error as Error).message}` });
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const previewCleanup = async () => {
     setBusy(true);
     setMessage(null);
     try {
       setCleanup((await request("GET", "/payload-backups/cleanup-preview")) as CleanupPreview);
     } catch (error) {
-      setMessage(`Preview cleanup failed: ${(error as Error).message}`);
+      setMessage({ type: "error", text: `Preview cleanup failed: ${(error as Error).message}` });
     } finally {
       setBusy(false);
     }
@@ -275,7 +333,9 @@ export const BackupsClient = () => {
   return (
     <Gutter>
       <h1 style={{ marginBottom: "1rem" }}>Backups</h1>
-      <div aria-live="polite">{message ? <Banner type="success">{message}</Banner> : null}</div>
+      <div aria-live="polite">
+        {message ? <Banner type={message.type}>{message.text}</Banner> : null}
+      </div>
 
       <Section title="Health">
         {statusError ? <Banner type="error">{statusError}</Banner> : null}
@@ -467,40 +527,88 @@ export const BackupsClient = () => {
                       >
                         {row.pinned ? "Unpin" : "Pin"}
                       </Button>
-                      <Button
-                        buttonStyle="secondary"
-                        size="small"
-                        disabled
-                        aria-describedby="backups-delete-reason"
-                      >
-                        Delete
-                      </Button>
+                      {manage ? (
+                        <Button
+                          buttonStyle="secondary"
+                          size="small"
+                          disabled={busy || row.deletion?.refusal != null}
+                          aria-describedby={
+                            row.deletion?.refusal ? `backups-delete-reason-${row.id}` : undefined
+                          }
+                          onClick={() => void requestDelete(row)}
+                        >
+                          Delete
+                        </Button>
+                      ) : null}
                     </div>
+                    {row.deletion?.refusal ? (
+                      <div
+                        id={`backups-delete-reason-${row.id}`}
+                        style={{ color: "var(--theme-elevation-600)", marginTop: "0.25rem" }}
+                      >
+                        {REFUSAL_TEXT[row.deletion.refusal] ?? row.deletion.refusal}
+                      </div>
+                    ) : null}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
         ) : null}
-        <p
-          id="backups-delete-reason"
-          style={{ color: "var(--theme-elevation-600)", marginTop: "0.5rem" }}
-        >
-          Delete is unavailable: this package has no delete operation yet. Retention removes
-          snapshots.
-        </p>
-        {snapshots && snapshots.totalPages > 1 ? (
-          <Pagination
-            page={snapshots.page}
-            totalPages={snapshots.totalPages}
-            hasPrevPage={snapshots.page > 1}
-            hasNextPage={snapshots.page < snapshots.totalPages}
-            prevPage={snapshots.page - 1}
-            nextPage={snapshots.page + 1}
-            onChange={(next) => setPage(next)}
-          />
+        {snapshots && (trail.length > 0 || snapshots.nextCursor) ? (
+          <div
+            style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginTop: "0.75rem" }}
+          >
+            <Button
+              buttonStyle="secondary"
+              size="medium"
+              disabled={busy || loadedCursor !== cursor || trail.length === 0}
+              onClick={() => setTrail(trail.slice(0, -1))}
+            >
+              Previous page
+            </Button>
+            <span>
+              {`Page ${trail.length + 1} of ${Math.max(1, Math.ceil(snapshots.totalDocs / PAGE_SIZE))}`}
+            </span>
+            <Button
+              buttonStyle="secondary"
+              size="medium"
+              disabled={busy || loadedCursor !== cursor || !snapshots.nextCursor}
+              onClick={() => snapshots.nextCursor && setTrail([...trail, snapshots.nextCursor])}
+            >
+              Next page
+            </Button>
+          </div>
         ) : null}
       </Section>
+
+      {target ? (
+        <ConfirmationModal
+          modalSlug={DELETE_MODAL}
+          heading="Delete snapshot?"
+          body={
+            <>
+              <p>This action is irreversible. The snapshot is removed from storage.</p>
+              <ul>
+                <li>{`Snapshot: ${target.id}`}</li>
+                <li>{`Namespace: ${snapshots?.namespace ?? "unavailable"}`}</li>
+                <li>{`Created: ${formatTime(target.createdAt)}`}</li>
+                <li>{`Size: ${formatBytes(target.sizeBytes)}`}</li>
+              </ul>
+            </>
+          }
+          confirmLabel="Delete snapshot"
+          confirmingLabel="Deleting snapshot..."
+          onCancel={() => setTarget(null)}
+          onConfirm={() =>
+            act(
+              "Delete",
+              () => request("POST", `/payload-backups/snapshots/${target.id}/delete`),
+              `Snapshot ${target.id} deleted.`,
+            )
+          }
+        />
+      ) : null}
 
       <NotificationSettings />
     </Gutter>

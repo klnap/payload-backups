@@ -1,7 +1,13 @@
 import type { Payload, PayloadRequest } from "payload";
 import { namespaceLeaseHeld } from "../core/coordination.js";
 import { DEFAULT_RETENTION_POLICY } from "../core/retention.js";
-import { planPrune, type SnapshotRecord } from "../core/snapshots.js";
+import {
+  checkDeletion,
+  planPrune,
+  type SnapshotContext,
+  SnapshotError,
+  type SnapshotRecord,
+} from "../core/snapshots.js";
 import { SNAPSHOT_MAX_AGE_MS } from "../doctor/doctor.js";
 import { payloadBackupScheduler } from "../scheduler/payload.js";
 import { reportIncident, resolveIncident } from "../notifications/send.js";
@@ -178,33 +184,87 @@ const allowed = async (
   }
 };
 
-/** One page of committed snapshots, newest first, with retention classification. */
-export const snapshotPage = async (req: PayloadRequest, page: number, limit: number) => {
+export type SnapshotCursor = { createdAt: string; id: string };
+
+const CURSOR_PATTERN = /^(.+)\|(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z_[a-f0-9]{8})$/;
+
+const encodeCursor = (record: SnapshotRecord): string =>
+  Buffer.from(`${record.manifest.createdAt}|${record.manifest.snapshotId}`).toString("base64url");
+
+/** Reads a cursor this module wrote. Anything else, including a malformed time or ID, is null. */
+export const decodeCursor = (value: string): SnapshotCursor | null => {
+  const match = CURSOR_PATTERN.exec(Buffer.from(value, "base64url").toString("utf8"));
+  if (!match || !Number.isFinite(Date.parse(match[1]))) return null;
+  return { createdAt: match[1], id: match[2] };
+};
+
+/** Newest first by creation time, then by ID, so the order is total and repeatable. */
+const newestFirst = (a: SnapshotRecord, b: SnapshotRecord): number => {
+  if (a.manifest.createdAt !== b.manifest.createdAt) {
+    return a.manifest.createdAt < b.manifest.createdAt ? 1 : -1;
+  }
+  return a.manifest.snapshotId < b.manifest.snapshotId ? 1 : -1;
+};
+
+/** The deletion refusal the core would give now, or null when delete is allowed. */
+const refusalOf = (ctx: SnapshotContext, id: string): Promise<string | null> =>
+  checkDeletion(ctx, id).then(
+    () => null,
+    (error: unknown) => {
+      if (error instanceof SnapshotError) return error.code;
+      throw error;
+    },
+  );
+
+/**
+ * One page of committed snapshots, newest first, with retention classification. The cursor is the
+ * last row of the previous page, so a backup committed between requests never shifts later pages.
+ * Delete refusals are reported only to callers with manage access; they come from the core.
+ */
+export const snapshotPage = async (
+  req: PayloadRequest,
+  cursor: SnapshotCursor | null,
+  limit: number,
+) => {
   const options = optionsOf(req.payload);
   await assertAllowed(req, options.access.download);
-  const plan = await planPrune({ storage: options.storage, namespace: options.namespace });
+  const canManage = await allowed(req, options.access.manage);
+  const ctx = { storage: options.storage, namespace: options.namespace };
+  const plan = await planPrune(ctx);
   const removal = new Set(plan.delete.map((record) => record.manifest.snapshotId));
-  const rows = plan.listing.completed.map((record) => {
-    const id = record.manifest.snapshotId;
-    return {
-      id,
-      createdAt: record.manifest.createdAt,
-      sizeBytes: record.manifest.artifact.size,
-      storedBytes: record.storedBytes,
-      durationMs: null,
-      status: "completed" as const,
-      verification: "unknown" as const,
-      retention: removal.has(id) ? ["removal-candidate"] : [...(plan.reasons.get(id) ?? [])],
-      pinned: record.pinned,
-      encryption: "not configured" as const,
-    };
-  });
-  const start = (page - 1) * limit;
+  const ordered = [...plan.listing.completed].sort(newestFirst);
+  const remaining = cursor
+    ? ordered.filter(
+        (record) =>
+          record.manifest.createdAt < cursor.createdAt ||
+          (record.manifest.createdAt === cursor.createdAt &&
+            record.manifest.snapshotId < cursor.id),
+      )
+    : ordered;
+  const records = remaining.slice(0, limit);
+  const items = await Promise.all(
+    records.map(async (record) => {
+      const id = record.manifest.snapshotId;
+      return {
+        id,
+        createdAt: record.manifest.createdAt,
+        sizeBytes: record.manifest.artifact.size,
+        storedBytes: record.storedBytes,
+        durationMs: null,
+        status: "completed" as const,
+        verification: "unknown" as const,
+        retention: removal.has(id) ? ["removal-candidate"] : [...(plan.reasons.get(id) ?? [])],
+        pinned: record.pinned,
+        encryption: "not configured" as const,
+        deletion: canManage ? { refusal: await refusalOf(ctx, id) } : null,
+      };
+    }),
+  );
   return {
-    items: rows.slice(start, start + limit),
-    page,
+    namespace: options.namespace,
+    items,
     limit,
-    totalDocs: rows.length,
-    totalPages: Math.max(1, Math.ceil(rows.length / limit)),
+    totalDocs: ordered.length,
+    nextCursor: remaining.length > limit ? encodeCursor(records[records.length - 1]) : null,
   };
 };

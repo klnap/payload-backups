@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { type ConsoleMessage, expect, type Page, test } from "@playwright/test";
 
@@ -122,15 +123,6 @@ test("download, verify, pin and unpin act on the snapshot", async ({ page }) => 
   await expect(page.locator("tbody tr").first().getByRole("button", { name: "Pin" })).toBeVisible();
 });
 
-test("delete is shown as unavailable with its reason", async ({ page }) => {
-  await setTheme(page, "light");
-  await signIn(page, ADMIN);
-  await openBackups(page);
-  const del = page.locator("tbody tr").first().getByRole("button", { name: "Delete" });
-  await expect(del).toBeDisabled();
-  await expect(page.getByText("Delete is unavailable", { exact: false })).toBeVisible();
-});
-
 test("preview cleanup shows the planned removals and bytes reclaimed", async ({ page }) => {
   await setTheme(page, "light");
   await signIn(page, ADMIN);
@@ -205,6 +197,125 @@ test("the view renders in dark and light themes without errors", async ({ page }
   expect(backgrounds.dark).not.toEqual(backgrounds.light);
 });
 
+test.describe("snapshot history and delete", () => {
+  // Newest first. The real backup from the create test is newest; these 25 are older (October 2026).
+  let seeded: string[] = [];
+  const PAGE_ONE_SEEDS = 9;
+  const PINNED_ID_INDEX = 12;
+
+  test.beforeAll(() => {
+    const out = execFileSync("bun", ["e2e/seed-snapshots.ts"], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      env: process.env,
+    });
+    seeded = (JSON.parse(out) as { ids: string[] }).ids;
+  });
+
+  const rowIds = async (page: Page) => page.locator("tbody tr code").allTextContents();
+  const row = (page: Page, id: string) => page.locator("tbody tr").filter({ hasText: id });
+
+  test("the history pages forward and back with ordered, complete pages", async ({ page }) => {
+    await setTheme(page, "light");
+    await signIn(page, ADMIN);
+    await openBackups(page);
+    await expect(page.getByText("26 committed snapshot(s), newest first")).toBeVisible();
+    await expect(page.getByText("Page 1 of 3")).toBeVisible();
+    const pageOne = await rowIds(page);
+    expect(pageOne).toHaveLength(10);
+    expect(pageOne.slice(1)).toEqual(seeded.slice(0, PAGE_ONE_SEEDS));
+
+    await page.getByRole("button", { name: "Next page" }).click();
+    await expect(page.getByText("Page 2 of 3")).toBeVisible();
+    await expect
+      .poll(() => rowIds(page))
+      .toEqual(seeded.slice(PAGE_ONE_SEEDS, PAGE_ONE_SEEDS + 10));
+
+    await page.getByRole("button", { name: "Previous page" }).click();
+    await expect(page.getByText("Page 1 of 3")).toBeVisible();
+    await expect.poll(() => rowIds(page)).toEqual(pageOne);
+
+    await page.getByRole("button", { name: "Next page" }).click();
+    await page.getByRole("button", { name: "Next page" }).click();
+    await expect(page.getByText("Page 3 of 3")).toBeVisible();
+    await expect.poll(() => rowIds(page)).toEqual(seeded.slice(PAGE_ONE_SEEDS + 10));
+    await expect(page.getByRole("button", { name: "Next page" })).toBeDisabled();
+  });
+
+  test("a pinned snapshot shows its refusal, and the Delete action is disabled", async ({
+    page,
+  }) => {
+    await setTheme(page, "light");
+    await signIn(page, ADMIN);
+    await openBackups(page);
+    await page.getByRole("button", { name: "Next page" }).click();
+    const pinned = row(page, seeded[PINNED_ID_INDEX]);
+    await expect(pinned.getByText("Pinned. Unpin the snapshot before deleting it.")).toBeVisible();
+    await expect(pinned.getByRole("button", { name: "Delete", exact: true })).toBeDisabled();
+  });
+
+  test("the newest three snapshots show the retention reason and no enabled Delete", async ({
+    page,
+  }) => {
+    await setTheme(page, "light");
+    await signIn(page, ADMIN);
+    await openBackups(page);
+    const second = row(page, seeded[0]);
+    await expect(
+      second.getByText("One of the 3 newest snapshots. Retention always keeps it."),
+    ).toBeVisible();
+    await expect(second.getByRole("button", { name: "Delete", exact: true })).toBeDisabled();
+  });
+
+  test("Escape cancels the confirmation, which opens with Cancel focused", async ({ page }) => {
+    await setTheme(page, "light");
+    await signIn(page, ADMIN);
+    await openBackups(page);
+    await page.getByRole("button", { name: "Next page" }).click();
+    await page.getByRole("button", { name: "Next page" }).click();
+    const oldest = seeded[seeded.length - 1];
+    const target = row(page, oldest);
+    await target.getByRole("button", { name: "Pin", exact: true }).focus();
+    await page.keyboard.press("Tab");
+    await expect(target.getByRole("button", { name: "Delete", exact: true })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("heading", { name: "Delete snapshot?" })).toBeVisible();
+    const dialog = page.locator(".confirmation-modal");
+    await expect(dialog).toContainText(`Snapshot: ${oldest}`);
+    await expect(dialog).toContainText("Namespace: fixture/admin");
+    await expect(dialog).toContainText("Created:");
+    await expect(dialog).toContainText("Size:");
+    await expect(dialog).toContainText("This action is irreversible.");
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("heading", { name: "Delete snapshot?" })).toBeHidden();
+    await expect(page.locator("tbody tr")).toHaveCount(6);
+  });
+
+  test("the keyboard alone deletes the oldest unpinned snapshot and refreshes the list", async ({
+    page,
+  }) => {
+    await setTheme(page, "light");
+    await signIn(page, ADMIN);
+    await openBackups(page);
+    await page.getByRole("button", { name: "Next page" }).click();
+    await page.getByRole("button", { name: "Next page" }).click();
+    const oldest = seeded[seeded.length - 1];
+    const target = row(page, oldest);
+    await target.getByRole("button", { name: "Pin", exact: true }).focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+    await expect(page.getByText(`Snapshot ${oldest} deleted.`)).toBeVisible();
+    await expect(page.getByText("25 committed snapshot(s), newest first")).toBeVisible();
+    await expect(page.getByText("Page 3 of 3")).toBeVisible();
+    expect(await rowIds(page)).not.toContain(oldest);
+    await expect(page.locator("tbody tr")).toHaveCount(5);
+  });
+});
+
 test("an editor sees a denial in the view and at the API", async ({ page, request }) => {
   await setTheme(page, "light");
   await signIn(page, EDITOR);
@@ -216,6 +327,7 @@ test("an editor sees a denial in the view and at the API", async ({ page, reques
   ).toBeVisible();
   expect(deniedRequests).toBeGreaterThan(0);
   await expect(page.getByRole("button", { name: "Create backup" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Delete", exact: true })).toHaveCount(0);
 
   const login = await request.post("/api/users/login", { data: EDITOR });
   const token = ((await login.json()) as { token: string }).token;

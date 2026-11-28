@@ -12,6 +12,8 @@ export const fixtureStorage = (root: string): BackupStorageAdapter => {
   const pathOf = (key: string) => join(root, ...key.split("/"));
   return {
     name: "fixture-filesystem",
+    // Same mechanism as the package filesystem adapter: link-based create, temp file removed before return.
+    coordinationSafe: true,
     async put(key, sourceFile, options) {
       if (options.overwrite !== false) throw new Error("fixture storage requires overwrite: false");
       const target = pathOf(key);
