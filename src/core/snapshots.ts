@@ -435,27 +435,52 @@ export const pruneSnapshots = (ctx: SnapshotContext): Promise<string[]> =>
  * objects older than the grace period. Newer objects may belong to a holder that is still uploading.
  */
 export const cleanupIncomplete = (ctx: SnapshotContext): Promise<string[]> =>
-  withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), async (lease) => {
-    const { state } = await readState(ctx.storage, ctx.namespace);
-    const now = clockMs(ctx);
-    for (const [id, entry] of Object.entries(state.snapshots)) {
-      if (entry.status === "reserved" && now >= entry.reservedUntil + SKEW_MARGIN_MS) {
-        await lease.record({ type: "abort", snapshotId: id });
-      }
+  withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) => cleanupLocked(ctx, lease));
+
+/** Cleanup body. The caller holds the lease, so it also runs inside `createSnapshot`. */
+const cleanupLocked = async (ctx: SnapshotContext, lease: Lease): Promise<string[]> => {
+  const { state } = await readState(ctx.storage, ctx.namespace);
+  const now = clockMs(ctx);
+  for (const [id, entry] of Object.entries(state.snapshots)) {
+    if (entry.status === "reserved" && now >= entry.reservedUntil + SKEW_MARGIN_MS) {
+      await lease.record({ type: "abort", snapshotId: id });
     }
-    await resumeDeletes(ctx, lease, state);
-    const listing = await listSnapshots(ctx);
-    const removed: string[] = [];
-    for (const { id } of listing.incomplete) {
+  }
+  await resumeDeletes(ctx, lease, state);
+  const listing = await listSnapshots(ctx);
+  const removed: string[] = [];
+  for (const { id } of listing.incomplete) {
+    const entry = state.snapshots[id];
+    if (now - (entry?.createdAt ?? idCreatedAt(id)) < INCOMPLETE_GRACE_MS) continue;
+    // Never delete bytes that a holder may still be uploading under an open reservation.
+    if (entry?.status === "reserved" && now < entry.reservedUntil + SKEW_MARGIN_MS) continue;
+    await removeObjects(ctx, id);
+    removed.push(id);
+  }
+  return removed;
+};
+
+/** What `cleanupIncomplete` would abort and remove now. Read-only. */
+export const planCleanup = async (
+  ctx: SnapshotContext,
+): Promise<{ abort: string[]; remove: string[] }> => {
+  const { state } = await readState(ctx.storage, ctx.namespace);
+  const now = clockMs(ctx);
+  const abort = Object.entries(state.snapshots)
+    .filter(
+      ([, entry]) => entry.status === "reserved" && now >= entry.reservedUntil + SKEW_MARGIN_MS,
+    )
+    .map(([id]) => id);
+  const listing = await listSnapshots(ctx);
+  const remove = listing.incomplete
+    .filter(({ id }) => {
       const entry = state.snapshots[id];
-      if (now - (entry?.createdAt ?? idCreatedAt(id)) < INCOMPLETE_GRACE_MS) continue;
-      // Never delete bytes that a holder may still be uploading under an open reservation.
-      if (entry?.status === "reserved" && now < entry.reservedUntil + SKEW_MARGIN_MS) continue;
-      await removeObjects(ctx, id);
-      removed.push(id);
-    }
-    return removed;
-  });
+      if (now - (entry?.createdAt ?? idCreatedAt(id)) < INCOMPLETE_GRACE_MS) return false;
+      return !(entry?.status === "reserved" && now < entry.reservedUntil + SKEW_MARGIN_MS);
+    })
+    .map(({ id }) => id);
+  return { abort, remove };
+};
 
 /**
  * After a successful commit, reduces retained history until the next backup's reserve fits. Only
@@ -554,6 +579,8 @@ export const createSnapshot = (
       const { size } = await stat(artifactFile);
       const sha256 = await sha256File(artifactFile);
 
+      // Orphans from crashed runs count against the budget, so reclaim them before this reservation.
+      await cleanupLocked(ctx, lease);
       const reservationBytes = size + MANIFEST_RESERVE_BYTES;
       const reservedUntil = clockMs(ctx) + uploadDeadline(ctx);
       await reserveCapacity(ctx, lease, {
