@@ -333,22 +333,26 @@ describe("adversarial budget: stalled upload lands after takeover and reservatio
       overwrite: false,
     });
 
-    // A stalls past its upload deadline and its lease. B takes over and admits a new reservation.
+    // A stalls past its upload deadline and its lease. B takes over, but A's reservation stays charged until it is
+    // resolved, not until its deadline: A's transfer may still land. B's admission is therefore refused.
     current = start + 120_000;
     expect(current).toBeGreaterThanOrEqual(reservedUntilA + SKEW_MARGIN_MS);
     const leaseB = await acquireLease({ storage: base, namespace: ns, now }, "holder-b", 60_000);
-    const artifactB = join(work, "b.dump");
-    await writeFile(artifactB, Buffer.alloc(B_ARTIFACT, 2));
     const bytesB = B_ARTIFACT + MANIFEST_RESERVE;
-    await leaseB.record(
-      { type: "reserve", snapshotId: idB, bytes: bytesB, reservedUntil: current + UPLOAD_DEADLINE },
-      admitReservation(ctx, bytesB),
-    );
-    await base.put(`${ns}/snapshots/${idB}/database.dump`, artifactB, { overwrite: false });
-    const beforeLanding = await listSnapshots({ storage: base, namespace: ns, now });
-    expect(beforeLanding.totalBytes).toBe(B_ARTIFACT + MANIFEST_RESERVE);
+    await expect(
+      leaseB.record(
+        {
+          type: "reserve",
+          snapshotId: idB,
+          bytes: bytesB,
+          reservedUntil: current + UPLOAD_DEADLINE,
+        },
+        admitReservation(ctx, bytesB),
+      ),
+    ).rejects.toMatchObject({ code: "capacity-exceeded" });
+    expect((await listSnapshots({ storage: base, namespace: ns, now })).reservedBytes).toBe(bytesA);
 
-    // A's bytes land now, after B's admission and after A's reservation left the budget.
+    // A's bytes land now, after A's reservation passed its deadline.
     release();
     await transferA;
     await expect(leaseA.assertHeld()).rejects.toMatchObject({ code: "lost" });
@@ -365,20 +369,21 @@ describe("adversarial budget: stalled upload lands after takeover and reservatio
     });
     expect((await listSnapshots({ storage: base, namespace: ns, now })).completed).toEqual([]);
 
-    // B's next admission sees the landed bytes and refuses anything that no longer fits.
+    // Landed bytes plus A's remaining charge stay within the budget; B's next admission still refuses.
     const landed = await listSnapshots({ storage: base, namespace: ns, now });
-    expect(landed.totalBytes).toBeGreaterThanOrEqual(A_ARTIFACT + B_ARTIFACT);
+    expect(landed.totalBytes).toBe(bytesA);
+    expect(landed.totalBytes).toBeLessThanOrEqual(BUDGET);
     const { state } = await readState(base, ns);
-    await expect(admitReservation(ctx, 1)(state)).rejects.toMatchObject({
+    await expect(admitReservation(ctx, bytesB)(state)).rejects.toMatchObject({
       code: "capacity-exceeded",
     });
 
-    // Physical total after all landings, against the budget. Overage is bounded by A's artifact.
+    // Physical total after the landing, against the budget. Overage is bounded by A's artifact.
     let physical = 0;
     for await (const object of base.list(`${ns}/snapshots/`)) physical += object.size;
-    expect(physical).toBe(A_ARTIFACT + B_ARTIFACT);
+    expect(physical).toBe(A_ARTIFACT);
     const overage = Math.max(0, physical - BUDGET);
-    expect(overage).toBe(100_000);
+    expect(overage).toBe(0);
     expect(overage).toBeLessThanOrEqual(A_ARTIFACT);
   });
 });

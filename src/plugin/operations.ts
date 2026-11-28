@@ -32,7 +32,7 @@ import {
 export const CUSTOM_KEY = "payloadBackups";
 
 export type BackupRunResult =
-  | { status: "completed"; snapshotId: string }
+  | { status: "completed"; snapshotId: string; warnings: string[] }
   | { status: "skipped"; reason: "occurrence-already-handled" | "occurrence-in-progress" };
 
 /**
@@ -156,9 +156,16 @@ export const runBackup = async (
     );
   }
   let manifest: Awaited<ReturnType<typeof createSnapshot>>;
+  // Work after the commit (retention, capacity reduction) reports here; the snapshot stays committed.
+  const warnings: string[] = [];
   try {
     manifest = await createSnapshot(
-      { storage: options.storage, namespace: options.namespace, encryption: options.encryption },
+      {
+        storage: options.storage,
+        namespace: options.namespace,
+        encryption: options.encryption,
+        onWarning: (message) => warnings.push(message),
+      },
       resolveDatabaseSource(payload, options.database),
     );
   } catch (error) {
@@ -180,7 +187,7 @@ export const runBackup = async (
   // The snapshot is already committed. A failed done marker must not turn a successful backup into a
   // reported failure. A later delivery then sees only the claim; after the run window it fails loudly.
   await createMarker(options.storage, keys.done, "").catch(() => undefined);
-  return { status: "completed", snapshotId: manifest.snapshotId };
+  return { status: "completed", snapshotId: manifest.snapshotId, warnings };
 };
 
 /**

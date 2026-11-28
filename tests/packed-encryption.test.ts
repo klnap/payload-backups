@@ -52,8 +52,8 @@ type FlowResult = {
  * directory adapter that implements the exported BackupStorageAdapter contract.
  */
 const CONSUMER_FLOW = `
-import { randomBytes } from "node:crypto";
-import { copyFile, link, mkdir, readFile, readdir, rm, stat, unlink } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { copyFile, link, mkdir, readFile, readdir, rename, rm, stat, unlink } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
 import { postgresAdapter } from "@payloadcms/db-postgres";
 import {
@@ -77,15 +77,32 @@ const directoryStorage = (root) => {
     }
     return join(root, ...segments);
   };
-  const infoOf = async (key) => ({ key, size: (await stat(pathOf(key))).size });
+  // The ETag is the content hash. A coordination read needs it to make a compare-and-swap.
+  const infoOf = async (key) => {
+    const bytes = await readFile(pathOf(key));
+    return { key, size: bytes.length, etag: createHash("sha256").update(bytes).digest("hex") };
+  };
   return {
     name: "consumer-directory",
     coordinationSafe: true,
-    async put(key, sourceFile) {
+    async put(key, sourceFile, options = {}) {
       const target = pathOf(key);
       await mkdir(dirname(target), { recursive: true });
       const temp = join(dirname(target), ".tmp-" + randomBytes(8).toString("hex"));
       await copyFile(sourceFile, temp);
+      if (options.ifMatch !== undefined) {
+        // Compare-and-swap: replace only when the current content hash equals the base ETag.
+        try {
+          const current = (await infoOf(key)).etag;
+          if (current !== options.ifMatch) throw new BackupStorageError("changed", "Key changed.");
+          await rename(temp, target);
+          return infoOf(key);
+        } catch (error) {
+          await rm(temp, { force: true });
+          if (error.code === "ENOENT") throw new BackupStorageError("changed", "Key changed.");
+          throw error;
+        }
+      }
       try {
         await link(temp, target);
       } catch (error) {
@@ -97,7 +114,11 @@ const directoryStorage = (root) => {
       return infoOf(key);
     },
     async get(key, destinationFile) {
-      await copyFile(pathOf(key), destinationFile);
+      // Storage contract: an absent key is not-found, never a raw filesystem error.
+      await copyFile(pathOf(key), destinationFile).catch((error: unknown) => {
+        if (notFound(error)) throw new BackupStorageError("not-found", "Storage key " + key + " does not exist.");
+        throw error;
+      });
       return infoOf(key);
     },
     async stat(key) {
@@ -185,6 +206,7 @@ if (command === "seed") {
     ok: jobs.docs.every((job) => !job.hasError),
     snapshots: records.map((record) => record.manifest.snapshotId),
     jobErrors: jobs.docs.filter((job) => job.hasError).length,
+    jobError: JSON.stringify(jobs.docs.filter((job) => job.hasError).map((job) => job.log ?? null)).slice(0, 1500),
   });
 }
 process.exit(0);
@@ -348,7 +370,7 @@ suite("packed package: encryption through the public API and installed CLI", () 
         recovery.recipient,
       ]),
     );
-    expect(encrypted.ok).toBe(true);
+    expect(encrypted, JSON.stringify(encrypted)).toMatchObject({ ok: true });
     encryptedId = encrypted.snapshots?.[0] ?? "";
 
     const plain = result(await flow(["backup", storageRoot, PLAIN_NS, source]));

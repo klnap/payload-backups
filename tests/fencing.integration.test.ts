@@ -201,8 +201,13 @@ suite("fencing under injected takeover (real PostgreSQL)", () => {
     expect(during.completed).toEqual([]);
     expect(during.reservedBytes).toBeGreaterThan(0);
     clock.advance(120_000); // past the upload window: nothing is in flight any more
+    // The window closing does not release the charge: only a resolution does. The reservation stays charged
+    // until a fence proves the artifact absent, because an abandoned upload may still land after the deadline.
     const after = await listSnapshots({ storage: base, namespace: ns, now: clock.now });
-    expect(after.reservedBytes).toBe(0);
+    expect(after.reservedBytes).toBe(during.reservedBytes);
+    await cleanupIncomplete({ storage: base, namespace: ns, now: clock.now });
+    const resolved = await listSnapshots({ storage: base, namespace: ns, now: clock.now });
+    expect(resolved.reservedBytes).toBe(0);
   });
 });
 
@@ -257,19 +262,19 @@ suite("review regressions: upload window and state read faults (real PostgreSQL)
       coordinationSafe: true,
       put: async (key, file, options) => {
         if (key.endsWith("/manifest.json")) manifestSeen = true;
-        else if (manifestSeen && key.includes("/state/") && !injected) armed = true;
+        else if (manifestSeen && key.includes("/coordination/") && !injected) armed = true;
         return base.put(key, file, options);
       },
-      get: base.get,
-      stat: base.stat,
-      delete: base.delete,
-      list: (prefix) => {
-        if (armed && !injected) {
+      get: async (key, file, options) => {
+        if (armed && !injected && key.includes("/coordination/")) {
           injected = true;
           throw new Error("transient read failure");
         }
-        return base.list(prefix);
+        return base.get(key, file, options);
       },
+      stat: base.stat,
+      delete: base.delete,
+      list: base.list,
     };
     const ctx: SnapshotContext = { storage: flaky, namespace: ns };
     await expect(createSnapshot(ctx, { connectionString: source })).resolves.toMatchObject({});
@@ -329,7 +334,7 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
       put: async (key, file, options) => {
         if (key.endsWith("/manifest.json")) manifestSeen = true;
         const applied = await base.put(key, file, options);
-        if (manifestSeen && key.includes("/state/") && !lost) {
+        if (manifestSeen && key.includes("/coordination/") && !lost) {
           lost = true;
           throw new Error("response lost after the commit was applied");
         }
@@ -347,7 +352,7 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
     expect((await listSnapshots({ storage: base, namespace: ns })).completed).toHaveLength(1);
   });
 
-  test("a reservation is charged until the same instant cleanup may abort it", async () => {
+  test("a reservation is charged until it is resolved, not until the instant cleanup may abort it", async () => {
     const base = createFilesystemStorage(join(dir, "window"));
     const ns = "win/prod";
     const clock = mutable(Date.parse("2026-11-28T10:00:00Z"));
@@ -369,18 +374,19 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
       leaseTtlMs: 60_000_000,
     };
     await expect(createSnapshot(ctx, { connectionString: source })).rejects.toBeDefined();
+    // The charge is not released at the deadline: an abandoned upload may still land, so only a resolution releases it.
     const SKEW = 60_000;
-    clock.advance(60_000 + SKEW - 1);
+    clock.advance(60_000 + SKEW);
     expect(
       (await listSnapshots({ storage: base, namespace: ns, now: clock.now })).reservedBytes,
     ).toBeGreaterThan(0);
-    clock.advance(1);
+    await cleanupIncomplete({ storage: base, namespace: ns, now: clock.now });
     expect(
       (await listSnapshots({ storage: base, namespace: ns, now: clock.now })).reservedBytes,
     ).toBe(0);
   });
 
-  test("cleanup never deletes an orphan under an open reservation, even when it is older than 24 hours", async () => {
+  test("cleanup never deletes a landed artifact under an open reservation, even when it is older than 24 hours", async () => {
     const base = createFilesystemStorage(join(dir, "open-window"));
     const ns = "ow/prod";
     const clock = mutable(Date.parse("2026-11-28T12:00:00Z"));
@@ -410,12 +416,16 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
 
     clock.advance(25 * 60 * 60 * 1000);
     const cleaner = { storage: base, namespace: ns, now: clock.now, leaseTtlMs: 60_000 };
+    // The artifact landed and matches its reservation's manifest, so cleanup verifies it and commits the snapshot.
+    // Deleting it here would discard a verified backup, so cleanup keeps it.
     expect(await cleanupIncomplete(cleaner)).toEqual([]);
     expect((await landedArtifacts(base, ns)).length).toBe(1);
+    expect((await listSnapshots(cleaner)).completed).toHaveLength(1);
 
     clock.advance(twoDays); // window and margin closed
-    expect(await cleanupIncomplete(cleaner)).toHaveLength(1);
-    expect(await landedArtifacts(base, ns)).toEqual([]);
+    expect(await cleanupIncomplete(cleaner)).toEqual([]);
+    expect((await landedArtifacts(base, ns)).length).toBe(1);
+    expect((await listSnapshots(cleaner)).completed).toHaveLength(1);
   });
 
   test("a child namespace's snapshot objects are not charged to the parent budget", async () => {

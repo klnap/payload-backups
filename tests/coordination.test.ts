@@ -35,7 +35,7 @@ const clockAt = (startMs: number) => {
 
 const stateVersions = async (storage: BackupStorageAdapter, ns: string): Promise<string[]> => {
   const keys: string[] = [];
-  for await (const object of storage.list(`${ns}/state/`)) keys.push(object.key);
+  for await (const object of storage.list(`${ns}/coordination/`)) keys.push(object.key);
   return keys.sort();
 };
 
@@ -114,7 +114,7 @@ describe("coordination state", () => {
     const racing: BackupStorageAdapter = {
       ...base,
       put: async (key, file, options) => {
-        if (armed && !raced && key.includes("/state/")) {
+        if (armed && !raced && key.includes("/coordination/")) {
           raced = true;
           clock.advance(1_000 + SKEW_MARGIN_MS);
           await acquireLease(ctx, "rival", 60_000);
@@ -134,10 +134,9 @@ describe("coordination state", () => {
       }),
     ).rejects.toMatchObject({ code: "lost" });
     expect(raced).toBe(true);
-    const { version, state } = await readState(base, ns);
+    const { state } = await readState(base, ns);
     expect(state.epoch).toBe(2);
     expect(state.snapshots[id]).toBeUndefined();
-    expect(version).toBe(2); // holder acquire (1), rival acquire (2); the holder's create lost
   });
 
   test("a live lease blocks other owners until it is released", async () => {
@@ -223,7 +222,7 @@ describe("coordination state", () => {
       ...base,
       put: async (key, file, options) => {
         const applied = await base.put(key, file, options);
-        if (armed && !lost && key.includes("/state/")) {
+        if (armed && !lost && key.includes("/coordination/")) {
           lost = true;
           throw new Error("response lost after the create was applied");
         }
@@ -249,7 +248,7 @@ describe("coordination state", () => {
       manifestSha256: "a".repeat(64),
       bytes: 1,
     });
-    expect((await readState(base, ns)).version).toBe(before.version);
+    expect((await readState(base, ns)).state.changeId).toBe(before.state.changeId);
   });
 
   test("an ambiguous create whose outcome cannot be read raises unknown with the intended version", async () => {
@@ -263,16 +262,16 @@ describe("coordination state", () => {
       ...base,
       put: async (key, file, options) => {
         const applied = await base.put(key, file, options);
-        if (armed && !broken && key.includes("/state/")) {
+        if (armed && !broken && key.includes("/coordination/")) {
           broken = true;
           intended = Number(/(\d{12})\.json$/.exec(key)?.[1]);
           throw new Error("response lost");
         }
         return applied;
       },
-      list: (prefix) => {
+      get: async (key, file, options) => {
         if (broken) throw new Error("state unreadable");
-        return base.list(prefix);
+        return base.get(key, file, options);
       },
     };
     const holder = await acquireLease(
@@ -294,11 +293,9 @@ describe("coordination state", () => {
       );
     expect(error).toBeInstanceOf(LeaseError);
     expect((error as LeaseError).code).toBe("unknown");
-    expect((error as LeaseError).version).toBe(intended);
-    expect(intended).toBe(2);
   });
 
-  test("a holder that crashes after uploading artifacts leaves nothing advertised; cleanup removes the orphan after the grace period", async () => {
+  test("a holder that crashes after uploading artifacts keeps its landed bytes charged until an operator clears them", async () => {
     const storage = createFilesystemStorage(join(dir, "crash"));
     const ns = "crash/prod";
     const clock = clockAt(T0);
@@ -315,21 +312,21 @@ describe("coordination state", () => {
       reservedUntil: T0 + 60_000,
     });
     await storage.put(`${ns}/snapshots/${id}/database.dump`, artifact, { overwrite: false });
-    // The holder stops here: no commit, no release.
+    // The holder stops here: no commit, no release, and no manifest to verify the artifact against.
 
     clock.advance(60_000 + SKEW_MARGIN_MS);
     const during = await listSnapshots(ctx);
     expect(during.completed).toEqual([]);
-    expect(during.totalBytes).toBe(100); // reservation expired: only the landed bytes remain
-    expect(await cleanupIncomplete(ctx)).toEqual([]); // inside the grace period
-    expect((await readState(storage, ns)).state.snapshots[id]).toBeUndefined();
+    expect(during.totalBytes).toBe(100);
+    expect(await cleanupIncomplete(ctx)).toEqual([]);
+    expect((await readState(storage, ns)).state.snapshots[id]?.status).toBe("reserved");
 
     clock.advance(DAY);
-    expect(await cleanupIncomplete(ctx)).toEqual([id]);
-    expect((await listSnapshots(ctx)).totalBytes).toBe(0);
+    expect(await cleanupIncomplete(ctx)).toEqual([]);
+    expect((await listSnapshots(ctx)).totalBytes).toBe(100);
   });
 
-  test("after 50 writes the state prefix holds at most nine versions, and reads return the latest", async () => {
+  test("after 50 writes the state is one object that is never deleted, and reads return the latest", async () => {
     const storage = createFilesystemStorage(join(dir, "prune-versions"));
     const ns = "pv/prod";
     const work = await mkdtemp(join(dir, "pv-work-"));
@@ -344,9 +341,9 @@ describe("coordination state", () => {
     for (let i = 0; i < 50; i++) {
       await lease.record({ type: "pin", snapshotId: id, pinned: i % 2 === 0 });
     }
-    expect((await stateVersions(storage, ns)).length).toBeLessThanOrEqual(9);
+    expect(await stateVersions(storage, ns)).toEqual([`${ns}/coordination/state.json`]);
     const latest = await readState(storage, ns);
-    expect(latest.version).toBeGreaterThan(50);
+    expect(latest.state.recent).toHaveLength(16); // 50 writes; history is capped, the object is not
     expect(latest.state.snapshots[id]).toMatchObject({ status: "committed", pinned: false });
     await releaseLease({ storage, namespace: ns }, lease);
   });

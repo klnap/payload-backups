@@ -67,7 +67,7 @@ describe("cleanup runs under the lease and never removes live or committed data"
   suiteWith(missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]))(
     "orphan removal (real PostgreSQL)",
     () => {
-      test("an orphan from a crashed run is removed by the next backup and the budget total drops", async () => {
+      test("an unverifiable orphan from a crashed run stays charged until an operator resolves it", async () => {
         const adminUrl = ADMIN_URL ?? "";
         const u = new URL(adminUrl);
         u.pathname = "/h_gap_cleanup_src";
@@ -92,18 +92,19 @@ describe("cleanup runs under the lease and never removes live or committed data"
 
         const before = await listSnapshots(ctx);
         expect(before.totalBytes).toBe(100);
-        expect((await planCleanup(ctx)).remove).toEqual([orphan]);
+        // The artifact has a reservation record and no manifest, so it cannot be verified and must not be
+        // removed: cleanup never deletes an object with a state entry. It stays charged (docs/coordination.md).
+        expect((await planCleanup(ctx)).remove).toEqual([]);
 
         const manifest = await createSnapshot(ctx, { connectionString: source });
 
         const after = await listSnapshots(ctx);
-        expect(after.incomplete.map((item) => item.id)).not.toContain(orphan);
+        expect(after.incomplete.map((item) => item.id)).toContain(orphan);
         expect(after.completed.map((item) => item.manifest.snapshotId)).toEqual([
           manifest.snapshotId,
         ]);
-        // The 100 orphan bytes no longer count: the total is exactly the committed snapshots.
         expect(after.totalBytes).toBe(
-          after.completed.reduce((sum, item) => sum + item.storedBytes, 0),
+          100 + after.completed.reduce((sum, item) => sum + item.storedBytes, 0),
         );
       });
     },

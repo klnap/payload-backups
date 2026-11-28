@@ -7,11 +7,11 @@ import type { BackupStorageAdapter } from "../src/core/storage.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 
 /**
- * Regression for the stale-recreate defect. A holder is suspended after its expiry check. Meanwhile
- * its lease lapses, a successor writes ten versions and prunes the holder's version number. When the
- * suspended create completes into the freed slot, the holder must not report success.
+ * Regression for the stale-write defect. A holder is suspended after its expiry check. Meanwhile
+ * its lease lapses and a successor writes ten times. When the suspended write completes
+ * against the object, the holder must report lost and must not report success.
  */
-describe("a stalled write that lands into a pruned version slot is rejected", () => {
+describe("a stalled write that lands after a takeover is rejected", () => {
   let dir: string;
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-chain-"));
@@ -30,12 +30,12 @@ describe("a stalled write that lands into a pruned version slot is rejected", ()
     const suspending: BackupStorageAdapter = {
       ...base,
       name: "suspend-before-create",
-      // Test double for the filesystem semantics: creates are link-based and an aborted create is removed.
+      // Test double: passes through to the filesystem adapter.
       coordinationSafe: true,
       put: async (key, file, options) => {
-        if (armed && key.includes("/state/")) {
+        if (armed && key.includes("/coordination/")) {
           armed = false;
-          // Suspension after the expiry check: the lease lapses and a successor writes ten versions.
+          // Suspension after the expiry check: the lease lapses and a successor writes ten times.
           clockMs += 60_000 + SKEW_MARGIN_MS + 1;
           const successor = await acquireLease(
             { storage: base, namespace: ns, now },
