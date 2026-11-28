@@ -192,12 +192,16 @@ export const acceptDispatch = async (
     );
   }
   assertCoordinationSafe(options.storage);
-  const keys = occurrenceKeys(options.namespace, occurrence.key);
+  // The Cloudflare dispatch key is namespace@instant. The Payload schedule uses schedule:instant for the same
+  // occurrence. Both map to one key so the two schedulers cannot run the same instant twice.
+  const instant = occurrence.key.slice(occurrence.key.indexOf("@") + 1);
+  const occurrenceKey = `schedule:${instant}`;
+  const keys = occurrenceKeys(options.namespace, occurrenceKey);
   const queuedAt = JSON.stringify({ queuedAt: new Date().toISOString() });
   if (!(await createMarker(options.storage, keys.queued, queuedAt))) return "duplicate";
   try {
     await payload.jobs.queue({
-      input: { occurrenceKey: occurrence.key, trigger: "scheduler" },
+      input: { occurrenceKey, trigger: "scheduler" },
       overrideAccess: true,
       queue: BACKUP_QUEUE,
       task: BACKUP_TASK_SLUG,

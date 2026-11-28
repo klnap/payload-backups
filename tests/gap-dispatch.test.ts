@@ -133,6 +133,15 @@ suite("signed scheduler dispatch queues one occurrence on the Payload route", ()
     expect(first.status).toBe(202);
     expect(await first.json()).toEqual({ key: occurrenceKey(NS, Date.parse(SCHEDULED_FOR)) });
     expect(await queuedJobs()).toBe(1);
+    // The same instant maps to the Payload schedule key, so a schedule run and a dispatch cannot both run it.
+    const queued = await payload.find({
+      collection: "payload-jobs" as never,
+      overrideAccess: true,
+      pagination: false,
+      where: { taskSlug: { equals: BACKUP_TASK_SLUG } } as never,
+    });
+    const input = (queued.docs[0] as unknown as { input: { occurrenceKey: string } }).input;
+    expect(input.occurrenceKey).toBe(`schedule:${new Date(SCHEDULED_FOR).toISOString()}`);
 
     const duplicate = await dispatch({ signed: true });
     expect(duplicate.status).toBe(200);
