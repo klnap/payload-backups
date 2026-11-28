@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { parseManifest } from "../src/core/manifest.js";
 import {
   decryptFile,
@@ -15,10 +15,11 @@ import {
   recipientFingerprint,
 } from "../src/encryption/age.js";
 import { generateIdentity } from "./support/age-keys.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 const run = promisify(execFile);
 // The reference age CLI is the implementation under test: skip the suite where it is not installed.
-const suite = Bun.which("age") && Bun.which("age-keygen") ? describe : describe.skip;
+const suite = suiteWith(missingPrerequisites(["age", "age-keygen"]));
 
 /** A valid X25519 recipient from the C2SP age specification. Used only for syntax checks. */
 const SPEC_RECIPIENT = "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj";

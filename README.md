@@ -9,7 +9,8 @@ Implemented so far:
 
 Not implemented yet: database adapters, storage adapters, snapshot lifecycle, capacity budgets,
 scheduling, Admin Panel, notifications, CLI, and restore. See [docs/design.md](docs/design.md) for
-the design, the verified upstream facts, and the open blockers.
+the design, the verified upstream facts, and the open blockers. Optional age encryption of artifacts is
+described in [docs/encryption.md](docs/encryption.md).
 
 ## Retention
 

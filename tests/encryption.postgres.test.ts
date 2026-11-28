@@ -4,10 +4,11 @@ import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { listPostgresArchive } from "../src/adapters/database/postgres.js";
 import { recipientFingerprint } from "../src/encryption/age.js";
 import { readState } from "../src/core/coordination.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 import {
   createSnapshot,
   listSnapshots,
@@ -21,7 +22,9 @@ import { generateIdentity, type TestIdentity } from "./support/age-keys.js";
 
 const run = promisify(execFile);
 const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
-const suite = ADMIN_URL && Bun.which("age") && Bun.which("age-keygen") ? describe : describe.skip;
+const suite = suiteWith(
+  missingPrerequisites(["age", "age-keygen", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]),
+);
 const CHILD = join(import.meta.dir, "support", "encryption-child.ts");
 const CLI = join(import.meta.dir, "..", "src", "cli", "index.ts");
 const NAMESPACE = "enc/pg";
