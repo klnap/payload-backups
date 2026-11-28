@@ -1,0 +1,30 @@
+{
+  "name": "payload-backups-admin-fixture",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --port 3100",
+    "build": "next build",
+    "start": "next start --port 3100",
+    "importmap": "payload generate:importmap",
+    "seed": "bun run scripts/seed.ts",
+    "e2e": "playwright test"
+  },
+  "dependencies": {
+    "@klnap/payload-backups": "./klnap-payload-backups-0.1.0.tgz",
+    "@payloadcms/db-postgres": "3.94.2",
+    "@payloadcms/next": "3.94.2",
+    "@payloadcms/ui": "3.94.2",
+    "graphql": "16.13.0",
+    "next": "16.4.6",
+    "payload": "3.94.2",
+    "react": "19.2.9",
+    "react-dom": "19.2.9"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/node": "^22",
+    "@types/react": "19.2.14",
+    "typescript": "7.0.2"
+  }
+}
