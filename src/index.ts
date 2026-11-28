@@ -36,3 +36,12 @@ export {
   type CloudflareSchedulerHealth,
 } from "./cloudflare/client.js";
 export { generateCloudflareProject } from "./cloudflare/generator.js";
+export {
+  checkDeletion,
+  deleteSnapshot,
+  type DeleteOptions,
+  type RestoreOptions,
+  restoreSnapshot,
+} from "./core/snapshots.js";
+export type { ManifestEncryption } from "./core/manifest.js";
+export { EncryptionError } from "./encryption/age.js";
