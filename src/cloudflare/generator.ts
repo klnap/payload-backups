@@ -372,6 +372,9 @@ const writeExisting = async (
   const states = await Promise.all(
     Object.entries(files).map(async ([relativePath, content]) => {
       const path = join(directory, relativePath);
+      // Check every component below the target before reading or writing, so a symlinked subdirectory
+      // (for example src) cannot redirect generated files outside the project.
+      await assertRealPath(directory, path);
       const current = await diskHash(path);
       const desired = sha256(content);
       const recorded = previous.files[relativePath];
@@ -409,6 +412,7 @@ const writeExisting = async (
     }
     hashes[entry.relativePath] = entry.desired;
     if (entry.state === "current") continue;
+    await assertRealPath(directory, entry.path);
     await ensureDirectory(directory, dirname(entry.path), created);
     if (entry.state === "create") {
       await writeNew(entry.path, entry.content, created, FILE_MODES[entry.relativePath]);

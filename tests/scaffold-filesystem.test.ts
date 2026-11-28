@@ -72,6 +72,24 @@ describe("generateCloudflareProject: writing", () => {
     expect(await exists(join(root, LOCK))).toBe(false);
   });
 
+  test("a symlinked subdirectory inside the target is refused and nothing outside is written", async () => {
+    const target = join(root, "workers", "payload-backups");
+    await run({ name: "payload-backups", directory: target });
+    // Replace the generated src directory with a symlink to a directory outside the application.
+    const { rm: removeDir, symlink } = await import("node:fs/promises");
+    await removeDir(join(target, "src"), { recursive: true, force: true });
+    await symlink(outside, join(target, "src"));
+    await writeFile(join(outside, "index.ts"), "// outside, must stay untouched\n");
+    await chmod(join(target, MANIFEST_FILE), 0o644);
+    const error = await failure(
+      run({ name: "payload-backups", directory: target, overwrite: true }),
+    );
+    expect(error.code).toBe("INVALID_TARGET_PATH");
+    expect(await readFile(join(outside, "index.ts"), "utf8")).toBe(
+      "// outside, must stay untouched\n",
+    );
+  });
+
   test("a repeated run on an unchanged project is a successful no-op", async () => {
     await run();
     const before = await readFile(join(root, PROJECT, "wrangler.jsonc"), "utf8");
