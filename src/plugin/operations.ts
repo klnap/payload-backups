@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Forbidden, type Payload, type PayloadRequest } from "payload";
-import type { BackupManifest } from "../core/manifest.js";
+import { type BackupManifest, sha256File } from "../core/manifest.js";
 import { postgresSourceFromPayloadAdapter, redactedTarget } from "../adapters/database/postgres.js";
 import {
   createSnapshot,
@@ -16,7 +16,7 @@ import {
   verifySnapshot,
 } from "../core/snapshots.js";
 import { BackupStorageError } from "../core/storage.js";
-import { reportIncident, resolveIncident } from "../notifications/send.js";
+import { notifyBackupCompleted, reportIncident, resolveIncident } from "../notifications/send.js";
 import {
   BACKUP_QUEUE,
   BACKUP_TASK_SLUG,
@@ -137,7 +137,9 @@ export const runBackup = async (
     { storage: options.storage, namespace: options.namespace },
     resolveDatabaseSource(payload, options.database),
   );
-  await createMarker(options.storage, keys.done, "");
+  // The snapshot is already committed. A failed done marker must not turn a successful backup into a
+  // reported failure. A later delivery then sees only the claim; after the run window it fails loudly.
+  await createMarker(options.storage, keys.done, "").catch(() => undefined);
   return { status: "completed", snapshotId: manifest.snapshotId };
 };
 
@@ -234,6 +236,10 @@ export const runBackupReported = async (
   }
   if (result.status === "completed") {
     await resolveIncident(payload, options.namespace, "backup-failed", "A backup committed again.");
+    // The snapshot is committed; a notification problem must not change that outcome.
+    await notifyBackupCompleted(payload, options.namespace, result.snapshotId).catch(
+      () => undefined,
+    );
   }
   return result;
 };
@@ -325,6 +331,17 @@ export const openBackupArtifact = async (
   const file = join(dir, "database.dump");
   try {
     await options.storage.get(record.manifest.artifact.key, file);
+    // Never serve bytes that do not match the committed manifest: the operator would restore them.
+    const { size } = await stat(file);
+    if (
+      size !== record.manifest.artifact.size ||
+      (await sha256File(file)) !== record.manifest.artifact.sha256
+    ) {
+      throw new SnapshotError(
+        "artifact-mismatch",
+        `Snapshot ${args.id} artifact does not match its manifest.`,
+      );
+    }
   } catch (error) {
     await cleanup();
     throw error;
