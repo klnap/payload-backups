@@ -94,10 +94,27 @@ first deployment:
      adopt or overwrite a Worker you did not create; choose another name.
    - If the command fails, read the error. Do not assume the name is free.
 5. Set the shared secret: `bunx wrangler secret put BACKUP_SCHEDULER_SECRET`. Use at least 32
-   random bytes and the same value in the Payload backups configuration.
-6. Set `BACKUP_DISPATCH_URL` in `wrangler.jsonc` to the Payload dispatch endpoint.
+   random bytes and the same value as `backups({ scheduler: { secret } })` in the Payload config.
+6. Set `BACKUP_DISPATCH_URL` in `wrangler.jsonc` to the Payload dispatch endpoint (see below).
 7. Deploy: `bunx wrangler deploy`. If it fails, stop with `WORKER_DEPLOYMENT_FAILED` and read the
    Wrangler output.
+
+### Dispatch endpoint
+
+The Worker sends each scheduled occurrence to this URL with a signed `POST`:
+
+```
+https://<payload-host>/api/payload-backups/dispatch
+```
+
+Replace `<payload-host>` with the public origin of the Payload application. The path uses Payload's
+default `/api` prefix; if the Payload config sets `routes.api`, use that prefix instead.
+
+The endpoint exists only when the Payload config passes `scheduler: { secret }` to `backups()`. It
+answers `401` to unsigned requests and to signatures outside the 300-second window, `202` when it
+queues the occurrence, and `200` with `"duplicate": true` for an occurrence it already queued. Each
+occurrence key is `<namespace>@<scheduledFor>`, and the job runs through the same occurrence claim
+as every other backup. The Worker treats `202` and `200` as success.
 
 The check in step 4 is not atomic against concurrent deployments. Another deployment can create the
 same name after the check and before step 7.
