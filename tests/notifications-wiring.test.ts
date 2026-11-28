@@ -1,19 +1,20 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { getPayload, type Payload, type PayloadRequest } from "payload";
 import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import type { BackupStorageAdapter } from "../src/core/storage.js";
-import { createFilesystemStorage } from "../src/storage/filesystem.js";
+import { BACKUP_SETTINGS_SLUG } from "../src/notifications/settings.js";
 import { backups } from "../src/plugin/backups.js";
 import { CUSTOM_KEY, runBackupReported } from "../src/plugin/operations.js";
 import type { ResolvedBackupsOptions } from "../src/plugin/options.js";
-import { BACKUP_SETTINGS_SLUG } from "../src/notifications/settings.js";
+import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { buildTestConfig } from "./payload/app/config.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 // Payload skips the dev schema push when a previous init in this process had the same schema. Each test
 // database needs its own tables, so force the push.
@@ -21,7 +22,9 @@ process.env.PAYLOAD_FORCE_DRIZZLE_PUSH = "true";
 
 const run = promisify(execFile);
 const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL ?? "";
-const suite = ADMIN_URL ? describe : describe.skip;
+const suite = suiteWith(
+  missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]),
+);
 const NAMESPACE = "test/wiring";
 const RECIPIENT = "ops@example.test";
 

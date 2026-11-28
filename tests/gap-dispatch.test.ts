@@ -1,18 +1,19 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { getPayload, type Payload, type PayloadRequest } from "payload";
+import { listSnapshots } from "../src/core/snapshots.js";
 import { backups } from "../src/plugin/backups.js";
 import { BACKUP_QUEUE, BACKUP_TASK_SLUG } from "../src/plugin/options.js";
-import { listSnapshots } from "../src/core/snapshots.js";
-import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { DISPATCH_PATH, occurrenceKey } from "../src/scheduler/protocol.js";
 import { signRequest } from "../src/scheduler/signing.js";
+import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { buildTestConfig } from "./payload/app/config.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 /**
  * Gap 2: the Cloudflare Worker dispatches each scheduled occurrence to a signed Payload route. The route
@@ -23,7 +24,9 @@ const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
 const SECRET = "gap-dispatch-test-secret-0123456789abcdef";
 const NS = "test/dispatch";
 const SCHEDULED_FOR = "2026-11-28T02:00:00.000Z";
-const suite = ADMIN_URL ? describe : describe.skip;
+const suite = suiteWith(
+  missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]),
+);
 
 suite("signed scheduler dispatch queues one occurrence on the Payload route", () => {
   const suffix = randomBytes(4).toString("hex");

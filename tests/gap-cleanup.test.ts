@@ -1,9 +1,9 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import { acquireLease } from "../src/core/coordination.js";
 import {
@@ -15,6 +15,7 @@ import {
 } from "../src/core/snapshots.js";
 import type { BackupStorageAdapter } from "../src/core/storage.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 import { snapshotIdAt, writeSyntheticSnapshot } from "./support/synthetic.js";
 
 /**
@@ -63,46 +64,48 @@ describe("cleanup runs under the lease and never removes live or committed data"
     await rm(dir, { recursive: true, force: true });
   });
 
-  test.skipIf(!ADMIN_URL)(
-    "an orphan from a crashed run is removed by the next backup and the budget total drops",
-    async () => {
-      const adminUrl = ADMIN_URL ?? "";
-      const u = new URL(adminUrl);
-      u.pathname = "/h_gap_cleanup_src";
-      const source = u.toString();
-      const admin = (sql: string) =>
-        run("psql", ["--no-password", "-v", "ON_ERROR_STOP=1", "-tAX", "-c", sql, adminUrl], {
-          env: { ...process.env, ...libpqEnvironment(adminUrl) },
+  suiteWith(missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]))(
+    "orphan removal (real PostgreSQL)",
+    () => {
+      test("an orphan from a crashed run is removed by the next backup and the budget total drops", async () => {
+        const adminUrl = ADMIN_URL ?? "";
+        const u = new URL(adminUrl);
+        u.pathname = "/h_gap_cleanup_src";
+        const source = u.toString();
+        const admin = (sql: string) =>
+          run("psql", ["--no-password", "-v", "ON_ERROR_STOP=1", "-tAX", "-c", sql, adminUrl], {
+            env: { ...process.env, ...libpqEnvironment(adminUrl) },
+          });
+        await admin('drop database if exists "h_gap_cleanup_src" with (force)');
+        await admin('create database "h_gap_cleanup_src"');
+        await run("psql", ["-tAX", "-c", "create table t (id int)", source], {
+          env: { ...process.env, ...libpqEnvironment(source) },
         });
-      await admin('drop database if exists "h_gap_cleanup_src" with (force)');
-      await admin('create database "h_gap_cleanup_src"');
-      await run("psql", ["-tAX", "-c", "create table t (id int)", source], {
-        env: { ...process.env, ...libpqEnvironment(source) },
+
+        const storage = createFilesystemStorage(join(dir, "orphan"));
+        const ns = "gap/cleanup-orphan";
+        const clock = clockAt(T0);
+        const ctx = { storage, namespace: ns, now: clock.now };
+        const orphan = snapshotIdAt("2026-11-28T00:00:00Z", "0badc0de");
+        await crashedUpload(storage, ctx, orphan, T0 + HOUR, dir);
+        clock.advance(DAY + HOUR);
+
+        const before = await listSnapshots(ctx);
+        expect(before.totalBytes).toBe(100);
+        expect((await planCleanup(ctx)).remove).toEqual([orphan]);
+
+        const manifest = await createSnapshot(ctx, { connectionString: source });
+
+        const after = await listSnapshots(ctx);
+        expect(after.incomplete.map((item) => item.id)).not.toContain(orphan);
+        expect(after.completed.map((item) => item.manifest.snapshotId)).toEqual([
+          manifest.snapshotId,
+        ]);
+        // The 100 orphan bytes no longer count: the total is exactly the committed snapshots.
+        expect(after.totalBytes).toBe(
+          after.completed.reduce((sum, item) => sum + item.storedBytes, 0),
+        );
       });
-
-      const storage = createFilesystemStorage(join(dir, "orphan"));
-      const ns = "gap/cleanup-orphan";
-      const clock = clockAt(T0);
-      const ctx = { storage, namespace: ns, now: clock.now };
-      const orphan = snapshotIdAt("2026-11-28T00:00:00Z", "0badc0de");
-      await crashedUpload(storage, ctx, orphan, T0 + HOUR, dir);
-      clock.advance(DAY + HOUR);
-
-      const before = await listSnapshots(ctx);
-      expect(before.totalBytes).toBe(100);
-      expect((await planCleanup(ctx)).remove).toEqual([orphan]);
-
-      const manifest = await createSnapshot(ctx, { connectionString: source });
-
-      const after = await listSnapshots(ctx);
-      expect(after.incomplete.map((item) => item.id)).not.toContain(orphan);
-      expect(after.completed.map((item) => item.manifest.snapshotId)).toEqual([
-        manifest.snapshotId,
-      ]);
-      // The 100 orphan bytes no longer count: the total is exactly the committed snapshots.
-      expect(after.totalBytes).toBe(
-        after.completed.reduce((sum, item) => sum + item.storedBytes, 0),
-      );
     },
   );
 

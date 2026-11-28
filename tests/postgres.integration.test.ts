@@ -1,9 +1,9 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   libpqEnvironment,
   postgresSourceFromPayloadAdapter,
@@ -12,13 +12,14 @@ import {
   createSnapshot,
   listSnapshots,
   pinSnapshot,
-  type SnapshotContext,
-  SnapshotError,
   pruneSnapshots,
   restoreSnapshot,
+  type SnapshotContext,
+  SnapshotError,
   verifySnapshot,
 } from "../src/core/snapshots.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 const run = promisify(execFile);
 const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
@@ -68,8 +69,9 @@ const FIXTURE_SQL = `
   insert into app_private.secrets values ('k', 'v');
 `;
 
-const PG_AVAILABLE = Boolean(ADMIN_URL);
-const suite = PG_AVAILABLE ? describe : describe.skip;
+const suite = suiteWith(
+  missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]),
+);
 
 suite("PostgreSQL vertical slice (real database)", () => {
   let workDir: string;
@@ -233,9 +235,3 @@ suite("PostgreSQL vertical slice (real database)", () => {
     expect(postgresSourceFromPayloadAdapter({ poolOptions: {} })).toBeUndefined();
   });
 });
-
-if (!PG_AVAILABLE) {
-  console.warn(
-    "PAYLOAD_BACKUPS_TEST_POSTGRES_URL is not set: PostgreSQL integration tests were NOT executed.",
-  );
-}

@@ -1,17 +1,18 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createLocalReq, type Payload, type PayloadRequest, getPayload } from "payload";
+import { createLocalReq, getPayload, type Payload, type PayloadRequest } from "payload";
 import { libpqEnvironment } from "../../src/adapters/database/postgres.js";
 import { listSnapshots, restoreSnapshot, verifySnapshot } from "../../src/core/snapshots.js";
-import { createFilesystemStorage } from "../../src/storage/filesystem.js";
 import { backups } from "../../src/plugin/backups.js";
 import { listBackups, queueBackup } from "../../src/plugin/operations.js";
 import { BACKUP_QUEUE, BACKUP_TASK_SLUG } from "../../src/plugin/options.js";
+import { createFilesystemStorage } from "../../src/storage/filesystem.js";
+import { missingPrerequisites, suiteWith } from "../support/prerequisites.js";
 import { buildTestConfig } from "./app/config.js";
 
 const run = promisify(execFile);
@@ -77,7 +78,9 @@ const SCHEMA_SQL =
   "select table_name || '.' || column_name || ':' || data_type || ':' || is_nullable " +
   "from information_schema.columns where table_schema = 'public' order by 1";
 
-const suite = ADMIN_URL ? describe : describe.skip;
+const suite = suiteWith(
+  missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]),
+);
 
 suite("Payload 3.94.2 application: backup, restore, and reopen", () => {
   const suffix = randomBytes(4).toString("hex");
