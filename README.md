@@ -1,16 +1,35 @@
 # @klnap/payload-backups
 
-Database backups for Payload CMS. Status: early development, not released.
+Database backups for Payload CMS. Status: private and unpublished (version `0.1.0`). The package
+stays private until a release is authorized.
 
-Implemented so far:
+## Status
 
-- `selectRetention()`: deterministic grandfather-father-son (GFS) retention selection over UTC
-  calendar periods, with pinned snapshots and protection of the three newest completed snapshots.
+Implemented on `main`:
 
-Not implemented yet: database adapters, storage adapters, snapshot lifecycle, capacity budgets,
-scheduling, Admin Panel, notifications, CLI, and restore. See [docs/design.md](docs/design.md) for
-the design, the verified upstream facts, and the open blockers. Optional age encryption of artifacts is
-described in [docs/encryption.md](docs/encryption.md).
+- Backups of the PostgreSQL, SQLite and libSQL, Cloudflare D1 and MongoDB databases, with immutable
+  snapshots and verified manifests. See [docs/database-compatibility.md](docs/database-compatibility.md).
+- Grandfather-father-son retention with pins and an optional capacity budget. See
+  [Retention](#retention).
+- Optional age encryption of artifacts through `backups({ encryption })`. See
+  [docs/encryption.md](docs/encryption.md).
+- Storage on the filesystem and on Cloudflare R2.
+- Native Payload Jobs scheduling, and a Cloudflare Worker scheduler with a signed dispatch route.
+  See [docs/cloudflare-deployment.md](docs/cloudflare-deployment.md).
+- Coordination of snapshot mutations under a namespace lease. See
+  [docs/coordination.md](docs/coordination.md).
+- Admin view for status, snapshot history and snapshot delete. See [docs/admin.md](docs/admin.md).
+- Notifications through Payload's email adapter. See [docs/notifications.md](docs/notifications.md).
+- The `payload-backups` CLI: `list`, `create`, `download`, `verify`, `pin`, `unpin`, `prune`,
+  `cleanup`, `delete`, `restore`, `doctor` and `init cloudflare`. See [docs/cli.md](docs/cli.md).
+
+Open items:
+
+- R2 coordination is fail-closed for backup mutations until the corrected protocol is verified.
+  Backup mutations on R2 are refused until then.
+- Live provider verification is pending. See [docs/requirements-evidence.md](docs/requirements-evidence.md)
+  for what was executed.
+- Performance measurements are local only. See [docs/performance.md](docs/performance.md).
 
 ## Retention
 
@@ -33,7 +52,7 @@ decision.prune; // snapshot IDs outside every rule, newest first
 
 ## Development
 
-Bun is the development runtime; the package targets Node.js `>=22.14.0` and Payload `~3.94.2`.
+Bun is the development runtime. `package.json` declares `"node": "^22.23.5 || ^24.22.3 || >=26.13.1"` and Payload `~3.94.2`.
 
 ```sh
 bun install --frozen-lockfile
