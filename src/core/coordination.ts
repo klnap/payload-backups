@@ -5,67 +5,83 @@ import { join } from "node:path";
 import { assertNamespace, type BackupStorageAdapter } from "./storage.js";
 
 /**
- * Coordination ledger: the single authority for namespace state.
+ * Coordination state: the single authority for namespace state.
  *
- * Model. The ledger is a sequence of immutable entries `<ns>/ledger/<index>.json`. An entry is
- * appended by creating index N+1 with a no-overwrite put. Two appenders can never both create
- * the same index, so the ledger is linearizable with respect to the storage adapter's atomic
- * create. Validity is a pure function of the ledger prefix, evaluated when the ledger is read:
+ * Model. The authoritative state is a bounded JSON object per version, `<ns>/state/<version>.json`.
+ * Version V+1 is written only by creating that object with a no-overwrite put, so at most one
+ * writer can create it. That create is a compare-and-swap on the version number. A writer reads the
+ * highest version, computes the next state, and creates V+1. If V+1 exists, another writer won: the
+ * writer re-reads and recomputes. Nothing is ever overwritten.
  *
- * - `takeover` E is valid iff E is the next epoch and the previous lease was released, or had
- *   expired by the taker's clock (`acquiredAt >= expiresAt` of the previous lease).
- * - `release` for E is valid iff E is the active epoch.
- * - Every other entry (commit, reserve, abort, delete, pin) is valid iff its epoch is the active
- *   epoch at its position in the ledger.
+ * Authority. Every write re-checks the lease (epoch and token) against the freshest version it reads,
+ * inside the same create loop. A superseded holder either fails its create or is rejected on the
+ * re-check, so it cannot publish or delete, even if its storage writes succeed.
  *
- * Publication, deletion, pinning, and reservation are authorized by the ledger position, not by a
- * check made before a separate write. A stale holder whose takeover entry is already superseded
- * produces entries that every reader treats as invalid, so it cannot publish or delete, even if
- * its storage writes succeed.
+ * Reads. A read lists the state prefix, takes the highest version, and fetches it. Cost depends on
+ * the retained versions and the size of one state object, never on the number of past writes.
  *
- * Timing assumption: lease expiry uses the clocks of the runners. Clock skew shorter than the
- * lease TTL margin is required. A holder that is delayed beyond its reservation deadline must stop
- * uploading (enforced by `reservedUntil`); after that deadline its in-flight bytes are the only
- * physical objects left, and they are counted by listing.
+ * Retention. After a successful create at V, versions up to V-9 are deleted. Readers use only the
+ * highest version and writers create only above it, so a deleted version is never needed again.
  *
- * Limitations: every reader replays the whole ledger, so cost grows with history. Compaction into a
- * checkpoint entry is not implemented yet.
+ * Timing assumption: lease expiry uses the clocks of the runners. Clock skew shorter than
+ * `SKEW_MARGIN_MS` is required. A holder that is delayed beyond its reservation deadline must stop
+ * uploading (enforced by `reservedUntil`). Its in-flight bytes are then counted by listing, and only
+ * while they are physically present.
  */
 
 export class LeaseError extends Error {
-  /** "unknown": the entry was appended but its validity could not be read. Confirm before retrying. */
+  /** "unknown": a state version may have been written, but the outcome could not be read. */
   readonly code: "busy" | "lost" | "unknown";
-  readonly entryIndex: number | undefined;
+  /** The state version the failed write was trying to create, when known. */
+  readonly version: number | undefined;
 
-  constructor(code: LeaseError["code"], message: string, entryIndex?: number) {
+  constructor(code: LeaseError["code"], message: string, version?: number) {
     super(message);
     this.name = "LeaseError";
     this.code = code;
-    this.entryIndex = entryIndex;
+    this.version = version;
   }
 }
 
-type Positioned = { index: number; epoch: number };
+export type LeaseRecord = {
+  owner: string;
+  token: string;
+  acquiredAt: number;
+  expiresAt: number;
+  released: boolean;
+};
 
-export type LedgerEntry =
-  | (Positioned & {
-      type: "takeover";
-      owner: string;
-      token: string;
-      acquiredAt: number;
-      expiresAt: number;
-    })
-  | (Positioned & { type: "release" })
-  | (Positioned & { type: "commit"; snapshotId: string; manifestSha256: string; bytes: number })
-  | (Positioned & { type: "reserve"; snapshotId: string; bytes: number; reservedUntil: number })
-  | (Positioned & { type: "abort"; snapshotId: string })
-  | (Positioned & { type: "delete"; snapshotId: string })
-  | (Positioned & { type: "pin"; snapshotId: string; pinned: boolean });
+/** A snapshot's state. Committed snapshots that are fully deleted have no entry at all. */
+export type SnapshotState =
+  | { status: "reserved"; createdAt: number; bytes: number; reservedUntil: number; pinned: boolean }
+  | {
+      status: "committed";
+      createdAt: number;
+      bytes: number;
+      manifestSha256: string;
+      pinned: boolean;
+    }
+  | { status: "deleting"; createdAt: number; bytes: number; pinned: boolean };
 
-type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+export type NamespaceState = {
+  /** Random per write. Lets an ambiguous create be confirmed by reading the version back. */
+  changeId: string;
+  epoch: number;
+  lease: LeaseRecord | undefined;
+  snapshots: Record<string, SnapshotState>;
+};
 
-/** Fields supplied by a holder. `epoch` is filled by the lease, `index` by the ledger. */
-export type EntryBody = DistributiveOmit<LedgerEntry, "index" | "epoch">;
+/** A change applied under the lease. The lease check always runs before the change. */
+export type StateChange =
+  | { type: "reserve"; snapshotId: string; bytes: number; reservedUntil: number }
+  | { type: "commit"; snapshotId: string; manifestSha256: string; bytes: number }
+  | { type: "abort"; snapshotId: string }
+  | { type: "delete"; snapshotId: string }
+  | { type: "purge"; snapshotId: string }
+  | { type: "pin"; snapshotId: string; pinned: boolean };
+
+/** Checked against the freshest state inside the write loop. Throw to refuse the write. */
+export type StateGuard = (state: NamespaceState) => Promise<void>;
 
 export type LeaseContext = {
   storage: BackupStorageAdapter;
@@ -81,169 +97,255 @@ export type Lease = {
   /** Throws `LeaseError("lost")` unless this lease is the active epoch right now. */
   assertHeld: () => Promise<void>;
   /**
-   * Appends an entry under this lease and confirms it is valid in the ledger. Throws
-   * `LeaseError("lost")` if the entry was superseded. The entry is then inert for every reader.
+   * Applies a change under this lease as the next state version. Throws `LeaseError("lost")` if the
+   * lease was superseded or expired, and `LeaseError("unknown")` if the outcome cannot be confirmed.
    */
-  record: (body: EntryBody) => Promise<LedgerEntry>;
+  record: (change: StateChange, guard?: StateGuard) => Promise<void>;
 };
 
-const MAX_APPEND_ATTEMPTS = 64;
+const MAX_WRITE_ATTEMPTS = 64;
+const READ_ATTEMPTS = 3;
+/** Versions kept behind the highest one: V-8..V. */
+const RETAINED_VERSIONS = 9;
 /**
  * Extra margin a taker must wait beyond the previous expiry. It covers bounded clock skew between
  * runners. A taker whose clock runs ahead by more than this margin can still break fencing.
  */
 export const SKEW_MARGIN_MS = 60_000;
-const indexedKey = (ns: string, index: number) =>
-  `${ns}/ledger/${String(index).padStart(12, "0")}.json`;
 const nowMs = (ctx: LeaseContext) => (ctx.now ?? (() => new Date()))().getTime();
+const stateKey = (ns: string, version: number) =>
+  `${ns}/state/${String(version).padStart(12, "0")}.json`;
+const versionPattern = (ns: string) => new RegExp(`^${ns}/state/(\\d{12})\\.json$`);
 
-/**
- * Ledger entries are immutable and never deleted, so a decoded entry can be cached per adapter
- * instance and namespace. Only the key listing is repeated on each read. Each reader still derives
- * validity from the full ledger, so the cache affects cost, not semantics.
- */
-const entryCache = new WeakMap<BackupStorageAdapter, Map<string, Map<number, LedgerEntry>>>();
+const emptyState = (): NamespaceState => ({
+  changeId: "",
+  epoch: 0,
+  lease: undefined,
+  snapshots: {},
+});
 
-/** Reads every ledger entry in index order. */
-export const readLedger = async (
+const parseState = (text: string): NamespaceState => {
+  const value = JSON.parse(text) as Partial<NamespaceState>;
+  if (
+    typeof value.changeId !== "string" ||
+    !Number.isSafeInteger(value.epoch) ||
+    typeof value.snapshots !== "object" ||
+    value.snapshots === null
+  ) {
+    throw new Error("Malformed coordination state.");
+  }
+  return value as NamespaceState;
+};
+
+const loadVersion = async (
   storage: BackupStorageAdapter,
   namespace: string,
-): Promise<LedgerEntry[]> => {
+  version: number,
+): Promise<NamespaceState> => {
+  const dir = await mkdtemp(join(tmpdir(), "pb-state-"));
+  try {
+    const file = join(dir, "state.json");
+    await storage.get(stateKey(namespace, version), file);
+    return parseState(await readFile(file, "utf8"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+const readLatest = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+): Promise<{ version: number; state: NamespaceState }> => {
+  const pattern = versionPattern(namespace);
+  let latest = 0;
+  for await (const object of storage.list(`${namespace}/state/`)) {
+    const match = pattern.exec(object.key);
+    if (match) latest = Math.max(latest, Number(match[1]));
+  }
+  if (latest === 0) return { version: 0, state: emptyState() };
+  return { version: latest, state: await loadVersion(storage, namespace, latest) };
+};
+
+/**
+ * Reads the highest state version. A version pruned between the listing and the fetch is a normal
+ * race, so the read is retried; a read that keeps failing is thrown, never assumed to be empty.
+ */
+export const readState = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+): Promise<{ version: number; state: NamespaceState }> => {
   assertNamespace(namespace);
-  const keys: { index: number; key: string }[] = [];
-  // Exact match on direct children only: a nested namespace's ledger must never read as ours.
-  const entryPattern = new RegExp(`^${namespace}/ledger/(\\d{12})\\.json$`);
-  for await (const object of storage.list(`${namespace}/ledger/`)) {
-    const match = entryPattern.exec(object.key);
-    if (match) keys.push({ index: Number(match[1]), key: object.key });
-  }
-  keys.sort((x, y) => x.index - y.index);
-  let perNamespace = entryCache.get(storage);
-  if (!perNamespace) {
-    perNamespace = new Map();
-    entryCache.set(storage, perNamespace);
-  }
-  let cache = perNamespace.get(namespace);
-  if (!cache) {
-    cache = new Map();
-    perNamespace.set(namespace, cache);
-  }
-  const missing = keys.filter(({ index }) => !cache.has(index));
-  if (missing.length > 0) {
-    const dir = await mkdtemp(join(tmpdir(), "pb-ledger-"));
+  let lastError: unknown;
+  for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
     try {
-      for (const { index, key } of missing) {
-        const file = join(dir, `${index}.json`);
-        await storage.get(key, file);
-        cache.set(index, JSON.parse(await readFile(file, "utf8")) as LedgerEntry);
-      }
-    } finally {
-      await rm(dir, { recursive: true, force: true });
+      return await readLatest(storage, namespace);
+    } catch (error) {
+      lastError = error;
     }
   }
-  return keys.map(({ index }) => cache.get(index) as LedgerEntry);
+  throw lastError;
 };
 
-/** Atomically appends one entry: the index is the next free one, claimed by a no-overwrite create. */
-const appendLedger = async (
+const createVersion = async (
   storage: BackupStorageAdapter,
   namespace: string,
-  body: Record<string, unknown>,
-): Promise<LedgerEntry> => {
-  for (let attempt = 0; attempt < MAX_APPEND_ATTEMPTS; attempt++) {
-    const entries = await readLedger(storage, namespace);
-    const index = (entries.at(-1)?.index ?? 0) + 1;
-    const entry = { ...body, index } as LedgerEntry;
-    const dir = await mkdtemp(join(tmpdir(), "pb-ledger-"));
-    try {
-      const file = join(dir, "entry.json");
-      await writeFile(file, `${JSON.stringify(entry)}\n`);
-      await storage.put(indexedKey(namespace, index), file, { overwrite: false });
-      return entry;
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "exists")) throw error;
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+  version: number,
+  state: NamespaceState,
+): Promise<void> => {
+  const dir = await mkdtemp(join(tmpdir(), "pb-state-"));
+  try {
+    const file = join(dir, "state.json");
+    await writeFile(file, `${JSON.stringify(state)}\n`);
+    await storage.put(stateKey(namespace, version), file, { overwrite: false });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
-  throw new LeaseError("busy", `Ledger contention for ${namespace}: append did not succeed.`);
 };
 
-export type LedgerState = {
-  /** Indices of entries valid under the ledger's rules. */
-  valid: Set<number>;
-  /** The most recent valid takeover, if any. `active` is false after a valid release. */
-  current:
-    | { epoch: number; active: boolean; expiresAt: number; owner: string; token: string }
-    | undefined;
-};
-
-/** Pure replay of the ledger. Used by every reader and by every holder after appending. */
-export const replayLedger = (entries: readonly LedgerEntry[]): LedgerState => {
-  let epoch = 0;
-  let active = false;
-  let expiresAt = 0;
-  let owner = "";
-  let token = "";
-  const valid = new Set<number>();
-  for (const entry of entries) {
-    let ok: boolean;
-    if (entry.type === "takeover") {
-      ok = entry.epoch === epoch + 1 && (!active || entry.acquiredAt >= expiresAt + SKEW_MARGIN_MS);
-      if (ok) {
-        epoch = entry.epoch;
-        active = true;
-        expiresAt = entry.expiresAt;
-        owner = entry.owner;
-        token = entry.token;
+/** Best effort: a failed prune leaves extra versions, never a wrong state, so its errors are ignored. */
+const pruneVersions = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+  latest: number,
+): Promise<void> => {
+  try {
+    const pattern = versionPattern(namespace);
+    for await (const object of storage.list(`${namespace}/state/`)) {
+      const match = pattern.exec(object.key);
+      if (match && Number(match[1]) <= latest - RETAINED_VERSIONS) {
+        await storage.delete(object.key);
       }
-    } else if (entry.type === "release") {
-      ok = active && entry.epoch === epoch;
-      if (ok) active = false;
-    } else {
-      ok = active && entry.epoch === epoch;
     }
-    if (ok) valid.add(entry.index);
+  } catch {
+    // Retried by the next successful write.
   }
-  return {
-    valid,
-    current: epoch > 0 ? { epoch, active, expiresAt, owner, token } : undefined,
-  };
-};
-
-const readState = async (ctx: LeaseContext) => {
-  const entries = await readLedger(ctx.storage, ctx.namespace);
-  return { entries, state: replayLedger(entries) };
 };
 
 /**
- * Confirms whether an entry appended by a holder is valid, after an "unknown" outcome. The ledger is
- * the only evidence: an object existing in storage proves nothing about publication.
+ * Decides whether an ambiguous create (error after the request may have been sent) was applied.
+ * Only the stored version carrying this write's change ID counts. An unreadable outcome is never
+ * assumed to be a failure or a success.
  */
-export const confirmLedgerEntry = async (ctx: LeaseContext, index: number): Promise<boolean> =>
-  (await readStateRetrying(ctx)).valid.has(index);
+const confirmVersion = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+  version: number,
+  changeId: string,
+): Promise<boolean> => {
+  try {
+    const latest = await readState(storage, namespace);
+    if (latest.version < version) return false;
+    const written =
+      latest.version === version ? latest.state : await loadVersion(storage, namespace, version);
+    return written.changeId === changeId;
+  } catch (error) {
+    throw new LeaseError(
+      "unknown",
+      `State version ${version} of ${namespace} may have been written, but its outcome could not be read: ${String(error)}`,
+      version,
+    );
+  }
+};
+
+/**
+ * Applies `apply` to the freshest state and creates the next version. Returns the written state, or
+ * undefined when `apply` makes no change. A lost create race re-reads and recomputes.
+ */
+const transition = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+  apply: (state: NamespaceState) => Promise<NamespaceState | undefined>,
+): Promise<NamespaceState | undefined> => {
+  for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+    const { version, state } = await readState(storage, namespace);
+    const draft = await apply(state);
+    if (!draft) return undefined;
+    const next: NamespaceState = { ...draft, changeId: randomBytes(16).toString("hex") };
+    try {
+      await createVersion(storage, namespace, version + 1, next);
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "exists") continue;
+      if (await confirmVersion(storage, namespace, version + 1, next.changeId)) {
+        await pruneVersions(storage, namespace, version + 1);
+        return next;
+      }
+      throw error;
+    }
+    await pruneVersions(storage, namespace, version + 1);
+    return next;
+  }
+  throw new LeaseError("busy", `State contention for ${namespace}: write did not succeed.`);
+};
+
+const holds = (state: NamespaceState, info: { epoch: number; token: string }): boolean =>
+  state.epoch === info.epoch &&
+  state.lease !== undefined &&
+  !state.lease.released &&
+  state.lease.token === info.token;
+
+const applyChange = (
+  state: NamespaceState,
+  change: StateChange,
+  now: number,
+): NamespaceState | undefined => {
+  const snapshots = { ...state.snapshots };
+  const id = change.snapshotId;
+  const prior = snapshots[id];
+  switch (change.type) {
+    case "reserve":
+      snapshots[id] = {
+        status: "reserved",
+        createdAt: now,
+        bytes: change.bytes,
+        reservedUntil: change.reservedUntil,
+        pinned: false,
+      };
+      break;
+    case "commit":
+      // Already published: a second writer must not apply the same commit again.
+      if (prior?.status === "committed") return undefined;
+      snapshots[id] = {
+        status: "committed",
+        createdAt: prior?.createdAt ?? now,
+        bytes: change.bytes,
+        manifestSha256: change.manifestSha256,
+        pinned: prior?.pinned ?? false,
+      };
+      break;
+    case "abort":
+      if (prior?.status !== "reserved") return undefined;
+      delete snapshots[id];
+      break;
+    case "delete":
+      if (prior?.status !== "committed") return undefined;
+      snapshots[id] = {
+        status: "deleting",
+        createdAt: prior.createdAt,
+        bytes: prior.bytes,
+        pinned: prior.pinned,
+      };
+      break;
+    case "purge":
+      if (prior?.status !== "deleting") return undefined;
+      delete snapshots[id];
+      break;
+    case "pin":
+      if (prior?.status !== "committed") return undefined;
+      snapshots[id] = { ...prior, pinned: change.pinned };
+      break;
+  }
+  return { ...state, snapshots };
+};
 
 /**
  * Read-only check: true while a holder's lease is active by the same rule acquisition uses. It never
  * writes, so it cannot disturb a live holder.
  */
 export const namespaceLeaseHeld = async (ctx: LeaseContext): Promise<boolean> => {
-  const { state } = await readState(ctx);
-  return Boolean(state.current?.active && nowMs(ctx) < state.current.expiresAt + SKEW_MARGIN_MS);
-};
-
-/** Creates a lease handle. Every method re-reads the ledger, so no cached state is trusted. */
-const readStateRetrying = async (ctx: LeaseContext): Promise<LedgerState> => {
-  // A failed read after a successful append must not be reported as a failed write. Retry the read.
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      return (await readState(ctx)).state;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  throw lastError;
+  const { state } = await readState(ctx.storage, ctx.namespace);
+  return Boolean(
+    state.lease && !state.lease.released && nowMs(ctx) < state.lease.expiresAt + SKEW_MARGIN_MS,
+  );
 };
 
 const makeLease = (
@@ -252,41 +354,29 @@ const makeLease = (
 ): Lease => ({
   ...info,
   assertHeld: async () => {
-    const { state } = await readState(ctx);
-    const expired = nowMs(ctx) >= info.expiresAt;
-    if (expired || !state.current || !state.current.active || state.current.epoch !== info.epoch) {
+    const { state } = await readState(ctx.storage, ctx.namespace);
+    if (nowMs(ctx) >= info.expiresAt || !holds(state, info)) {
       throw new LeaseError("lost", `Lease ${info.epoch} for ${ctx.namespace} is no longer held.`);
     }
   },
-  record: async (body) => {
-    // Fail closed past our own expiry. A takeover cannot start before expiry plus the skew margin.
-    if (nowMs(ctx) >= info.expiresAt) {
-      throw new LeaseError(
-        "lost",
-        `Lease ${info.epoch} for ${ctx.namespace} expired before this write.`,
-      );
-    }
-    const entry = await appendLedger(ctx.storage, ctx.namespace, { ...body, epoch: info.epoch });
-    let state: LedgerState;
-    try {
-      state = await readStateRetrying(ctx);
-    } catch (error) {
-      throw new LeaseError(
-        "unknown",
-        `Ledger entry ${entry.index} (${body.type}) was appended, but its validity could not be read: ${String(error)}`,
-        entry.index,
-      );
-    }
-    if (!state.valid.has(entry.index)) {
-      throw new LeaseError("lost", `Ledger entry ${entry.index} (${body.type}) was superseded.`);
-    }
-    return entry;
+  record: async (change, guard) => {
+    await transition(ctx.storage, ctx.namespace, async (state) => {
+      // Fail closed past our own expiry, and refuse when a newer epoch or another token holds the lease.
+      if (nowMs(ctx) >= info.expiresAt || !holds(state, info)) {
+        throw new LeaseError(
+          "lost",
+          `Lease ${info.epoch} for ${ctx.namespace} is expired or superseded; ${change.type} refused.`,
+        );
+      }
+      await guard?.(state);
+      return applyChange(state, change, nowMs(ctx));
+    });
   },
 });
 
 /**
  * Acquires the namespace lease or throws `LeaseError("busy")`. A takeover is valid only after the
- * previous lease has been released or has expired by the taker's clock.
+ * previous lease has been released or has expired by the taker's clock plus the skew margin.
  */
 export const acquireLease = async (
   ctx: LeaseContext,
@@ -297,32 +387,35 @@ export const acquireLease = async (
   if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
     throw new RangeError("Lease TTL must be a positive integer number of milliseconds.");
   }
-  const { state } = await readState(ctx);
-  const now = nowMs(ctx);
-  if (state.current?.active && now < state.current.expiresAt + SKEW_MARGIN_MS) {
-    throw new LeaseError("busy", `Namespace ${ctx.namespace} is leased by ${state.current.owner}.`);
-  }
-  const epoch = (state.current?.epoch ?? 0) + 1;
   const token = randomBytes(16).toString("hex");
-  const expiresAt = now + ttlMs;
-  const entry = await appendLedger(ctx.storage, ctx.namespace, {
-    type: "takeover",
-    epoch,
-    owner,
-    token,
-    acquiredAt: now,
-    expiresAt,
+  const written = await transition(ctx.storage, ctx.namespace, async (state) => {
+    const now = nowMs(ctx);
+    if (state.lease && !state.lease.released && now < state.lease.expiresAt + SKEW_MARGIN_MS) {
+      throw new LeaseError("busy", `Namespace ${ctx.namespace} is leased by ${state.lease.owner}.`);
+    }
+    return {
+      ...state,
+      epoch: state.epoch + 1,
+      lease: { owner, token, acquiredAt: now, expiresAt: now + ttlMs, released: false },
+    };
   });
-  const after = await readState(ctx);
-  if (!after.state.valid.has(entry.index)) {
+  if (!written?.lease) {
     throw new LeaseError("busy", `Namespace ${ctx.namespace} was leased concurrently.`);
   }
-  return makeLease(ctx, { epoch, owner, token, expiresAt });
+  return makeLease(ctx, {
+    epoch: written.epoch,
+    owner,
+    token,
+    expiresAt: written.lease.expiresAt,
+  });
 };
 
-/** Releases the lease. A superseded lease cannot release the newer holder: its entry is inert. */
+/** Releases the lease. A superseded lease cannot release the newer holder: it makes no change. */
 export const releaseLease = async (ctx: LeaseContext, lease: Lease): Promise<void> => {
-  await appendLedger(ctx.storage, ctx.namespace, { type: "release", epoch: lease.epoch });
+  await transition(ctx.storage, ctx.namespace, async (state) => {
+    if (!holds(state, lease) || !state.lease) return undefined;
+    return { ...state, lease: { ...state.lease, released: true } };
+  });
 };
 
 /** Runs `work` under the namespace lease and always attempts release. */

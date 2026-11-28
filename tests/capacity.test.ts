@@ -1,15 +1,17 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { planAdaptiveReduction, reductionRankOf, reserveBytesFor } from "../src/core/capacity.js";
-import { withLease } from "../src/core/coordination.js";
+import { acquireLease, readState, SKEW_MARGIN_MS, withLease } from "../src/core/coordination.js";
 import {
+  admitReservation,
   listSnapshots,
   pruneSnapshots,
   reserveAfterCommit,
   type SnapshotContext,
 } from "../src/core/snapshots.js";
+import type { BackupStorageAdapter } from "../src/core/storage.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { snapshotIdAt, writeSyntheticSnapshot } from "./support/synthetic.js";
 
@@ -267,3 +269,116 @@ describe("post-commit reduction on real storage", () => {
 
 const snapshotIdFor = (day: string) =>
   snapshotIdAt(`${day}T02:00:00.000Z`, day.replaceAll("-", ""));
+
+/**
+ * Adversarial budget case. Holder A reserves, starts an upload, and stalls past its upload deadline
+ * and its lease. The adapter ignores the abort signal, so A's bytes land after B's admission.
+ *
+ * Bound proven by the protocol: an upload cannot start after `reservedUntil` (guard), and a compliant
+ * adapter cannot land after the signal aborts at `reservedUntil`. A late landing is therefore bounded
+ * by one artifact, and it is uncharged only after `reservedUntil + SKEW_MARGIN_MS`. So the physical
+ * total can exceed `maxBytes` by at most the late artifact's size, and never by more.
+ */
+describe("adversarial budget: stalled upload lands after takeover and reservation expiry", () => {
+  let dir: string;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "pb-adversarial-"));
+  });
+
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("A cannot publish or delete; landed bytes are counted by B; the overage is at most A's late artifact", async () => {
+    const base = createFilesystemStorage(join(dir, "adversarial"));
+    const ns = "adv/prod";
+    const work = await mkdtemp(join(dir, "w-"));
+    const start = Date.parse("2026-11-28T14:00:00Z");
+    let current = start;
+    const now = () => new Date(current);
+    const BUDGET = 1_000_000;
+    const MANIFEST_RESERVE = 64 * 1024;
+    const UPLOAD_DEADLINE = 60_000;
+    const A_ARTIFACT = 500_000;
+    const B_ARTIFACT = 600_000;
+    const idA = snapshotIdAt("2026-11-28T14:00:00Z", "0000000a");
+    const idB = snapshotIdAt("2026-11-28T14:00:00Z", "0000000b");
+    const ctx = { storage: base, namespace: ns, maxBytes: BUDGET, now };
+
+    // Holder A: admitted reservation, then the artifact transfer starts and stalls behind a gate.
+    const leaseA = await acquireLease({ storage: base, namespace: ns, now }, "holder-a", 1_000);
+    const reservedUntilA = start + UPLOAD_DEADLINE;
+    const bytesA = A_ARTIFACT + MANIFEST_RESERVE;
+    await leaseA.record(
+      { type: "reserve", snapshotId: idA, bytes: bytesA, reservedUntil: reservedUntilA },
+      admitReservation(ctx, bytesA),
+    );
+    const artifactA = join(work, "a.dump");
+    await writeFile(artifactA, Buffer.alloc(A_ARTIFACT, 1));
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Non-compliant adapter: the transfer ignores its signal and lands once the gate opens.
+    const ignoringSignal: BackupStorageAdapter = {
+      ...base,
+      name: "signal-ignoring",
+      put: async (key, file, options) => {
+        await gate;
+        return base.put(key, file, { overwrite: false, signal: options.signal });
+      },
+    };
+    const transferA = ignoringSignal.put(`${ns}/snapshots/${idA}/database.dump`, artifactA, {
+      overwrite: false,
+    });
+
+    // A stalls past its upload deadline and its lease. B takes over and admits a new reservation.
+    current = start + 120_000;
+    expect(current).toBeGreaterThanOrEqual(reservedUntilA + SKEW_MARGIN_MS);
+    const leaseB = await acquireLease({ storage: base, namespace: ns, now }, "holder-b", 60_000);
+    const artifactB = join(work, "b.dump");
+    await writeFile(artifactB, Buffer.alloc(B_ARTIFACT, 2));
+    const bytesB = B_ARTIFACT + MANIFEST_RESERVE;
+    await leaseB.record(
+      { type: "reserve", snapshotId: idB, bytes: bytesB, reservedUntil: current + UPLOAD_DEADLINE },
+      admitReservation(ctx, bytesB),
+    );
+    await base.put(`${ns}/snapshots/${idB}/database.dump`, artifactB, { overwrite: false });
+    const beforeLanding = await listSnapshots({ storage: base, namespace: ns, now });
+    expect(beforeLanding.totalBytes).toBe(B_ARTIFACT + MANIFEST_RESERVE);
+
+    // A's bytes land now, after B's admission and after A's reservation left the budget.
+    release();
+    await transferA;
+    await expect(leaseA.assertHeld()).rejects.toMatchObject({ code: "lost" });
+    await expect(
+      leaseA.record({
+        type: "commit",
+        snapshotId: idA,
+        manifestSha256: "b".repeat(64),
+        bytes: A_ARTIFACT,
+      }),
+    ).rejects.toMatchObject({ code: "lost" });
+    await expect(leaseA.record({ type: "delete", snapshotId: idB })).rejects.toMatchObject({
+      code: "lost",
+    });
+    expect((await listSnapshots({ storage: base, namespace: ns, now })).completed).toEqual([]);
+
+    // B's next admission sees the landed bytes and refuses anything that no longer fits.
+    const landed = await listSnapshots({ storage: base, namespace: ns, now });
+    expect(landed.totalBytes).toBeGreaterThanOrEqual(A_ARTIFACT + B_ARTIFACT);
+    const { state } = await readState(base, ns);
+    await expect(admitReservation(ctx, 1)(state)).rejects.toMatchObject({
+      code: "capacity-exceeded",
+    });
+
+    // Physical total after all landings, against the budget. Overage is bounded by A's artifact.
+    let physical = 0;
+    for await (const object of base.list(`${ns}/snapshots/`)) physical += object.size;
+    expect(physical).toBe(A_ARTIFACT + B_ARTIFACT);
+    const overage = Math.max(0, physical - BUDGET);
+    expect(overage).toBe(100_000);
+    expect(overage).toBeLessThanOrEqual(A_ARTIFACT);
+  });
+});

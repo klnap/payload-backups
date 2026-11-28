@@ -1,22 +1,27 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   acquireLease,
-  SKEW_MARGIN_MS,
   LeaseError,
-  type LedgerEntry,
-  readLedger,
+  readState,
   releaseLease,
-  replayLedger,
+  SKEW_MARGIN_MS,
   withLease,
 } from "../src/core/coordination.js";
-import { listSnapshots, pinSnapshot, pruneSnapshots } from "../src/core/snapshots.js";
+import {
+  cleanupIncomplete,
+  listSnapshots,
+  pinSnapshot,
+  pruneSnapshots,
+} from "../src/core/snapshots.js";
+import type { BackupStorageAdapter } from "../src/core/storage.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { snapshotIdAt, writeSyntheticSnapshot } from "./support/synthetic.js";
 
 const T0 = Date.parse("2026-11-28T00:00:00Z");
+const DAY = 24 * 60 * 60 * 1000;
 
 const clockAt = (startMs: number) => {
   let current = startMs;
@@ -28,11 +33,17 @@ const clockAt = (startMs: number) => {
   };
 };
 
-describe("coordination ledger", () => {
+const stateVersions = async (storage: BackupStorageAdapter, ns: string): Promise<string[]> => {
+  const keys: string[] = [];
+  for await (const object of storage.list(`${ns}/state/`)) keys.push(object.key);
+  return keys.sort();
+};
+
+describe("coordination state", () => {
   let dir: string;
 
   beforeAll(async () => {
-    dir = await mkdtemp(join(tmpdir(), "pb-ledger-test-"));
+    dir = await mkdtemp(join(tmpdir(), "pb-coordination-test-"));
   });
 
   afterAll(async () => {
@@ -53,7 +64,28 @@ describe("coordination ledger", () => {
     );
   });
 
-  test("an expired lease is taken over; the stale holder's next record is inert and fails", async () => {
+  test("twelve concurrent creators of the same state version: exactly one create succeeds", async () => {
+    const storage = createFilesystemStorage(join(dir, "create-race"));
+    const work = await mkdtemp(join(dir, "cr-"));
+    const files = await Promise.all(
+      Array.from({ length: 12 }, async (_, i) => {
+        const file = join(work, `${i}.json`);
+        await writeFile(file, `{"writer":${i}}\n`);
+        return file;
+      }),
+    );
+    const key = "create-race/prod/state/000000000001.json";
+    const results = await Promise.allSettled(
+      files.map((file) => storage.put(key, file, { overwrite: false })),
+    );
+    const winners = results.filter((r) => r.status === "fulfilled");
+    const losers = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(winners).toHaveLength(1);
+    expect(losers).toHaveLength(11);
+    expect(losers.every((r) => (r.reason as { code?: string }).code === "exists")).toBe(true);
+  });
+
+  test("an expired lease is taken over; the stale holder's next record is refused", async () => {
     const storage = createFilesystemStorage(join(dir, "stale"));
     const clock = clockAt(T0);
     const ctx = { storage, namespace: "stale/prod", now: clock.now };
@@ -71,17 +103,41 @@ describe("coordination ledger", () => {
     await fresh.assertHeld();
   });
 
-  test("a superseded holder's release cannot release the newer holder", async () => {
-    const storage = createFilesystemStorage(join(dir, "release-stale"));
+  test("a writer that read version V and then loses the create to a rival cannot publish", async () => {
+    const base = createFilesystemStorage(join(dir, "stale-writer"));
+    const ns = "sw/prod";
     const clock = clockAt(T0);
-    const ctx = { storage, namespace: "rs/prod", now: clock.now };
-    const stale = await acquireLease(ctx, "a", 1_000);
-    clock.advance(2_000 + SKEW_MARGIN_MS);
-    const fresh = await acquireLease(ctx, "b", 60_000);
-    await releaseLease(ctx, stale);
-    await fresh.assertHeld();
-    // The newer holder's authority survives the stale release, so a further takeover is still blocked.
-    await expect(acquireLease(ctx, "c", 60_000)).rejects.toMatchObject({ code: "busy" });
+    const ctx = { storage: base, namespace: ns, now: clock.now };
+    let armed = false;
+    let raced = false;
+    // The rival takes the namespace between the holder's read and the holder's create of version V+1.
+    const racing: BackupStorageAdapter = {
+      ...base,
+      put: async (key, file, options) => {
+        if (armed && !raced && key.includes("/state/")) {
+          raced = true;
+          clock.advance(1_000 + SKEW_MARGIN_MS);
+          await acquireLease(ctx, "rival", 60_000);
+        }
+        return base.put(key, file, options);
+      },
+    };
+    const holder = await acquireLease({ ...ctx, storage: racing }, "holder", 1_000);
+    armed = true;
+    const id = snapshotIdAt("2026-03-03T00:00:00Z");
+    await expect(
+      holder.record({
+        type: "reserve",
+        snapshotId: id,
+        bytes: 10,
+        reservedUntil: clock.now().getTime() + 1,
+      }),
+    ).rejects.toMatchObject({ code: "lost" });
+    expect(raced).toBe(true);
+    const { version, state } = await readState(base, ns);
+    expect(state.epoch).toBe(2);
+    expect(state.snapshots[id]).toBeUndefined();
+    expect(version).toBe(2); // holder acquire (1), rival acquire (2); the holder's create lost
   });
 
   test("a live lease blocks other owners until it is released", async () => {
@@ -94,34 +150,6 @@ describe("coordination ledger", () => {
     await expect(first.assertHeld()).rejects.toMatchObject({ code: "lost" });
     const next = await acquireLease(ctx, "b", 60_000);
     expect(next.epoch).toBe(first.epoch + 1);
-  });
-
-  test("a takeover before expiry is invalid by ledger rules, even if the taker's entry is written", async () => {
-    const storage = createFilesystemStorage(join(dir, "early"));
-    const clock = clockAt(T0);
-    const ctx = { storage, namespace: "early/prod", now: clock.now };
-    await acquireLease(ctx, "a", 60_000);
-    // Forge a takeover entry from a runner whose clock is behind the holder's expiry.
-    const entries = await readLedger(storage, "early/prod");
-    const forged: LedgerEntry = {
-      index: (entries.at(-1)?.index ?? 0) + 1,
-      epoch: 2,
-      type: "takeover",
-      owner: "forger",
-      token: "x",
-      acquiredAt: clock.now().getTime(),
-      expiresAt: clock.now().getTime() + 60_000,
-    };
-    const dirForged = await mkdtemp(join(dir, "f-"));
-    const file = join(dirForged, "e.json");
-    const { writeFile } = await import("node:fs/promises");
-    await writeFile(file, JSON.stringify(forged));
-    await storage.put(`early/prod/ledger/${String(forged.index).padStart(12, "0")}.json`, file, {
-      overwrite: false,
-    });
-    const state = replayLedger(await readLedger(storage, "early/prod"));
-    expect(state.valid.has(forged.index)).toBe(false);
-    expect(state.current?.owner).toBe("a");
   });
 
   test("withLease releases after success and after failure", async () => {
@@ -181,9 +209,157 @@ describe("coordination ledger", () => {
     const listing = await listSnapshots({ storage, namespace: ns, now: clock.now });
     expect(listing.completed.map((r) => r.manifest.snapshotId)).toEqual([id]);
   });
+
+  test("an ambiguous create that was applied is confirmed as committed; a second writer does not apply it again", async () => {
+    const base = createFilesystemStorage(join(dir, "ambiguous"));
+    const ns = "amb/prod";
+    const clock = clockAt(T0);
+    const ctx = { storage: base, namespace: ns, now: clock.now };
+    const id = snapshotIdAt("2026-04-04T00:00:00Z");
+    let armed = false;
+    let lost = false;
+    // The create reaches storage and is applied, but the response is lost.
+    const lossy: BackupStorageAdapter = {
+      ...base,
+      put: async (key, file, options) => {
+        const applied = await base.put(key, file, options);
+        if (armed && !lost && key.includes("/state/")) {
+          lost = true;
+          throw new Error("response lost after the create was applied");
+        }
+        return applied;
+      },
+    };
+    const holder = await acquireLease({ ...ctx, storage: lossy }, "holder", 60_000);
+    armed = true;
+    await holder.record({
+      type: "commit",
+      snapshotId: id,
+      manifestSha256: "a".repeat(64),
+      bytes: 1,
+    });
+    expect(lost).toBe(true);
+    const before = await readState(base, ns);
+    expect(before.state.snapshots[id]).toMatchObject({ status: "committed", bytes: 1 });
+
+    // A second writer repeats the commit: it must not create another version.
+    await holder.record({
+      type: "commit",
+      snapshotId: id,
+      manifestSha256: "a".repeat(64),
+      bytes: 1,
+    });
+    expect((await readState(base, ns)).version).toBe(before.version);
+  });
+
+  test("an ambiguous create whose outcome cannot be read raises unknown with the intended version", async () => {
+    const base = createFilesystemStorage(join(dir, "ambiguous-unknown"));
+    const ns = "amu/prod";
+    const clock = clockAt(T0);
+    let armed = false;
+    let broken = false;
+    let intended = 0;
+    const lossy: BackupStorageAdapter = {
+      ...base,
+      put: async (key, file, options) => {
+        const applied = await base.put(key, file, options);
+        if (armed && !broken && key.includes("/state/")) {
+          broken = true;
+          intended = Number(/(\d{12})\.json$/.exec(key)?.[1]);
+          throw new Error("response lost");
+        }
+        return applied;
+      },
+      list: (prefix) => {
+        if (broken) throw new Error("state unreadable");
+        return base.list(prefix);
+      },
+    };
+    const holder = await acquireLease(
+      { storage: lossy, namespace: ns, now: clock.now },
+      "h",
+      60_000,
+    );
+    armed = true;
+    const error = await holder
+      .record({
+        type: "reserve",
+        snapshotId: snapshotIdAt("2026-05-05T00:00:00Z"),
+        bytes: 1,
+        reservedUntil: T0,
+      })
+      .then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+    expect(error).toBeInstanceOf(LeaseError);
+    expect((error as LeaseError).code).toBe("unknown");
+    expect((error as LeaseError).version).toBe(intended);
+    expect(intended).toBe(2);
+  });
+
+  test("a holder that crashes after uploading artifacts leaves nothing advertised; cleanup removes the orphan after the grace period", async () => {
+    const storage = createFilesystemStorage(join(dir, "crash"));
+    const ns = "crash/prod";
+    const clock = clockAt(T0);
+    const ctx = { storage, namespace: ns, now: clock.now };
+    const id = snapshotIdAt("2026-06-06T00:00:00Z");
+    const work = await mkdtemp(join(dir, "crash-work-"));
+    const artifact = join(work, "database.dump");
+    await writeFile(artifact, Buffer.alloc(100, 1));
+    const crashed = await acquireLease(ctx, "crashing", 60_000);
+    await crashed.record({
+      type: "reserve",
+      snapshotId: id,
+      bytes: 100,
+      reservedUntil: T0 + 60_000,
+    });
+    await storage.put(`${ns}/snapshots/${id}/database.dump`, artifact, { overwrite: false });
+    // The holder stops here: no commit, no release.
+
+    clock.advance(60_000 + SKEW_MARGIN_MS);
+    const during = await listSnapshots(ctx);
+    expect(during.completed).toEqual([]);
+    expect(during.totalBytes).toBe(100); // reservation expired: only the landed bytes remain
+    expect(await cleanupIncomplete(ctx)).toEqual([]); // inside the grace period
+    expect((await readState(storage, ns)).state.snapshots[id]).toBeUndefined();
+
+    clock.advance(DAY);
+    expect(await cleanupIncomplete(ctx)).toEqual([id]);
+    expect((await listSnapshots(ctx)).totalBytes).toBe(0);
+  });
+
+  test("after 50 writes the state prefix holds at most nine versions, and reads return the latest", async () => {
+    const storage = createFilesystemStorage(join(dir, "prune-versions"));
+    const ns = "pv/prod";
+    const work = await mkdtemp(join(dir, "pv-work-"));
+    const id = snapshotIdAt("2026-07-07T00:00:00Z");
+    await writeSyntheticSnapshot(storage, work, {
+      namespace: ns,
+      id,
+      createdAt: "2026-07-07T00:00:00.000Z",
+      bytes: 10,
+    });
+    const lease = await acquireLease({ storage, namespace: ns }, "writer", 60_000);
+    for (let i = 0; i < 50; i++) {
+      await lease.record({ type: "pin", snapshotId: id, pinned: i % 2 === 0 });
+    }
+    expect((await stateVersions(storage, ns)).length).toBeLessThanOrEqual(9);
+    const latest = await readState(storage, ns);
+    expect(latest.version).toBeGreaterThan(50);
+    expect(latest.state.snapshots[id]).toMatchObject({ status: "committed", pinned: false });
+    await releaseLease({ storage, namespace: ns }, lease);
+  });
+
+  test("pinning an unknown or deleted snapshot is refused", async () => {
+    const storage = createFilesystemStorage(join(dir, "pin-unknown"));
+    await expect(
+      pinSnapshot({ storage, namespace: "pin-unknown/prod" }, snapshotIdAt("2026-03-03T00:00:00Z")),
+    ).rejects.toMatchObject({ code: "not-found" });
+  });
 });
 
-describe("review regressions: expiry, skew, namespaces, pins", () => {
+describe("review regressions: expiry, skew, namespaces", () => {
   let dir: string;
 
   beforeAll(async () => {
@@ -218,11 +394,11 @@ describe("review regressions: expiry, skew, namespaces, pins", () => {
     await expect(acquireLease(ctx, "b", 60_000)).resolves.toMatchObject({ epoch: 2 });
   });
 
-  test("a nested namespace's ledger is never read as the parent namespace's ledger", async () => {
+  test("a nested namespace's state is never read as the parent namespace's state", async () => {
     const storage = createFilesystemStorage(join(dir, "nested"));
     const clock = clockAt(T0);
     await acquireLease(
-      { storage, namespace: "acme/ledger", now: clock.now },
+      { storage, namespace: "acme/state", now: clock.now },
       "nested-owner",
       60_000,
     );
@@ -234,12 +410,5 @@ describe("review regressions: expiry, skew, namespaces, pins", () => {
   test("an invalid namespace is rejected by the lease protocol itself", async () => {
     const storage = createFilesystemStorage(join(dir, "badns"));
     await expect(acquireLease({ storage, namespace: "../escape" }, "x", 1_000)).rejects.toThrow();
-  });
-
-  test("pinning an unknown or deleted snapshot is refused", async () => {
-    const storage = createFilesystemStorage(join(dir, "pin-unknown"));
-    await expect(
-      pinSnapshot({ storage, namespace: "pu/prod" }, snapshotIdAt("2026-03-03T00:00:00Z")),
-    ).rejects.toMatchObject({ code: "not-found" });
   });
 });

@@ -17,13 +17,12 @@ import {
   reserveBytesFor,
 } from "./capacity.js";
 import {
-  confirmLedgerEntry,
-  type EntryBody,
   type Lease,
-  type LedgerEntry,
   LeaseError,
-  readLedger,
-  replayLedger,
+  type NamespaceState,
+  readState,
+  type StateChange,
+  type StateGuard,
   SKEW_MARGIN_MS,
   withLease,
 } from "./coordination.js";
@@ -89,15 +88,7 @@ export type NamespaceListing = {
   reservedBytes: number;
 };
 
-type CommitEntry = Extract<LedgerEntry, { type: "commit" }>;
-type ReserveEntry = Extract<LedgerEntry, { type: "reserve" }>;
-
-type View = {
-  commits: Map<string, CommitEntry>;
-  deleted: Set<string>;
-  pinned: Map<string, boolean>;
-  reservations: Map<string, ReserveEntry>;
-};
+type Physical = { total: number; bySnapshot: Map<string, number> };
 
 const keyPrefix = (ctx: SnapshotContext) => `${ctx.namespace}/snapshots`;
 const artifactKey = (ctx: SnapshotContext, id: string) => `${keyPrefix(ctx)}/${id}/database.dump`;
@@ -141,59 +132,20 @@ const withWorkDir = async <T>(fn: (dir: string) => Promise<T>): Promise<T> => {
   }
 };
 
-/** Builds the authoritative view from valid ledger entries only. Input order is ledger order. */
-const buildView = (entries: readonly LedgerEntry[], valid: ReadonlySet<number>): View => {
-  const view: View = {
-    commits: new Map(),
-    deleted: new Set(),
-    pinned: new Map(),
-    reservations: new Map(),
-  };
-  for (const entry of entries) {
-    if (!valid.has(entry.index)) continue;
-    switch (entry.type) {
-      case "reserve":
-        view.reservations.set(entry.snapshotId, entry);
-        break;
-      case "commit":
-        if (!view.commits.has(entry.snapshotId)) view.commits.set(entry.snapshotId, entry);
-        view.reservations.delete(entry.snapshotId);
-        break;
-      case "abort":
-        view.reservations.delete(entry.snapshotId);
-        break;
-      case "delete":
-        view.deleted.add(entry.snapshotId);
-        break;
-      case "pin":
-        view.pinned.set(entry.snapshotId, entry.pinned);
-        break;
-      default:
-        break;
-    }
-  }
-  return view;
-};
-
-const readView = async (ctx: SnapshotContext): Promise<View> => {
-  const entries = await readLedger(ctx.storage, ctx.namespace);
-  return buildView(entries, replayLedger(entries).valid);
-};
-
-/** Reads the manifest and checks it against the hash in the ledger commit. */
+/** Reads the manifest and checks it against the hash in the committed state. */
 const loadManifest = async (
   ctx: SnapshotContext,
   id: string,
-  commit: CommitEntry,
+  manifestSha256: string,
 ): Promise<BackupManifest> =>
   withWorkDir(async (dir) => {
     const file = join(dir, "manifest.json");
     await ctx.storage.get(manifestKey(ctx, id), file);
     const text = await readFile(file, "utf8");
-    if (sha256Text(text) !== commit.manifestSha256) {
+    if (sha256Text(text) !== manifestSha256) {
       throw new SnapshotError(
         "manifest-mismatch",
-        `Snapshot ${id} manifest does not match its ledger commit.`,
+        `Snapshot ${id} manifest does not match its committed state.`,
       );
     }
     const manifest = parseManifest(text);
@@ -210,50 +162,85 @@ const loadManifest = async (
     return manifest;
   });
 
-/**
- * One physical listing plus one ledger read. `completed` requires a valid ledger commit and no valid
- * delete. Unresolved reservations count toward `totalBytes` until their deadline passes.
- */
-export const listSnapshots = async (ctx: SnapshotContext): Promise<NamespaceListing> => {
-  assertNamespace(ctx.namespace);
-  const view = await readView(ctx);
+/** One physical listing. Coordination state is small and is not budgeted. */
+const physicalUsage = async (ctx: SnapshotContext): Promise<Physical> => {
   const prefix = `${keyPrefix(ctx)}/`;
-  const physical = new Map<string, number>();
-  let physicalTotal = 0;
-  // Budget covers snapshot artifacts and manifests. Ledger metadata is small and is not budgeted.
+  const physical: Physical = { total: 0, bySnapshot: new Map() };
   for await (const object of ctx.storage.list(prefix)) {
     if (!object.key.startsWith(prefix)) continue;
     const id = object.key.slice(prefix.length).split("/")[0] ?? "";
     if (!SNAPSHOT_ID.test(id)) continue;
-    physicalTotal += object.size;
-    physical.set(id, (physical.get(id) ?? 0) + object.size);
+    physical.total += object.size;
+    physical.bySnapshot.set(id, (physical.bySnapshot.get(id) ?? 0) + object.size);
   }
+  return physical;
+};
 
-  const now = clockMs(ctx);
-  let reservedBytes = 0;
-  for (const [id, reserve] of view.reservations) {
-    // Counted until the same instant at which cleanup may abort the reservation. A late write that
-    // lands inside that margin is still charged against the budget.
-    if (now >= reserve.reservedUntil + SKEW_MARGIN_MS) continue;
-    reservedBytes += Math.max(0, reserve.bytes - (physical.get(id) ?? 0));
+/**
+ * Bytes charged for unresolved reservations: the larger of the reserved size and what has landed.
+ * Counted until the same instant at which cleanup may abort the reservation. A late write that lands
+ * after that margin is uncharged until it lands; the storage contract forbids landing after the signal.
+ */
+const reservedCharge = (state: NamespaceState, physical: Physical, now: number): number => {
+  let bytes = 0;
+  for (const [id, entry] of Object.entries(state.snapshots)) {
+    if (entry.status !== "reserved" || now >= entry.reservedUntil + SKEW_MARGIN_MS) continue;
+    bytes += Math.max(0, entry.bytes - (physical.bySnapshot.get(id) ?? 0));
   }
+  return bytes;
+};
+
+/**
+ * Admission guard for a reservation. Runs against the freshest state inside the write, so the check
+ * and the reservation are one state version. Refuses when physical bytes plus open reservations plus
+ * the new reservation exceed the budget.
+ */
+export const admitReservation =
+  (ctx: SnapshotContext, bytes: number): StateGuard =>
+  async (state) => {
+    const budget = ctx.maxBytes;
+    if (budget === undefined) return;
+    const physical = await physicalUsage(ctx);
+    const used = physical.total + reservedCharge(state, physical, clockMs(ctx));
+    if (used + bytes > budget) {
+      throw new SnapshotError(
+        "capacity-exceeded",
+        `Backup needs ${bytes} bytes; ${used} of ${budget} bytes are used and no more snapshots are eligible for removal.`,
+      );
+    }
+  };
+
+/**
+ * One physical listing plus one state read. `completed` requires a committed state entry. Unresolved
+ * reservations count toward `totalBytes` until their deadline passes.
+ */
+export const listSnapshots = async (ctx: SnapshotContext): Promise<NamespaceListing> => {
+  assertNamespace(ctx.namespace);
+  const { state } = await readState(ctx.storage, ctx.namespace);
+  const physical = await physicalUsage(ctx);
+  const reservedBytes = reservedCharge(state, physical, clockMs(ctx));
 
   const completed: SnapshotRecord[] = [];
-  for (const [id, commit] of view.commits) {
-    if (view.deleted.has(id)) continue;
+  for (const [id, entry] of Object.entries(state.snapshots)) {
+    if (entry.status !== "committed") continue;
     completed.push({
-      manifest: await loadManifest(ctx, id, commit),
-      storedBytes: physical.get(id) ?? 0,
-      pinned: view.pinned.get(id) ?? false,
+      manifest: await loadManifest(ctx, id, entry.manifestSha256),
+      storedBytes: physical.bySnapshot.get(id) ?? 0,
+      pinned: entry.pinned,
     });
   }
   // Newest first: the reserve heuristic reads the most recent successful sizes.
   completed.sort((a, b) => b.manifest.createdAt.localeCompare(a.manifest.createdAt));
 
-  const incomplete = [...physical]
-    .filter(([id]) => !(view.commits.has(id) && !view.deleted.has(id)))
+  const incomplete = [...physical.bySnapshot]
+    .filter(([id]) => state.snapshots[id]?.status !== "committed")
     .map(([id, storedBytes]) => ({ id, storedBytes }));
-  return { completed, incomplete, totalBytes: physicalTotal + reservedBytes, reservedBytes };
+  return {
+    completed,
+    incomplete,
+    totalBytes: physical.total + reservedBytes,
+    reservedBytes,
+  };
 };
 
 export const planPrune = async (
@@ -283,9 +270,15 @@ export const planPrune = async (
   };
 };
 
+const removeObjects = async (ctx: SnapshotContext, id: string): Promise<void> => {
+  await ctx.storage.delete(artifactKey(ctx, id));
+  await ctx.storage.delete(manifestKey(ctx, id));
+};
+
 /**
- * Logs the delete first. Only a valid delete entry authorizes removing objects, and physical removal
- * can be resumed by any later holder if this one stops midway.
+ * Logs the delete first. Only a state version with status `deleting` authorizes removing objects, and
+ * physical removal can be resumed by any later holder if this one stops midway. The entry is purged
+ * only after its objects are gone.
  */
 const deleteSnapshotLocked = async (
   ctx: SnapshotContext,
@@ -295,37 +288,25 @@ const deleteSnapshotLocked = async (
   assertSnapshotId(id);
   await lease.record({ type: "delete", snapshotId: id });
   await removeObjects(ctx, id);
+  await lease.record({ type: "purge", snapshotId: id });
 };
 
-/** Records the commit. An "unknown" outcome is resolved by reading the ledger, never by retrying. */
-const recordCommit = async (ctx: SnapshotContext, lease: Lease, body: EntryBody): Promise<void> => {
-  try {
-    await lease.record(body);
-  } catch (error) {
-    if (
-      error instanceof LeaseError &&
-      error.code === "unknown" &&
-      error.entryIndex !== undefined &&
-      (await confirmLedgerEntry(leaseCtx(ctx), error.entryIndex))
-    ) {
-      return; // the commit is valid in the ledger: publication happened
-    }
-    throw error;
+/** Finishes physical removal for deletes logged by an earlier holder that stopped midway. */
+const resumeDeletes = async (
+  ctx: SnapshotContext,
+  lease: Lease,
+  state: NamespaceState,
+): Promise<void> => {
+  for (const [id, entry] of Object.entries(state.snapshots)) {
+    if (entry.status !== "deleting") continue;
+    await removeObjects(ctx, id);
+    await lease.record({ type: "purge", snapshotId: id });
   }
-};
-
-const removeObjects = async (ctx: SnapshotContext, id: string): Promise<void> => {
-  await ctx.storage.delete(artifactKey(ctx, id));
-  await ctx.storage.delete(manifestKey(ctx, id));
 };
 
 const pruneLocked = async (ctx: SnapshotContext, lease: Lease): Promise<string[]> => {
   const plan = await planPrune(ctx);
-  // Resume physical removal for deletes logged by an earlier holder that stopped midway.
-  const view = await readView(ctx);
-  for (const { id } of plan.listing.incomplete) {
-    if (view.deleted.has(id)) await removeObjects(ctx, id);
-  }
+  await resumeDeletes(ctx, lease, (await readState(ctx.storage, ctx.namespace)).state);
   for (const record of plan.delete) {
     await deleteSnapshotLocked(ctx, lease, record.manifest.snapshotId);
   }
@@ -342,44 +323,26 @@ export const pruneSnapshots = (ctx: SnapshotContext): Promise<string[]> =>
  */
 export const cleanupIncomplete = (ctx: SnapshotContext): Promise<string[]> =>
   withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), async (lease) => {
-    const view = await readView(ctx);
+    const { state } = await readState(ctx.storage, ctx.namespace);
     const now = clockMs(ctx);
-    for (const [id, reserve] of view.reservations) {
-      if (now >= reserve.reservedUntil + SKEW_MARGIN_MS) {
+    for (const [id, entry] of Object.entries(state.snapshots)) {
+      if (entry.status === "reserved" && now >= entry.reservedUntil + SKEW_MARGIN_MS) {
         await lease.record({ type: "abort", snapshotId: id });
       }
     }
+    await resumeDeletes(ctx, lease, state);
     const listing = await listSnapshots(ctx);
     const removed: string[] = [];
     for (const { id } of listing.incomplete) {
-      if (now - idCreatedAt(id) < INCOMPLETE_GRACE_MS) continue;
+      const entry = state.snapshots[id];
+      if (now - (entry?.createdAt ?? idCreatedAt(id)) < INCOMPLETE_GRACE_MS) continue;
       // Never delete bytes that a holder may still be uploading under an open reservation.
-      const open = view.reservations.get(id);
-      if (open && now < open.reservedUntil + SKEW_MARGIN_MS) continue;
+      if (entry?.status === "reserved" && now < entry.reservedUntil + SKEW_MARGIN_MS) continue;
       await removeObjects(ctx, id);
       removed.push(id);
     }
     return removed;
   });
-
-/** Fails closed when the new artifact cannot fit after removing retention-expired snapshots. */
-const ensureHardCapacity = async (
-  ctx: SnapshotContext,
-  lease: Lease,
-  newBytes: number,
-): Promise<void> => {
-  const budget = ctx.maxBytes;
-  if (budget === undefined) return;
-  if ((await listSnapshots(ctx)).totalBytes + newBytes <= budget) return;
-  await pruneLocked(ctx, lease);
-  const used = (await listSnapshots(ctx)).totalBytes;
-  if (used + newBytes > budget) {
-    throw new SnapshotError(
-      "capacity-exceeded",
-      `Backup needs ${newBytes} bytes; ${used} of ${budget} bytes are used and no more snapshots are eligible for removal.`,
-    );
-  }
-};
 
 /**
  * After a successful commit, reduces retained history until the next backup's reserve fits. Only
@@ -425,12 +388,27 @@ export const reserveAfterCommit = async (
   };
 };
 
+/** Reserves capacity atomically with the admission check. On refusal, retention runs once and retries. */
+const reserveCapacity = async (
+  ctx: SnapshotContext,
+  lease: Lease,
+  change: Extract<StateChange, { type: "reserve" }>,
+): Promise<void> => {
+  try {
+    await lease.record(change, admitReservation(ctx, change.bytes));
+  } catch (error) {
+    if (!(error instanceof SnapshotError && error.code === "capacity-exceeded")) throw error;
+    await pruneLocked(ctx, lease);
+    await lease.record(change, admitReservation(ctx, change.bytes));
+  }
+};
+
 /**
  * Creates one snapshot under the namespace lease.
  *
- * Order: dump, capacity check, reservation entry, guarded uploads, commit entry, retention, reserve.
- * Publication is the commit entry alone. Uploads happen before it, so a holder that loses its lease
- * during upload leaves only orphaned bytes, which stay reserved until the upload window closes.
+ * Order: dump, reservation with admission, guarded uploads, commit, retention, reserve.
+ * Publication is the committed state version alone. Uploads happen before it, so a holder that loses
+ * its lease during upload leaves only orphaned bytes, which stay reserved until the upload window closes.
  */
 export const createSnapshot = (
   ctx: SnapshotContext,
@@ -447,10 +425,8 @@ export const createSnapshot = (
       const sha256 = await sha256File(dumpFile);
 
       const reservationBytes = size + MANIFEST_RESERVE_BYTES;
-      await ensureHardCapacity(ctx, lease, reservationBytes);
-
       const reservedUntil = clockMs(ctx) + uploadDeadline(ctx);
-      await lease.record({
+      await reserveCapacity(ctx, lease, {
         type: "reserve",
         snapshotId: id,
         bytes: reservationBytes,
@@ -493,7 +469,7 @@ export const createSnapshot = (
         signal: uploadSignal(),
       });
 
-      await recordCommit(ctx, lease, {
+      await lease.record({
         type: "commit",
         snapshotId: id,
         manifestSha256: sha256Text(manifestText),
@@ -510,15 +486,15 @@ const loadCommitted = async (
   id: string,
 ): Promise<{ manifest: BackupManifest }> => {
   assertSnapshotId(id);
-  const view = await readView(ctx);
-  const commit = view.commits.get(id);
-  if (!commit || view.deleted.has(id)) {
+  const { state } = await readState(ctx.storage, ctx.namespace);
+  const entry = state.snapshots[id];
+  if (entry?.status !== "committed") {
     throw new SnapshotError(
       "not-found",
       `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
     );
   }
-  return { manifest: await loadManifest(ctx, id, commit) };
+  return { manifest: await loadManifest(ctx, id, entry.manifestSha256) };
 };
 
 const verifyArtifact = async (
@@ -538,7 +514,7 @@ const verifyArtifact = async (
   return file;
 };
 
-/** Verifies a committed snapshot: ledger commit, manifest hash, artifact size and SHA-256, archive readability. */
+/** Verifies a committed snapshot: state commit, manifest hash, artifact size and SHA-256, archive readability. */
 export const verifySnapshot = async (ctx: SnapshotContext, id: string): Promise<BackupManifest> => {
   const { manifest } = await loadCommitted(ctx, id);
   return withWorkDir(async (dir) => {
@@ -565,16 +541,16 @@ export const restoreSnapshot = async (
 
 const setPin = (ctx: SnapshotContext, id: string, pinned: boolean): Promise<void> => {
   assertSnapshotId(id);
-  return withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), async (lease) => {
-    const view = await readView(ctx);
-    if (!view.commits.has(id) || view.deleted.has(id)) {
-      throw new SnapshotError(
-        "not-found",
-        `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
-      );
-    }
-    await lease.record({ type: "pin", snapshotId: id, pinned });
-  });
+  return withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) =>
+    lease.record({ type: "pin", snapshotId: id, pinned }, async (state) => {
+      if (state.snapshots[id]?.status !== "committed") {
+        throw new SnapshotError(
+          "not-found",
+          `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
+        );
+      }
+    }),
+  );
 };
 
 export const pinSnapshot = (ctx: SnapshotContext, id: string): Promise<void> =>

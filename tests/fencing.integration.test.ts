@@ -73,10 +73,10 @@ suite("fencing under injected takeover (real PostgreSQL)", () => {
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-fence-"));
     const admin = new URL(ADMIN_URL!);
-    admin.pathname = "/pb_fence_src";
+    admin.pathname = "/a2_fence_src";
     source = admin.toString();
-    await psql(ADMIN_URL!, 'drop database if exists "pb_fence_src" with (force)');
-    await psql(ADMIN_URL!, 'create database "pb_fence_src"');
+    await psql(ADMIN_URL!, 'drop database if exists "a2_fence_src" with (force)');
+    await psql(ADMIN_URL!, 'create database "a2_fence_src"');
     await psql(
       source,
       "create table t (id serial primary key, v text); insert into t (v) values ('x');",
@@ -110,7 +110,7 @@ suite("fencing under injected takeover (real PostgreSQL)", () => {
       expect(outcome).toBeInstanceOf(LeaseError);
       expect((outcome as LeaseError).code).toBe("lost");
 
-      // Ledger rule: no commit entry from the stale epoch is valid, so nothing is advertised.
+      // State rule: no commit from the stale epoch is ever written, so nothing is advertised.
       const listing = await listSnapshots({ storage: base, namespace: ns, now: clock.now });
       expect(listing.completed).toEqual([]);
       // The stale bytes stay counted while their reservation window is open.
@@ -200,14 +200,14 @@ suite("fencing under injected takeover (real PostgreSQL)", () => {
   });
 });
 
-suite("review regressions: upload window and ledger read faults (real PostgreSQL)", () => {
+suite("review regressions: upload window and state read faults (real PostgreSQL)", () => {
   let dir: string;
   let source: string;
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-review-"));
     const admin = new URL(ADMIN_URL!);
-    admin.pathname = "/pb_fence_src";
+    admin.pathname = "/a2_fence_src";
     source = admin.toString();
   });
 
@@ -247,7 +247,7 @@ suite("review regressions: upload window and ledger read faults (real PostgreSQL
       name: "flaky-list",
       put: async (key, file, options) => {
         if (key.endsWith("/manifest.json")) manifestSeen = true;
-        else if (manifestSeen && key.includes("/ledger/") && !injected) armed = true;
+        else if (manifestSeen && key.includes("/state/") && !injected) armed = true;
         return base.put(key, file, options);
       },
       get: base.get,
@@ -275,10 +275,10 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-r2-"));
     const admin = new URL(ADMIN_URL!);
-    admin.pathname = "/pb_r2_src";
+    admin.pathname = "/a2_r2_src";
     source = admin.toString();
-    await psql(ADMIN_URL!, 'drop database if exists "pb_r2_src" with (force)');
-    await psql(ADMIN_URL!, 'create database "pb_r2_src"');
+    await psql(ADMIN_URL!, 'drop database if exists "a2_r2_src" with (force)');
+    await psql(ADMIN_URL!, 'create database "a2_r2_src"');
     await psql(
       source,
       "create table t (id serial primary key, v text); insert into t (v) values ('y');",
@@ -307,34 +307,31 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
     return keys;
   };
 
-  test("an unknown outcome after the commit append is confirmed in the ledger, not retried blindly", async () => {
+  test("an ambiguous commit create that was applied is confirmed, and the snapshot is published once", async () => {
     const base = createFilesystemStorage(join(dir, "unknown-commit"));
     const ns = "uc/prod";
     let manifestSeen = false;
-    let armed = false;
-    let failures = 0;
+    let lost = false;
     const flaky: BackupStorageAdapter = {
-      name: "three-failed-reads",
+      name: "lost-response-on-commit",
       put: async (key, file, options) => {
         if (key.endsWith("/manifest.json")) manifestSeen = true;
-        else if (manifestSeen && key.includes("/ledger/") && !armed) armed = true;
-        return base.put(key, file, options);
+        const applied = await base.put(key, file, options);
+        if (manifestSeen && key.includes("/state/") && !lost) {
+          lost = true;
+          throw new Error("response lost after the commit was applied");
+        }
+        return applied;
       },
       get: base.get,
       stat: base.stat,
       delete: base.delete,
-      list: (prefix) => {
-        if (armed && failures < 3) {
-          failures += 1;
-          throw new Error("transient read failure");
-        }
-        return base.list(prefix);
-      },
+      list: base.list,
     };
     await expect(
       createSnapshot({ storage: flaky, namespace: ns }, { connectionString: source }),
     ).resolves.toBeDefined();
-    expect(failures).toBe(3); // record exhausted its retries; confirmation then read the ledger
+    expect(lost).toBe(true);
     expect((await listSnapshots({ storage: base, namespace: ns })).completed).toHaveLength(1);
   });
 
@@ -403,74 +400,6 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
     clock.advance(twoDays); // window and margin closed
     expect(await cleanupIncomplete(cleaner)).toHaveLength(1);
     expect(await landedArtifacts(base, ns)).toEqual([]);
-  });
-
-  test("the adversarial case: an ambiguous upload lands after takeover and reservation expiry", async () => {
-    const base = createFilesystemStorage(join(dir, "adversarial"));
-    const ns = "adv/prod";
-    const clock = mutable(Date.parse("2026-11-28T14:00:00Z"));
-    let release: () => void = () => undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let artifactPending = false;
-    // Non-compliant adapter: it ignores `signal`, so the transfer completes after the window.
-    const lateAdapter: BackupStorageAdapter = {
-      ...base,
-      name: "signal-ignoring",
-      put: async (key, file) => {
-        if (key.endsWith("/database.dump")) {
-          artifactPending = true;
-          await gate;
-          return base.put(key, file, { overwrite: false });
-        }
-        return base.put(key, file, { overwrite: false });
-      },
-    };
-    const holderCtx = {
-      storage: lateAdapter,
-      namespace: ns,
-      now: clock.now,
-      uploadDeadlineMs: 60_000,
-      leaseTtlMs: 1_000,
-    };
-    const holder = createSnapshot(holderCtx, { connectionString: source }).then(
-      () => "published",
-      (error: unknown) => error,
-    );
-
-    // Wait until the reservation is recorded and the artifact transfer is in flight.
-    for (let i = 0; i < 400 && !artifactPending; i++) await new Promise((r) => setTimeout(r, 25));
-    expect(artifactPending).toBe(true);
-    const inFlight = await listSnapshots({ storage: base, namespace: ns, now: clock.now });
-    expect(inFlight.reservedBytes).toBeGreaterThan(0);
-
-    // Takeover after lease expiry plus margin; the reservation window has closed.
-    clock.advance(1_000 + 60_000 + 60_000 + 1);
-    const rival = await acquireLease(
-      { storage: base, namespace: ns, now: clock.now },
-      "rival",
-      60_000_000,
-    );
-    expect(rival.epoch).toBe(2);
-    await releaseLease({ storage: base, namespace: ns, now: clock.now }, rival);
-    expect(
-      await cleanupIncomplete({ storage: base, namespace: ns, now: clock.now, leaseTtlMs: 60_000 }),
-    ).toEqual([]);
-
-    release(); // the ambiguous transfer now lands
-    const outcome = await holder;
-    expect(outcome).toBeInstanceOf(LeaseError);
-    expect((outcome as LeaseError).code).toBe("lost");
-
-    // Stale holder published nothing. Its bytes are physical, hence charged, and nothing is advertised.
-    const after = await listSnapshots({ storage: base, namespace: ns, now: clock.now });
-    expect(after.completed).toEqual([]);
-    const landed = await landedArtifacts(base, ns);
-    expect(landed).toHaveLength(1);
-    expect(after.totalBytes).toBe(landed[0]!.size);
-    expect(after.reservedBytes).toBe(0);
-    await releaseLease({ storage: base, namespace: ns, now: clock.now }, rival);
   });
 
   test("a child namespace's snapshot objects are not charged to the parent budget", async () => {
