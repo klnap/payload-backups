@@ -2,8 +2,8 @@
 
 Status: R2 is **not** declared coordination-safe. The protocol is proven against a model of the documented
 R2 semantics (`tests/r2-protocol.test.ts`, `tests/r2-recovery.test.ts`). The single-object artifact budget and
-recovery are implemented. Multipart uploads are not, so the R2 adapter stays fail-closed. See
-[Open items](#open-items) and [R2](r2.md).
+recovery are implemented. Multipart uploads are modelled (see [Multipart](#multipart)), but the R2 adapter stays
+fail-closed until the live criteria in [R2](r2.md) hold. See [Open items](#open-items).
 
 ## Protocol
 
@@ -40,9 +40,26 @@ Recovery needs no in-process state. A new holder, under the lease, resolves ever
 finishes interrupted deletes, then removes orphans older than the grace period. Orphan removal never touches an object
 with a state entry, nor a zero-byte artifact key (a fence).
 
-Multipart is not implemented. A multipart upload has no fence of its own: a conditional `CompleteMultipartUpload`
-could land after an abort that was sent before it. Until multipart is tracked by `UploadId`, large snapshots keep the
-R2 adapter fail-closed.
+## Multipart
+
+An artifact above the single-PutObject limit is uploaded in parts. The reservation is the intent: it is recorded
+before any upload starts, and it names the artifact key. The reservation's charge covers every part, so in-progress
+parts stay counted until the upload is resolved.
+
+- **No UploadId is persisted.** A lost `CreateMultipartUpload` response, or a kill before it stores anything, leaves an
+  upload that only a listing by key can find. Persisting the UploadId would not cover that case, so reconciliation
+  lists uploads by the artifact key.
+- **Completion is conditional.** `CompleteMultipartUpload` carries `If-None-Match: *`. While the artifact key holds its
+  fence, every completion fails with 412, and R2 removes the upload.
+- **Resolving an absent artifact.** The key is fenced first. Then every upload listed for the key is aborted, and a
+  listing made after the aborts must be empty before the reservation is released. Otherwise the charge stays.
+- **Ambiguous completion.** A lost, cancelled, or 404 completion is decided by the object: the write id and size on
+  `HeadObject`, or for recovery, the landed artifact's size and SHA-256 against the manifest. Never by a timeout.
+- **Orphans.** Cleanup aborts uploads whose snapshot has no state entry. It lists uploads before it reads the state, so
+  a reservation recorded before its upload is never mistaken for an orphan.
+- **Residual risk.** An upload that a delayed listing does not show yet cannot be proven absent. The protocol then
+  releases a charge that an unseen part still uses. The model's delayed listing covers only aborted uploads that stay
+  visible, which fails closed. Live verification is required, and [R2](r2.md) lists it as acceptance criterion 1.
 
 ## Mechanism comparison
 
@@ -121,7 +138,9 @@ Process scenarios (`tests/r2-recovery.test.ts`) are deterministic, one schedule 
 artifact without commit, commit without return, delete killed after the artifact, concurrent delete and cleanup (two
 processes), and read-only operations. Each child sends itself SIGKILL at the named point.
 
-Not run: ambiguous multipart completion.
+Multipart scenarios (`tests/r2-recovery.test.ts`, `tests/r2-protocol.test.ts`) run the real R2 adapter over the model:
+SIGKILL at each multipart boundary, a lost completion response, a cancelled completion, a takeover during upload, and a
+foreign object at the key.
 
 The model does not prove live R2. It implements the documented rules: conditional writes atomic against committed
 state; responses lost after commit; abandoned requests that commit later with their condition re-evaluated; reads
@@ -146,9 +165,8 @@ stays at one, and the 16-entry `recent` history is fixed in size.
 
 ## Open items
 
-- **Multipart uploads (blocks `coordinationSafe`).** Not tracked by `UploadId`. The adapter aborts a failed upload, but
-  no cleanup lists and aborts stale uploads, and no reservation records an `UploadId`. A `CompleteMultipartUpload`
-  sent before an abort can land later, so an abort is not proof of absence. Required before R2 is declared safe.
+- **Multipart uploads (blocks `coordinationSafe`).** Modelled, not live. Open: whether `ListMultipartUploads` is
+  read-after-write, which the lost-create case depends on. Acceptance criteria are in [R2](r2.md).
 - **Artifact budget, landed but unverifiable.** A landed artifact whose size or SHA-256 does not match its
   reservation stays charged until an operator clears it. No command does this yet.
 - **Live R2.** Not run. No credentials. `tests/storage-contract/r2.test.ts` must run before R2 is declared safe.

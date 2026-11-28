@@ -7,9 +7,10 @@
  *   A successful `put` is visible atomically: readers see the complete object or nothing.
  * - `delete` is idempotent: deleting a missing key succeeds.
  * - `put` must honor `signal` before the object becomes visible. Once the signal has aborted, the
- *   object must never appear, even if the transfer finishes later. Adapters that cannot guarantee
- *   this (for example, a multipart upload whose completion cannot be cancelled) are not safe for
- *   this package and must document a bounded upload window instead.
+ *   object must never appear, even if the transfer finishes later. An adapter that cannot guarantee
+ *   this (for example, a multipart completion that the service keeps processing after the client
+ *   disconnects) must document it. Its late publication is then bounded by the protocol's fence: a
+ *   reservation's artifact key is fenced before the reservation is resolved as absent (docs/coordination.md).
  * - An outcome that the client did not receive (timeout, lost response) is ambiguous. The caller
  *   must not conclude that the write failed from a missing object. Publication is decided only by
  *   the authoritative coordination object, read back after the ambiguous write (see docs/coordination.md).
@@ -47,6 +48,17 @@ export type BackupStorageAdapter = {
   stat(key: string): Promise<StoredObjectInfo | null>;
   list(prefix: string): AsyncIterable<StoredObjectInfo>;
   delete(key: string): Promise<void>;
+  /**
+   * Optional. Keys with an in-progress upload under `prefix`: started, neither completed nor aborted. Only an
+   * adapter that uploads objects in parts implements it. Cleanup uses it to find uploads no reservation accounts for.
+   */
+  listUploads?(prefix: string): AsyncIterable<string>;
+  /**
+   * Optional, paired with `listUploads`. Aborts every in-progress upload for `key` and resolves `true` only when a
+   * listing made after the aborts shows none. `false` means uploads may remain: the caller keeps its charge.
+   * The caller must fence `key` first, so an in-flight completion cannot publish.
+   */
+  abortUploads?(key: string): Promise<boolean>;
 };
 
 export type BackupStorageErrorCode =

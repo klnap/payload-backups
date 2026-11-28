@@ -1,7 +1,7 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { BackupStorageError } from "../src/core/storage.js";
 import { cloudflareR2BackupStorage } from "../src/storage/r2.js";
 
@@ -35,6 +35,19 @@ const makeFake = () => {
     objects.set(input.Key, { size: input.ContentLength ?? 0, metadata: input.Metadata ?? {} });
   };
 
+  // One multipart upload at a time, as the adapter uses it: open from create until completion or abort.
+  let upload: { key: string; metadata: Record<string, string>; size: number } | undefined;
+
+  /** Completes the open upload. A refused condition removes it, as R2 does. */
+  const complete = (input: Input) => {
+    if (upload === undefined) throw sdkError("NoSuchUpload", 404);
+    const { key, metadata, size } = upload;
+    upload = undefined;
+    if (input.IfNoneMatch === "*" && objects.has(key)) throw sdkError("PreconditionFailed", 412);
+    objects.set(key, { size, metadata });
+    return {};
+  };
+
   const defaults: Record<string, Behavior> = {
     // biome-ignore lint/correctness/noComponentHookFactories: fake AWS SDK command handler, not a React component.
     PutObjectCommand: ({ input }) => {
@@ -44,6 +57,29 @@ const makeFake = () => {
       commit(input);
       return {};
     },
+    // biome-ignore lint/correctness/noComponentHookFactories: fake AWS SDK command handler, not a React component.
+    CreateMultipartUploadCommand: ({ input }) => {
+      upload = { key: input.Key, metadata: input.Metadata ?? {}, size: 0 };
+      return { UploadId: "upload-1" };
+    },
+    // biome-ignore lint/correctness/noComponentHookFactories: fake AWS SDK command handler, not a React component.
+    UploadPartCommand: ({ input }) => {
+      if (upload === undefined) throw sdkError("NoSuchUpload", 404);
+      upload.size += input.ContentLength ?? 0;
+      return { ETag: '"etag"' };
+    },
+    // biome-ignore lint/correctness/noComponentHookFactories: fake AWS SDK command handler, not a React component.
+    CompleteMultipartUploadCommand: ({ input }) => complete(input),
+    // biome-ignore lint/correctness/noComponentHookFactories: fake AWS SDK command handler, not a React component.
+    AbortMultipartUploadCommand: () => {
+      upload = undefined;
+      return {};
+    },
+    // biome-ignore lint/correctness/noComponentHookFactories: fake AWS SDK command handler, not a React component.
+    ListMultipartUploadsCommand: () => ({
+      Uploads: upload ? [{ Key: upload.key, UploadId: "upload-1" }] : [],
+      IsTruncated: false,
+    }),
     // biome-ignore lint/correctness/noComponentHookFactories: fake AWS SDK command handler, not a React component.
     HeadObjectCommand: ({ input }) => {
       const object = objects.get(input.Key);
@@ -59,6 +95,7 @@ const makeFake = () => {
     calls,
     objects,
     commit,
+    complete,
     queue(name: string, ...behaviors: Behavior[]) {
       queued.set(name, [...(queued.get(name) ?? []), ...behaviors]);
     },
@@ -78,9 +115,6 @@ const makeFake = () => {
 };
 
 const staticBehaviors: Record<string, Behavior> = {
-  CreateMultipartUploadCommand: () => ({ UploadId: "upload-1" }),
-  UploadPartCommand: () => ({ ETag: '"etag"' }),
-  AbortMultipartUploadCommand: () => ({}),
   DeleteObjectCommand: () => ({}),
 };
 
@@ -211,22 +245,71 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
     expect(fake.calls.filter((name) => name === "PutObjectCommand")).toHaveLength(2);
   });
 
-  test("an object above a single PutObject is refused before any request (multipart is untracked)", async () => {
-    const fake = makeFake();
+  const bigObject = async () => {
     const big = join(dir, "big.bin");
     await writeFile(big, "");
     await truncate(big, 4_500 * MIB);
-    const adapter = cloudflareR2BackupStorage({
+    return big;
+  };
+  const adapterFor = (client: object) =>
+    cloudflareR2BackupStorage({
       accountId: "a",
       bucket: "b",
       accessKeyId: "k",
       secretAccessKey: "s",
-      client: fake.client,
+      client: client as Parameters<typeof cloudflareR2BackupStorage>[0]["client"],
     });
-    await expect(adapter.put(KEY, big, { overwrite: false })).rejects.toMatchObject({
-      code: "invalid-key",
+
+  test("an object above a single PutObject uses multipart: 128 MiB parts, then one conditional completion, no PutObject", async () => {
+    const fake = makeFake();
+    const big = await bigObject();
+    const info = await adapterFor(fake.client).put(KEY, big, { overwrite: false });
+    expect(info).toEqual({ key: KEY, size: 4_500 * MIB });
+    expect(fake.calls.filter((name) => name === "CreateMultipartUploadCommand")).toHaveLength(1);
+    expect(fake.calls.filter((name) => name === "UploadPartCommand")).toHaveLength(36);
+    expect(fake.calls.filter((name) => name === "CompleteMultipartUploadCommand")).toHaveLength(1);
+    expect(fake.calls).not.toContain("PutObjectCommand");
+    expect(fake.calls).not.toContain("AbortMultipartUploadCommand");
+    expect(fake.objects.get(KEY)?.size).toBe(4_500 * MIB);
+  });
+
+  test("a completion applied with a lost response is confirmed by read-back, not reported as a failure", async () => {
+    const fake = makeFake();
+    fake.queue("CompleteMultipartUploadCommand", (command) => {
+      fake.complete((command as Command).input);
+      throw sdkError("ServiceUnavailable", 503);
     });
-    expect(fake.calls).toEqual([]);
+    const info = await adapterFor(fake.client).put(KEY, await bigObject(), { overwrite: false });
+    expect(info).toEqual({ key: KEY, size: 4_500 * MIB });
+    // The retry finds the upload gone (404), and the read-back shows this write's write-id.
+    expect(fake.calls.filter((name) => name === "CompleteMultipartUploadCommand")).toHaveLength(2);
+    expect(fake.calls).not.toContain("AbortMultipartUploadCommand");
+  });
+
+  test("a completion refused by If-None-Match maps to exists, and the existing object is kept", async () => {
+    const fake = makeFake();
+    fake.objects.set(KEY, { size: 1, metadata: {} });
+    const error = await adapterFor(fake.client)
+      .put(KEY, await bigObject(), { overwrite: false })
+      .catch((caught: unknown) => caught);
+    expect((error as BackupStorageError).code).toBe("exists");
+    expect(fake.objects.get(KEY)?.size).toBe(1);
+  });
+
+  test("a part refused definitively aborts the upload, and nothing is completed", async () => {
+    const fake = makeFake();
+    fake.queue(
+      "UploadPartCommand",
+      () => ({ ETag: '"etag"' }),
+      () => {
+        throw sdkError("BadRequest", 400);
+      },
+    );
+    await expect(
+      adapterFor(fake.client).put(KEY, await bigObject(), { overwrite: false }),
+    ).rejects.toMatchObject({ name: "BadRequest" });
+    expect(fake.calls).not.toContain("CompleteMultipartUploadCommand");
+    expect(fake.calls).toContain("AbortMultipartUploadCommand");
     expect(fake.objects.has(KEY)).toBe(false);
   });
 });

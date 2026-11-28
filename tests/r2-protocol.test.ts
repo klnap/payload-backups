@@ -1,19 +1,33 @@
+import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "bun:test";
 import {
   acquireLease,
-  LeaseError,
   type Lease,
+  LeaseError,
   type NamespaceState,
   readState,
   releaseLease,
   SKEW_MARGIN_MS,
 } from "../src/core/coordination.js";
-import { admitReservation, cleanupIncomplete, listSnapshots } from "../src/core/snapshots.js";
+import {
+  admitReservation,
+  cleanupIncomplete,
+  listSnapshots,
+  reserveSnapshot,
+} from "../src/core/snapshots.js";
 import { type BackupStorageAdapter, BackupStorageError } from "../src/core/storage.js";
+import {
+  createModelRoot,
+  draftOf,
+  FileR2Model,
+  ctxOf as fileCtxOf,
+  protocolStorage,
+  r2Adapter,
+  type SdkHooks,
+} from "./r2-support.js";
 
 /**
  * Model-based simulator of the documented Cloudflare R2 semantics, used as a `BackupStorageAdapter`.
@@ -767,5 +781,130 @@ describe("R2 model: ambiguous write and the 16-entry history", () => {
       expect(outcome.status).toBe("rejected");
       expect((outcome as PromiseRejectedResult).reason).toMatchObject({ code: "unknown" });
     });
+  });
+});
+
+describe("R2 model: multipart completion, cancellation and takeover (file model, real adapter)", () => {
+  const ID = "2026-11-28T00-00-01Z_0000000a";
+  const artifact = `${NS}/snapshots/${ID}/database.dump`;
+  const body = "x".repeat(2_000);
+
+  /** A gate the test opens. A request that waits on it is held before the service applies it. */
+  const gate = () => {
+    let open!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { promise, open };
+  };
+
+  const setup = async (beforeApply: SdkHooks["beforeApply"]) => {
+    const dir = await mkdtemp(join(tmpdir(), "r2-mp-"));
+    const root = join(dir, "model");
+    await createModelRoot(root);
+    const model = new FileR2Model(root);
+    const storage = protocolStorage(r2Adapter(model, { beforeApply }).storage);
+    return { dir, model, storage };
+  };
+
+  test("a completion the client cancelled but the service applies later is adopted by the protocol, never reported lost", async () => {
+    const held = gate();
+    const reached = gate();
+    const { dir, model, storage } = await setup((op) => {
+      if (op !== "CompleteMultipartUploadCommand") return undefined;
+      reached.open();
+      return held.promise;
+    });
+    try {
+      const ctx = fileCtxOf(storage);
+      const lease = await acquireLease({ storage, namespace: NS }, "runner-a", 60_000);
+      const draft = await draftOf(dir, ID, body, Date.now() + 60_000);
+      await reserveSnapshot(ctx, lease, draft);
+      const controller = new AbortController();
+      const put = storage
+        .put(artifact, draft.artifactFile, { overwrite: false, signal: controller.signal })
+        .catch((error: unknown) => error);
+      await reached.promise;
+      controller.abort();
+      expect(await put).not.toBeInstanceOf(BackupStorageError);
+
+      // The service keeps processing the completion and commits after the client gave up.
+      held.open();
+      await releaseLease({ storage, namespace: NS }, lease);
+      await Bun.sleep(20);
+      expect((await model.headObject(artifact))?.size).toBe(body.length);
+
+      // Recovery verifies the landed object against the manifest and commits it.
+      expect(await cleanupIncomplete(ctx)).toEqual([]);
+      expect((await readState(storage, NS)).state.snapshots[ID]?.status).toBe("committed");
+      expect((await listSnapshots(ctx)).completed.map((r) => r.manifest.snapshotId)).toEqual([ID]);
+      expect((await listSnapshots(ctx)).reservedBytes).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("abort before the completion is applied: the completion is refused and the key keeps only its fence", async () => {
+    const held = gate();
+    const reached = gate();
+    const { dir, model, storage } = await setup((op) => {
+      if (op !== "CompleteMultipartUploadCommand") return undefined;
+      reached.open();
+      return held.promise;
+    });
+    try {
+      const ctx = fileCtxOf(storage);
+      const lease = await acquireLease({ storage, namespace: NS }, "runner-a", 60_000);
+      const draft = await draftOf(dir, ID, body, Date.now() + 60_000);
+      await reserveSnapshot(ctx, lease, draft);
+      const put = storage
+        .put(artifact, draft.artifactFile, { overwrite: false })
+        .catch((error: unknown) => error);
+      await reached.promise;
+      await releaseLease({ storage, namespace: NS }, lease);
+
+      // A recovering holder fences the key, aborts the upload, and resolves the reservation as absent.
+      expect(await cleanupIncomplete(ctx)).toEqual([]);
+      expect(await model.openUploads()).toBe(0);
+      expect((await readState(storage, NS)).state.snapshots[ID]).toBeUndefined();
+
+      held.open();
+      expect(await put).toBeInstanceOf(BackupStorageError);
+      expect((await model.headObject(artifact))?.size).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("lease takeover during an upload: the superseded holder's next part is refused and nothing is published", async () => {
+    const held = gate();
+    const reached = gate();
+    const { dir, model, storage } = await setup((op, n) => {
+      if (op !== "UploadPartCommand" || n !== 2) return undefined;
+      reached.open();
+      return held.promise;
+    });
+    try {
+      const stale = await acquireLease({ storage, namespace: NS }, "runner-a", 1_000);
+      const draft = await draftOf(dir, ID, body, Date.now() + 60_000);
+      await reserveSnapshot(fileCtxOf(storage), stale, draft);
+      const put = storage
+        .put(artifact, draft.artifactFile, { overwrite: false })
+        .catch((error: unknown) => error);
+      await reached.promise;
+
+      const later = fileCtxOf(storage, () => new Date(Date.now() + 2 * 60 * 60 * 1000));
+      expect(await cleanupIncomplete(later)).toEqual([]);
+      expect(await model.openUploads()).toBe(0);
+
+      // The held part now fails: its upload is gone. A failure before completion is never sent is definitive.
+      held.open();
+      expect(await put).toBeInstanceOf(Error);
+      await expect(stale.assertHeld()).rejects.toMatchObject({ code: "lost" });
+      expect((await model.headObject(artifact))?.size).toBe(0);
+      expect((await listSnapshots(later)).totalBytes).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

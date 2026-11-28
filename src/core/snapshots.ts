@@ -46,7 +46,7 @@ import {
   type RetentionPolicy,
   selectRetention,
 } from "./retention.js";
-import { type BackupStorageAdapter, BackupStorageError, assertNamespace } from "./storage.js";
+import { assertNamespace, type BackupStorageAdapter, BackupStorageError } from "./storage.js";
 
 const SNAPSHOT_ID = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z_[a-f0-9]{8}$/;
 const INCOMPLETE_GRACE_MS = 24 * 60 * 60 * 1000;
@@ -66,6 +66,7 @@ export class SnapshotError extends Error {
     | "pinned"
     | "retention-floor"
     | "delete-incomplete"
+    | "upload-in-progress"
     | "identity-required"
     | "identity-mismatch"
     | "decrypt-failed";
@@ -451,6 +452,15 @@ const fenceArtifact = (ctx: SnapshotContext, id: string): Promise<boolean> =>
   });
 
 /**
+ * Aborts the in-progress uploads of an artifact key, for a caller that has fenced the key or found no reservation.
+ * Returns false while uploads may remain, so the caller keeps the charge. An adapter without uploads returns true.
+ */
+const retireUploads = async (ctx: SnapshotContext, id: string): Promise<boolean> =>
+  ctx.storage.abortUploads
+    ? ctx.storage.abortUploads(artifactKey(ctx, id)).catch(() => false)
+    : true;
+
+/**
  * Resolves one unresolved reservation under the lease. An earlier holder's request may still land, so a
  * reservation is resolved only by a definitive outcome:
  * - the artifact key is fenced, or already holds a zero-byte fence: abort the reservation;
@@ -466,6 +476,12 @@ const resolveReservation = async (
   const key = artifactKey(ctx, id);
   const first = await ctx.storage.stat(key);
   if ((first === null && (await fenceArtifact(ctx, id))) || first?.size === 0) {
+    if (!(await retireUploads(ctx, id))) {
+      throw new SnapshotError(
+        "upload-in-progress",
+        `Snapshot ${id} has an upload that could not be aborted; its bytes stay charged.`,
+      );
+    }
     await lease.record({ type: "abort", snapshotId: id });
     return;
   }
@@ -541,8 +557,21 @@ export const cleanupIncomplete = (ctx: SnapshotContext): Promise<string[]> =>
 /** Cleanup body. The caller holds the lease, so it also runs inside `createSnapshot` before each reservation. */
 const cleanupLocked = async (ctx: SnapshotContext, lease: Lease): Promise<string[]> => {
   await resolveReservations(ctx, lease, (await readState(ctx.storage, ctx.namespace)).state);
+  // Uploads are listed before the state is read: a reservation is recorded before its upload starts.
+  const uploadKeys: string[] = [];
+  if (ctx.storage.listUploads) {
+    for await (const key of ctx.storage.listUploads(`${keyPrefix(ctx)}/`)) uploadKeys.push(key);
+  }
   const { state } = await readState(ctx.storage, ctx.namespace);
   await resumeDeletes(ctx, lease, state);
+  for (const key of uploadKeys) {
+    const id = key.slice(keyPrefix(ctx).length + 1).split("/")[0] ?? "";
+    // No reservation accounts for this upload, so nothing can count it: abort it. A completion that still lands
+    // leaves an unrecorded object, which the orphan rule below removes after the grace period.
+    if (SNAPSHOT_ID.test(id) && state.snapshots[id] === undefined) {
+      await retireUploads(ctx, id);
+    }
+  }
   const listing = await listSnapshots(ctx);
   const now = clockMs(ctx);
   const removed: string[] = [];

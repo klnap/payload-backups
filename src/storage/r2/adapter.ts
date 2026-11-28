@@ -3,8 +3,8 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
-import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { pipeline } from "node:stream/promises";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import {
   AbortMultipartUploadCommand,
   CompleteMultipartUploadCommand,
@@ -12,17 +12,18 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListMultipartUploadsCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import {
+  assertSafeKey,
   type BackupStorageAdapter,
   BackupStorageError,
   type BackupStorageErrorCode,
   type StoredObjectInfo,
-  assertSafeKey,
 } from "../../core/storage.js";
 
 const MIB = 1024 * 1024;
@@ -33,6 +34,8 @@ const PART_SIZE = 128 * MIB;
 const MAX_PARTS = 10_000;
 const MAX_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 200;
+/** Listing and aborting rounds for `abortUploads`. A round aborts what the listing showed. */
+const ABORT_ROUNDS = 3;
 const WRITE_ID = "write-id";
 
 /** The only SDK surface the adapter uses. Tests inject a fake through `client`. */
@@ -47,6 +50,11 @@ export type CloudflareR2Options = {
   secretAccessKey: string;
   /** Replaces the SDK client. Only `send` is used. Intended for tests. */
   client?: R2SendClient;
+  /**
+   * Upload sizes for the single-PutObject and part paths. Defaults are the R2 limits. Intended for tests, which
+   * cannot write gigabytes. Production code must not set them.
+   */
+  limits?: { singlePutBytes?: number; partBytes?: number };
 };
 
 type SdkError = { name?: string; $metadata?: { httpStatusCode?: number } };
@@ -91,6 +99,8 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
       responseChecksumValidation: "WHEN_REQUIRED",
     });
   const Bucket = options.bucket;
+  const singlePutLimit = options.limits?.singlePutBytes ?? SINGLE_PUT_LIMIT;
+  const partBytes = options.limits?.partBytes ?? PART_SIZE;
 
   const call = <T>(command: object, signal?: AbortSignal) =>
     sdk.send(command, { abortSignal: signal }) as Promise<T>;
@@ -110,6 +120,33 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
 
   const abortUpload = (Key: string, UploadId: string) =>
     call(new AbortMultipartUploadCommand({ Bucket, Key, UploadId })).catch(() => undefined);
+
+  /** Every in-progress upload whose key starts with `prefix`, across all listing pages. */
+  const uploadsUnder = async (prefix: string): Promise<{ Key: string; UploadId: string }[]> => {
+    const found: { Key: string; UploadId: string }[] = [];
+    let KeyMarker: string | undefined;
+    let UploadIdMarker: string | undefined;
+    let truncated = true;
+    while (truncated) {
+      const page = await withRetry(() =>
+        call<{
+          Uploads?: { Key?: string; UploadId?: string }[];
+          IsTruncated?: boolean;
+          NextKeyMarker?: string;
+          NextUploadIdMarker?: string;
+        }>(new ListMultipartUploadsCommand({ Bucket, Prefix: prefix, KeyMarker, UploadIdMarker })),
+      );
+      for (const upload of page.Uploads ?? []) {
+        if (upload.Key !== undefined && upload.UploadId !== undefined) {
+          found.push({ Key: upload.Key, UploadId: upload.UploadId });
+        }
+      }
+      truncated = page.IsTruncated === true;
+      KeyMarker = page.NextKeyMarker;
+      UploadIdMarker = page.NextUploadIdMarker;
+    }
+    return found;
+  };
 
   /**
    * Decides the outcome of a conditional write whose response was lost or failed. Only a HEAD
@@ -148,7 +185,8 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
     if (signal?.aborted) {
       throw signal.reason;
     }
-    if (state.ambiguous) {
+    // A 404 on completion means the upload is gone: it completed, or it was aborted. Only the object decides.
+    if (state.ambiguous || statusOf(error) === 404) {
       return reconcile(Key, writeId, size);
     }
     if (statusOf(error) === 412) {
@@ -195,6 +233,12 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
     }
   };
 
+  /**
+   * Uploads in parts. The upload is created before any part and is known to the key only: a lost create
+   * response leaves an upload that only `abortUploads` can find. Completion is conditional, so a fenced key
+   * (see docs/coordination.md) refuses it. A definitive failure aborts the upload. An ambiguous completion is
+   * never aborted here: it is decided by reading the object back.
+   */
   const putMultipart = async (
     Key: string,
     sourceFile: string,
@@ -202,21 +246,21 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
     writeId: string,
     signal?: AbortSignal,
   ) => {
-    const created = await withRetry(() =>
-      call<{ UploadId?: string }>(
-        new CreateMultipartUploadCommand({ Bucket, Key, Metadata: { [WRITE_ID]: writeId } }),
-        signal,
-      ),
+    const created = await withRetry(
+      () =>
+        call<{ UploadId?: string }>(
+          new CreateMultipartUploadCommand({ Bucket, Key, Metadata: { [WRITE_ID]: writeId } }),
+          signal,
+        ),
+      signal,
     );
     const UploadId = created.UploadId;
     if (UploadId === undefined) {
       throw new Error(`R2 returned no upload id for "${Key}".`);
     }
-    const partSize = Math.max(PART_SIZE, Math.ceil(size / MAX_PARTS));
-    const state = { ambiguous: false };
-    let parts: { ETag?: string; PartNumber: number }[];
+    const partSize = Math.max(partBytes, Math.ceil(size / MAX_PARTS));
+    const parts: { ETag?: string; PartNumber: number }[] = [];
     try {
-      parts = [];
       for (let start = 0, PartNumber = 1; start < size; start += partSize, PartNumber++) {
         const end = Math.min(start + partSize, size) - 1;
         const response = await withRetry(() => {
@@ -237,9 +281,11 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
       }
       signal?.throwIfAborted();
     } catch (error) {
+      // No completion was sent, so nothing can publish this upload.
       await abortUpload(Key, UploadId);
       throw signal?.aborted ? signal.reason : error;
     }
+    const state = { ambiguous: false };
     try {
       await withRetry(
         () =>
@@ -253,7 +299,8 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
             }),
             signal,
           ).catch((error: unknown) => {
-            if (isTransient(error)) {
+            // A cancelled completion may still commit, so it is ambiguous like a lost response.
+            if (isTransient(error) || signal?.aborted === true) {
               state.ambiguous = true;
             }
             throw error;
@@ -261,11 +308,26 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
         signal,
       );
     } catch (error) {
-      if (signal?.aborted || !state.ambiguous) {
+      if (!state.ambiguous) {
         await abortUpload(Key, UploadId);
       }
       await settleConditional(error, state, Key, writeId, size, signal);
     }
+  };
+
+  /**
+   * Aborts every in-progress upload for `key`. Returns true only when a listing made after the aborts shows none.
+   * Callers fence the key first, so a completion that is still in flight cannot publish.
+   */
+  const abortUploadsOf = async (Key: string): Promise<boolean> => {
+    for (let round = 0; round < ABORT_ROUNDS; round++) {
+      const open = (await uploadsUnder(Key)).filter((upload) => upload.Key === Key);
+      if (open.length === 0) {
+        return true;
+      }
+      await Promise.all(open.map((upload) => abortUpload(Key, upload.UploadId)));
+    }
+    return (await uploadsUnder(Key)).every((upload) => upload.Key !== Key);
   };
 
   /**
@@ -319,15 +381,11 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
         return { key, size };
       }
       const writeId = randomUUID();
-      // shortcut: multipart uploads are untracked by UploadId, so an aborted or killed upload can leave
-      // uncounted parts. Refuse until UploadId tracking exists (docs/coordination.md, open items).
-      if (size > SINGLE_PUT_LIMIT) {
-        throw r2Error(
-          "invalid-key",
-          `Object "${key}" exceeds a single PutObject; multipart is not supported.`,
-        );
+      if (size > singlePutLimit) {
+        await putMultipart(key, sourceFile, size, writeId, signal);
+      } else {
+        await putSingle(key, sourceFile, size, writeId, signal);
       }
-      await putSingle(key, sourceFile, size, writeId, signal);
       return { key, size };
     },
 
@@ -413,6 +471,17 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
     async delete(key) {
       assertSafeKey(key);
       await withRetry(() => call(new DeleteObjectCommand({ Bucket, Key: key })));
+    },
+
+    async *listUploads(prefix) {
+      for (const upload of await uploadsUnder(prefix)) {
+        yield upload.Key;
+      }
+    },
+
+    abortUploads(key) {
+      assertSafeKey(key);
+      return abortUploadsOf(key);
     },
   };
 };
