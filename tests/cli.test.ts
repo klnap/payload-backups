@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -135,21 +135,39 @@ describe("CLI exit codes and usage", () => {
     expect(JSON.parse(result.stdout)).toEqual({ deleted: [] });
   });
 
-  test("init cloudflare writes the scheduler project and refuses to overwrite without --overwrite", async () => {
-    const target = join(dir, "worker");
-    const first = await cli(["init", "cloudflare", "--target-dir", target, "--json"]);
+  test("init cloudflare needs an application root and is idempotent for an unchanged project", async () => {
+    // The generator detects the Payload application root from payload.config.*, so run from a fixture root.
+    const appRoot = join(dir, "app");
+    await mkdir(appRoot, { recursive: true });
+    await writeFile(join(appRoot, "payload.config.ts"), "export default {};\n");
+    const cwdCli = (args: string[]) =>
+      run(process.execPath, [CLI, ...args], {
+        cwd: appRoot,
+        env: { ...process.env, PAYLOAD_BACKUPS_STORAGE_DIR: "", PAYLOAD_BACKUPS_NAMESPACE: "" },
+      }).then(
+        (r) => ({ code: 0, stdout: r.stdout, stderr: r.stderr }),
+        (e: { code: number; stdout: string; stderr: string }) => ({
+          code: e.code,
+          stdout: e.stdout,
+          stderr: e.stderr,
+        }),
+      );
+    const target = join("workers", "worker");
+    const first = await cwdCli(["init", "cloudflare", "--dir", target, "--json"]);
     expect(first.code).toBe(0);
-    expect(JSON.parse(first.stdout).written).toHaveLength(6);
-    expect(await readFile(join(target, "wrangler.jsonc"), "utf8")).toContain("BackupScheduler");
+    expect(JSON.parse(first.stdout).written).toHaveLength(7);
+    expect(await readFile(join(appRoot, target, "wrangler.jsonc"), "utf8")).toContain(
+      "BackupScheduler",
+    );
 
-    const again = await cli(["init", "cloudflare", "--target-dir", target]);
-    expect(again.code).toBe(1);
-    expect(again.stderr).toContain("Refusing to overwrite");
+    const again = await cwdCli(["init", "cloudflare", "--dir", target, "--json"]);
+    expect(again.code).toBe(0);
+    expect(JSON.parse(again.stdout).unchanged).toBeDefined();
 
-    const overwriteWithoutTerminal = await cli([
+    const overwriteWithoutTerminal = await cwdCli([
       "init",
       "cloudflare",
-      "--target-dir",
+      "--dir",
       target,
       "--overwrite",
     ]);
