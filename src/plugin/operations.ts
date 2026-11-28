@@ -19,6 +19,7 @@ import {
 } from "../core/snapshots.js";
 import { BackupStorageError } from "../core/storage.js";
 import { notifyBackupCompleted, reportIncident, resolveIncident } from "../notifications/send.js";
+import type { OccurrenceDispatch } from "../scheduler/protocol.js";
 import {
   BACKUP_QUEUE,
   BACKUP_TASK_SLUG,
@@ -65,6 +66,7 @@ const occurrenceKeys = (namespace: string, occurrenceKey: string) => {
     claim: `${namespace}/occurrences/${digest}`,
     done: `${namespace}/occurrences/${digest}.done`,
     failed: `${namespace}/occurrences/${digest}.failed`,
+    queued: `${namespace}/occurrences/${digest}.queued`,
   };
 };
 
@@ -112,6 +114,15 @@ const claimedAtMs = async (
   }
 };
 
+/** Refuses before any write when the storage cannot coordinate. Every occurrence write is a claim. */
+const assertCoordinationSafe = (storage: ResolvedBackupsOptions["storage"]): void => {
+  if (storage.coordinationSafe !== true) {
+    throw new Error(
+      `payload-backups: storage "${storage.name}" does not guarantee coordination safety, so backups are refused. See docs/coordination.md.`,
+    );
+  }
+};
+
 /**
  * Runs one backup for an occurrence. Two markers: a claim carrying its start time, written before the
  * run, and a done marker written after the snapshot commits.
@@ -123,12 +134,7 @@ export const runBackup = async (
   payload: Payload,
   options: ResolvedBackupsOptions & { occurrenceKey: string },
 ): Promise<BackupRunResult> => {
-  // Refuse before any write when the storage cannot coordinate. The claim is itself a write.
-  if (options.storage.coordinationSafe !== true) {
-    throw new Error(
-      `payload-backups: storage "${options.storage.name}" does not guarantee coordination safety, so backups are refused. See docs/coordination.md.`,
-    );
-  }
+  assertCoordinationSafe(options.storage);
   const keys = occurrenceKeys(options.namespace, options.occurrenceKey);
   if (await options.storage.stat(keys.done)) {
     return { status: "skipped", reason: "occurrence-already-handled" };
@@ -145,7 +151,7 @@ export const runBackup = async (
       return { status: "skipped", reason: "occurrence-in-progress" };
     }
     throw new Error(
-      "payload-backups: this occurrence was started by an earlier run that did not record completion. It is not retried automatically; inspect the namespace before re-running.",
+      "payload-backups: this occurrence was interrupted before it recorded completion. It is not retried automatically; inspect the namespace before re-running.",
     );
   }
   let manifest: Awaited<ReturnType<typeof createSnapshot>>;
@@ -168,6 +174,40 @@ export const runBackup = async (
   // reported failure. A later delivery then sees only the claim; after the run window it fails loudly.
   await createMarker(options.storage, keys.done, "").catch(() => undefined);
   return { status: "completed", snapshotId: manifest.snapshotId };
+};
+
+/**
+ * Accepts one signed scheduler dispatch. The queued marker is created exclusively, so a repeated
+ * delivery of the same occurrence is a duplicate and queues nothing. The job runs through runBackup,
+ * which keeps the occurrence claim as the single execution path.
+ */
+export const acceptDispatch = async (
+  payload: Payload,
+  options: ResolvedBackupsOptions,
+  occurrence: OccurrenceDispatch,
+): Promise<"accepted" | "duplicate"> => {
+  if (occurrence.namespace !== options.namespace) {
+    throw new Error(
+      `payload-backups: dispatch names namespace "${occurrence.namespace}", but this installation uses "${options.namespace}".`,
+    );
+  }
+  assertCoordinationSafe(options.storage);
+  const keys = occurrenceKeys(options.namespace, occurrence.key);
+  const queuedAt = JSON.stringify({ queuedAt: new Date().toISOString() });
+  if (!(await createMarker(options.storage, keys.queued, queuedAt))) return "duplicate";
+  try {
+    await payload.jobs.queue({
+      input: { occurrenceKey: occurrence.key, trigger: "scheduler" },
+      overrideAccess: true,
+      queue: BACKUP_QUEUE,
+      task: BACKUP_TASK_SLUG,
+    });
+  } catch (error) {
+    // Nothing was queued, so a retried delivery of this occurrence must be able to queue it.
+    await options.storage.delete(keys.queued).catch(() => undefined);
+    throw error;
+  }
+  return "accepted";
 };
 
 /** Fails closed: a missing, false, non-boolean or throwing access function denies the request. */

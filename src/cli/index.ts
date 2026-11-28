@@ -17,10 +17,12 @@ import {
 import { type BackupManifest, sha256File } from "../core/manifest.js";
 import {
   checkDeletion,
+  cleanupIncomplete,
   createSnapshot,
   deleteSnapshot,
   listSnapshots,
   pinSnapshot,
+  planCleanup,
   planPrune,
   pruneSnapshots,
   restoreSnapshot,
@@ -47,6 +49,7 @@ Commands:
   delete <id>                 Irreversibly delete a committed snapshot (refused when pinned or
                               among the 3 newest completed snapshots)
   prune [--dry-run]           Apply the retention policy (or only show the plan)
+  cleanup [--dry-run]         Abort expired reservations and remove orphaned uploads (or only show the plan)
   restore <id>                Restore into an empty target database (confirm by typing its name)
   doctor                      Read-only health checks
   init cloudflare [--name <name>] [--dir <dir>] [--overwrite]
@@ -280,6 +283,37 @@ const commandPrune = async (ctx: SnapshotContext): Promise<number> => {
   return 0;
 };
 
+const commandCleanup = async (ctx: SnapshotContext): Promise<number> => {
+  const plan = await planCleanup(ctx);
+  if (values["dry-run"]) {
+    const count = plan.abort.length + plan.remove.length;
+    emit(
+      plan,
+      count
+        ? `Would abort ${plan.abort.length} reservation(s) and remove ${plan.remove.length} orphaned upload(s):\n${[...plan.abort, ...plan.remove].join("\n")}`
+        : "Nothing to clean up.",
+    );
+    return 0;
+  }
+  if (plan.abort.length === 0 && plan.remove.length === 0) {
+    emit({ removed: [] }, "Nothing to clean up.");
+    return 0;
+  }
+  say(
+    `Plan: abort ${plan.abort.length} reservation(s) and remove ${plan.remove.length} orphaned upload(s):\n${[...plan.abort, ...plan.remove].join("\n")}`,
+  );
+  await confirmAction({
+    yes: values.yes,
+    question: "Clean up these uploads? Type y to confirm [y/N]: ",
+  });
+  const removed = await cleanupIncomplete(ctx);
+  emit(
+    { removed },
+    removed.length ? `Removed ${removed.length} orphaned upload(s).` : "Nothing to clean up.",
+  );
+  return 0;
+};
+
 /** Refusals are usage errors (exit 2). Failures such as incomplete deletes keep exit 1. */
 const refusedAsUsage = async <T>(work: () => Promise<T>): Promise<T> => {
   try {
@@ -455,6 +489,8 @@ const main = async (): Promise<number> => {
     }
     case "prune":
       return commandPrune(contextFromOptions());
+    case "cleanup":
+      return commandCleanup(contextFromOptions());
     case "pin":
     case "unpin": {
       const id = positional(1, "id");

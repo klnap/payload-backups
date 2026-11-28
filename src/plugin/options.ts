@@ -29,6 +29,11 @@ export type BackupsPluginOptions = {
    * Omitted means unencrypted artifacts, as before. See docs/encryption.md.
    */
   encryption?: { recipients: string[] };
+  /**
+   * Shared secret with the Cloudflare scheduler Worker, at least 32 bytes. Pass the same value to
+   * `cloudflareBackupScheduler`. Enables the signed dispatch route at `/api/payload-backups/dispatch`.
+   */
+  scheduler?: { secret: string };
   access?: {
     /** Required to queue a manual backup. Missing means denied. */
     manage?: BackupAccessFunction;

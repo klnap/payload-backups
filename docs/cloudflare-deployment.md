@@ -94,10 +94,47 @@ first deployment:
      adopt or overwrite a Worker you did not create; choose another name.
    - If the command fails, read the error. Do not assume the name is free.
 5. Set the shared secret: `bunx wrangler secret put BACKUP_SCHEDULER_SECRET`. Use at least 32
-   random bytes and the same value in the Payload backups configuration.
-6. Set `BACKUP_DISPATCH_URL` in `wrangler.jsonc` to the Payload dispatch endpoint.
+   random bytes and the same value as `backups({ scheduler: { secret } })` in the Payload config.
+6. Set `BACKUP_DISPATCH_URL` in `wrangler.jsonc` to the Payload dispatch endpoint (see below).
 7. Deploy: `bunx wrangler deploy`. If it fails, stop with `WORKER_DEPLOYMENT_FAILED` and read the
    Wrangler output.
+
+### Dispatch endpoint
+
+The Worker sends each scheduled occurrence to this URL with a signed `POST`:
+
+```
+https://<payload-host>/api/payload-backups/dispatch
+```
+
+Replace `<payload-host>` with the public origin of the Payload application. The path uses Payload's
+default `/api` prefix; if the Payload config sets `routes.api`, use that prefix instead.
+
+The endpoint exists only when the Payload config passes `scheduler: { secret }` to `backups()`. It
+answers `401` to unsigned requests and to signatures outside the 300-second window, `202` when it
+queues the occurrence, and `200` with `"duplicate": true` for an occurrence it already queued. Each
+occurrence key is `<namespace>@<scheduledFor>`, and the job runs through the same occurrence claim
+as every other backup. The Worker treats `202` and `200` as success.
+
+### Occurrence semantics
+
+Each scheduled occurrence has one key. Its markers live under `<namespace>/occurrences/`:
+
+| Scenario                                                 | Outcome                                                            |
+| -------------------------------------------------------- | ------------------------------------------------------------------ |
+| First delivery                                           | Runs; one snapshot is committed; done marker written.              |
+| Repeat delivery after completion (lost response)         | Skipped as `occurrence-already-handled`; no second snapshot.       |
+| Repeat delivery while the first run is in progress       | Skipped as `occurrence-in-progress` (claim younger than 6 hours).  |
+| Two processes retry at once                              | Exactly one run claims; the other is skipped.                      |
+| Failure after the claim                                  | Failed marker written; the job fails; a re-run throws.             |
+| Successful retry after a failed attempt                  | Throws `not retried automatically`; it never reports success.      |
+| Process killed after the claim, claim older than 6 hours | Throws `interrupted before it recorded completion`; never skipped. |
+
+A failed or interrupted occurrence is not retried automatically. The dispatch endpoint answers `200`
+for a repeat of any occurrence it already queued, so the Worker stops. Later occurrences and manual
+backups use new keys and are not blocked. To recover: inspect the failure in the Payload job log and
+`payload-backups doctor --namespace <ns> --storage-dir <dir>`, then take a new snapshot with
+`payload-backups create`. The leftover occurrence marker is inert and needs no command.
 
 The check in step 4 is not atomic against concurrent deployments. Another deployment can create the
 same name after the check and before step 7.
