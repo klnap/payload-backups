@@ -7,6 +7,7 @@ import { type BackupManifest, sha256File } from "../core/manifest.js";
 import { postgresSourceFromPayloadAdapter, redactedTarget } from "../adapters/database/postgres.js";
 import {
   createSnapshot,
+  deleteSnapshot,
   listSnapshots,
   pinSnapshot,
   planPrune,
@@ -220,6 +221,7 @@ export const runBackupReported = async (
   } catch (error) {
     await reportIncident(
       payload,
+      options.storage,
       options.namespace,
       "backup-failed",
       "The backup run failed. Check the Payload job log for the error.",
@@ -227,6 +229,7 @@ export const runBackupReported = async (
     if (error instanceof SnapshotError && error.code === "capacity-exceeded") {
       await reportIncident(
         payload,
+        options.storage,
         options.namespace,
         "capacity-exceeded",
         "No snapshot is eligible for removal, so the next backup does not fit the storage budget.",
@@ -235,7 +238,13 @@ export const runBackupReported = async (
     throw error;
   }
   if (result.status === "completed") {
-    await resolveIncident(payload, options.namespace, "backup-failed", "A backup committed again.");
+    await resolveIncident(
+      payload,
+      options.storage,
+      options.namespace,
+      "backup-failed",
+      "A backup committed again.",
+    );
     // The snapshot is committed; a notification problem must not change that outcome.
     await notifyBackupCompleted(payload, options.namespace, result.snapshotId).catch(
       () => undefined,
@@ -255,6 +264,7 @@ export const verifyBackup = async (
     const manifest = await verifySnapshot(contextOf(options), args.id);
     await resolveIncident(
       payload,
+      options.storage,
       options.namespace,
       "verification-failed",
       `Snapshot ${args.id} verified.`,
@@ -264,6 +274,7 @@ export const verifyBackup = async (
     if (!isUnknownSnapshot(error)) {
       await reportIncident(
         payload,
+        options.storage,
         options.namespace,
         "verification-failed",
         `Snapshot ${args.id} failed verification. Inspect the namespace, then verify again.`,
@@ -281,6 +292,16 @@ export const setBackupPinned = async (
   const options = optionsOf(payload);
   await assertAllowed(args.req, options.access.manage);
   await (args.pinned ? pinSnapshot : unpinSnapshot)(contextOf(options), args.id);
+};
+
+/** Deletes one committed snapshot after the access.manage check. Refusals are enforced by the core. */
+export const deleteBackup = async (
+  payload: Payload,
+  args: { req: PayloadRequest; id: string },
+): Promise<void> => {
+  const options = optionsOf(payload);
+  await assertAllowed(args.req, options.access.manage);
+  await deleteSnapshot(contextOf(options), args.id);
 };
 
 /** Returns what retention would remove, after the access.download check. Nothing is deleted. */

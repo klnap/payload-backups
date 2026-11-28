@@ -1,4 +1,8 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Forbidden, type Payload, type PayloadRequest } from "payload";
+import { BackupStorageError, type BackupStorageAdapter, assertNamespace } from "../core/storage.js";
 import type { BackupAccessFunction } from "../plugin/options.js";
 import {
   BACKUP_SETTINGS_SLUG,
@@ -6,12 +10,21 @@ import {
   type NotificationEvent,
   parseBackupSettings,
 } from "./settings.js";
-import { canSendTestEmail, type IncidentType, observeFailure, observeRecovery } from "./state.js";
+import {
+  canSendTestEmail,
+  type IncidentRecord,
+  type IncidentType,
+  observeFailure,
+  observeRecovery,
+  PENDING_RETRY_MS,
+  type PendingAction,
+  settle,
+} from "./state.js";
 
 /**
- * Runs notification state changes one at a time per namespace inside this process, so concurrent
- * requests (Admin polling in several tabs, parallel job runs) cannot interleave read-modify-write of the
- * dedup state. Cross-process serialization is not provided: see docs/requirements-evidence.md.
+ * Runs notification calls one at a time per namespace inside this process. Cross-process dedup does not
+ * depend on it: incident records are created with a no-overwrite put, so only one process can record
+ * each transition. See docs/notifications.md.
  */
 const chains = new Map<string, Promise<unknown>>();
 const serialize = <T>(key: string, work: () => Promise<T>): Promise<T> => {
@@ -101,58 +114,207 @@ const safely = async (
   }
 };
 
+/** Incident records are versioned like coordination state: version N+1 is created only if absent. */
+const MAX_RECORD_ATTEMPTS = 64;
+const READ_ATTEMPTS = 3;
+const RETAINED_RECORDS = 3;
+const recordPrefix = (namespace: string, type: IncidentType) =>
+  `${namespace}/notifications/${type}/`;
+const recordKey = (namespace: string, type: IncidentType, version: number) =>
+  `${recordPrefix(namespace, type)}${String(version).padStart(12, "0")}.json`;
+/** Version of a record key under `prefix`, or undefined for any other object. */
+const versionOf = (prefix: string, key: string): number | undefined => {
+  const match = /^(\d{12})\.json$/.exec(key.slice(prefix.length));
+  return key.startsWith(prefix) && match ? Number(match[1]) : undefined;
+};
+const EMPTY_RECORD: IncidentRecord = { open: false, lastSentAt: null, pending: null };
+
+const parseRecord = (text: string): IncidentRecord => {
+  const value = JSON.parse(text) as Partial<IncidentRecord>;
+  if (
+    typeof value.open !== "boolean" ||
+    !(value.lastSentAt === null || typeof value.lastSentAt === "number")
+  ) {
+    throw new Error("Malformed incident record.");
+  }
+  return { open: value.open, lastSentAt: value.lastSentAt, pending: value.pending ?? null };
+};
+
+const loadRecord = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+  type: IncidentType,
+  version: number,
+): Promise<IncidentRecord> => {
+  const dir = await mkdtemp(join(tmpdir(), "pb-incident-"));
+  try {
+    const file = join(dir, "record.json");
+    await storage.get(recordKey(namespace, type, version), file);
+    return parseRecord(await readFile(file, "utf8"));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+/** Reads the highest version. A version pruned between listing and fetch is retried. */
+const readRecord = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+  type: IncidentType,
+): Promise<{ version: number; record: IncidentRecord }> => {
+  assertNamespace(namespace);
+  const prefix = recordPrefix(namespace, type);
+  let lastError: unknown;
+  for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
+    try {
+      let latest = 0;
+      for await (const object of storage.list(prefix)) {
+        latest = Math.max(latest, versionOf(prefix, object.key) ?? 0);
+      }
+      if (latest === 0) return { version: 0, record: EMPTY_RECORD };
+      return { version: latest, record: await loadRecord(storage, namespace, type, latest) };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+};
+
+/**
+ * Creates one record version. Returns false when that version already exists, which means another
+ * process recorded a transition first. Old versions are pruned best effort.
+ */
+const createRecord = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+  type: IncidentType,
+  version: number,
+  record: IncidentRecord,
+): Promise<boolean> => {
+  const dir = await mkdtemp(join(tmpdir(), "pb-incident-"));
+  try {
+    const file = join(dir, "record.json");
+    await writeFile(file, `${JSON.stringify(record)}\n`);
+    await storage.put(recordKey(namespace, type, version), file, { overwrite: false });
+  } catch (error) {
+    if (error instanceof BackupStorageError && error.code === "exists") return false;
+    throw error;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+  try {
+    const prefix = recordPrefix(namespace, type);
+    for await (const object of storage.list(prefix)) {
+      const old = versionOf(prefix, object.key);
+      if (old !== undefined && old <= version - RETAINED_RECORDS) await storage.delete(object.key);
+    }
+  } catch {
+    // Retried by the next successful create.
+  }
+  return true;
+};
+
+/** Sends the email for a recorded action. Called only after the action is recorded. */
+const sendPending = async (
+  payload: Payload,
+  namespace: string,
+  type: IncidentType,
+  pending: PendingAction,
+): Promise<void> => {
+  const settings = await readSettings(payload);
+  if (pending.action === "recovery") {
+    await deliver(
+      payload,
+      settings,
+      "service-recovered",
+      compose(
+        namespace,
+        `${TITLES["service-recovered"]}: ${TITLES[type]}`,
+        pending.detail,
+        pending.at,
+      ),
+    );
+    return;
+  }
+  const title = pending.action === "reminder" ? `${TITLES[type]} (still open)` : TITLES[type];
+  await deliver(payload, settings, type, compose(namespace, title, pending.detail, pending.at));
+};
+
+/**
+ * Attempts the pending email, then records it as settled. `version` is the pending record's version.
+ * A crash before the settle record leaves the pending action, and the next observation retries it.
+ */
+const sendAndSettle = async (
+  payload: Payload,
+  storage: BackupStorageAdapter,
+  namespace: string,
+  type: IncidentType,
+  version: number,
+  pending: PendingAction,
+): Promise<void> => {
+  await sendPending(payload, namespace, type, pending);
+  await createRecord(storage, namespace, type, version + 1, {
+    ...settle(pending),
+    pending: null,
+  });
+};
+
 const transition = async (
   payload: Payload,
+  storage: BackupStorageAdapter,
   namespace: string,
   type: IncidentType,
   at: number,
   detail: string,
   failed: boolean,
 ): Promise<void> => {
-  const settings = await readSettings(payload);
-  const key = `${namespace}:${type}`;
-  const previous = settings.dedup.incidents[key];
-  const next = failed ? observeFailure(previous, at) : observeRecovery(previous, at);
-  if (next.action === undefined) return; // no transition: nothing to store or send
-  await saveDedup(payload, {
-    ...settings.dedup,
-    incidents: { ...settings.dedup.incidents, [key]: next.state },
-  });
-  if (next.action === "open" || next.action === "reminder") {
-    const title = next.action === "reminder" ? `${TITLES[type]} (still open)` : TITLES[type];
-    await deliver(payload, settings, type, compose(namespace, title, detail, at));
-  } else if (next.action === "recovery") {
-    await deliver(
-      payload,
-      settings,
-      "service-recovered",
-      compose(namespace, `${TITLES["service-recovered"]}: ${TITLES[type]}`, detail, at),
-    );
+  for (let attempt = 0; attempt < MAX_RECORD_ATTEMPTS; attempt++) {
+    const { version, record } = await readRecord(storage, namespace, type);
+    if (record.pending) {
+      // A recent pending action belongs to a live holder. A stale one is retried here.
+      if (at - record.pending.at < PENDING_RETRY_MS) return;
+      await sendAndSettle(payload, storage, namespace, type, version, record.pending);
+      return;
+    }
+    const next = failed ? observeFailure(record, at) : observeRecovery(record, at);
+    if (next.action === undefined) return;
+    const pending: PendingAction = { action: next.action, at, detail };
+    if (await createRecord(storage, namespace, type, version + 1, { ...record, pending })) {
+      await sendAndSettle(payload, storage, namespace, type, version + 1, pending);
+      return;
+    }
   }
+  throw new Error(`payload-backups: incident state contention for ${namespace}:${type}.`);
 };
 
 /** Reports that an incident is occurring now. Opens it, or reminds once a day while it stays open. */
 export const reportIncident = (
   payload: Payload,
+  storage: BackupStorageAdapter,
   namespace: string,
   type: IncidentType,
   detail: string,
   at: number = Date.now(),
 ): Promise<void> =>
   serialize(namespace, () =>
-    safely(payload, namespace, type, () => transition(payload, namespace, type, at, detail, true)),
+    safely(payload, namespace, type, () =>
+      transition(payload, storage, namespace, type, at, detail, true),
+    ),
   );
 
 /** Reports that an incident has resolved. Sends one recovery email, and only if it was open. */
 export const resolveIncident = (
   payload: Payload,
+  storage: BackupStorageAdapter,
   namespace: string,
   type: IncidentType,
   detail: string,
   at: number = Date.now(),
 ): Promise<void> =>
   serialize(namespace, () =>
-    safely(payload, namespace, type, () => transition(payload, namespace, type, at, detail, false)),
+    safely(payload, namespace, type, () =>
+      transition(payload, storage, namespace, type, at, detail, false),
+    ),
   );
 
 /** Sends the backup-completed event when enabled. It is not an incident, so it is not deduplicated. */

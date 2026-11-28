@@ -63,12 +63,12 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
     storageDir = join(dir, "storage");
     await mkdir(storageDir);
     const admin = ADMIN_URL!;
-    for (const name of ["f_cli_src", "f_cli_dst"]) {
+    for (const name of ["c_cli_src", "c_cli_dst"]) {
       await psql(admin, `drop database if exists ${name} with (force)`);
       await psql(admin, `create database ${name}`);
     }
-    source = withDb("f_cli_src");
-    target = withDb("f_cli_dst");
+    source = withDb("c_cli_src");
+    target = withDb("c_cli_dst");
     await psql(
       source,
       "create table things (id serial primary key, name text); insert into things (name) values ('alpha');",
@@ -138,17 +138,17 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
     // --yes alone does not replace the explicit target name.
     const noTargetName = await cli(["restore", id, "--yes"], env, false);
     expect(noTargetName.code).toBe(2);
-    expect(noTargetName.stderr).toContain("--confirm-target f_cli_dst");
+    expect(noTargetName.stderr).toContain("--confirm-target c_cli_dst");
 
     const wrongName = await cli(
-      ["restore", id, "--yes", "--confirm-target", "f_cli_src"],
+      ["restore", id, "--yes", "--confirm-target", "c_cli_src"],
       env,
       false,
     );
     expect(wrongName.code).toBe(2);
     expect(wrongName.stderr).toContain("does not match");
 
-    const restored = await cli(["restore", id, "--yes", "--confirm-target", "f_cli_dst"], env);
+    const restored = await cli(["restore", id, "--yes", "--confirm-target", "c_cli_dst"], env);
     expect(restored.code).toBe(0);
     expect(restored.stdout).not.toContain("postgres://");
     const rows = await psql(target, "select name from things");
@@ -158,7 +158,7 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
   test("restore refuses a target that already has user tables", async () => {
     const id = JSON.parse((await cli(["list"])).stdout).snapshots[0].id as string;
     const result = await cli(
-      ["restore", id, "--yes", "--confirm-target", "f_cli_dst"],
+      ["restore", id, "--yes", "--confirm-target", "c_cli_dst"],
       { PAYLOAD_BACKUPS_TARGET_URL: target },
       false,
     );

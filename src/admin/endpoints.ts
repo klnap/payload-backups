@@ -4,6 +4,7 @@ import type { Endpoint, PayloadRequest } from "payload";
 import { SnapshotError } from "../core/snapshots.js";
 import { sendTestEmail } from "../notifications/send.js";
 import {
+  deleteBackup,
   openBackupArtifact,
   optionsOf,
   previewCleanup,
@@ -19,7 +20,7 @@ const json = (body: unknown, status = 200): Response =>
     headers: { "content-type": "application/json" },
   });
 
-/** Maps an unknown snapshot to 404. Other errors keep Payload's default handling. */
+/** Maps an unknown snapshot to 404 and a refused delete to 409. Other errors keep Payload's default handling. */
 const withSnapshotErrors = (
   handler: (req: PayloadRequest) => Promise<Response>,
 ): ((req: PayloadRequest) => Promise<Response>) => {
@@ -32,6 +33,14 @@ const withSnapshotErrors = (
         (error.code === "not-found" || error.code === "invalid-snapshot-id")
       ) {
         return json({ error: "not-found" }, 404);
+      }
+      if (
+        error instanceof SnapshotError &&
+        (error.code === "not-committed" ||
+          error.code === "pinned" ||
+          error.code === "retention-floor")
+      ) {
+        return json({ error: error.code }, 409);
       }
       throw error;
     }
@@ -83,6 +92,14 @@ export const backupEndpoints = (): Endpoint[] => [
     handler: withSnapshotErrors(async (req) => {
       const manifest = await verifyBackup(req.payload, { req, id: snapshotId(req) });
       return json({ verified: true, snapshotId: manifest.snapshotId });
+    }),
+  },
+  {
+    path: "/payload-backups/snapshots/:id/delete",
+    method: "post",
+    handler: withSnapshotErrors(async (req) => {
+      await deleteBackup(req.payload, { req, id: snapshotId(req) });
+      return json({ deleted: snapshotId(req) });
     }),
   },
   {

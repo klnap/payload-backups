@@ -65,6 +65,21 @@ export const observeRecovery = (
   return { state: CLOSED, action: "recovery" };
 };
 
+/** An action recorded before its email is attempted. It is cleared only after the attempt. */
+export type PendingAction = { action: IncidentAction; at: number; detail: string };
+
+/** Stored incident state. `pending` is set between the state write and the send attempt. */
+export type IncidentRecord = IncidentState & { pending: PendingAction | null };
+
+/** A pending action older than this was not finished by its holder, so the next observation sends it. */
+export const PENDING_RETRY_MS = 5 * 60 * 1000;
+
+/** The incident state once the pending action's email has been attempted. */
+export const settle = (pending: PendingAction): IncidentState =>
+  pending.action === "recovery"
+    ? { open: false, lastSentAt: null }
+    : { open: true, lastSentAt: pending.at };
+
 /** Manual test emails: at most one per namespace every 10 minutes. */
 export const TEST_EMAIL_INTERVAL_MS = 10 * 60 * 1000;
 

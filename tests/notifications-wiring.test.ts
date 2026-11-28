@@ -35,7 +35,7 @@ const psqlAdmin = (sql: string) =>
 
 suite("notification wiring through the plugin lifecycle", () => {
   const suffix = randomBytes(4).toString("hex");
-  const databaseName = `g_notify_wiring_${suffix}`;
+  const databaseName = `c_notify_wiring_${suffix}`;
   let payload: Payload;
   let workDir: string;
   let storage: BackupStorageAdapter;
@@ -134,7 +134,7 @@ suite("notification wiring through the plugin lifecycle", () => {
     const { reportIncident } = await import("../src/notifications/send.js");
     await Promise.all(
       Array.from({ length: 6 }, () =>
-        reportIncident(payload, NAMESPACE, "overdue-backup", "overdue"),
+        reportIncident(payload, storage, NAMESPACE, "overdue-backup", "overdue"),
       ),
     );
     const opens = sent.filter((m) => m.subject.includes("Backup overdue"));

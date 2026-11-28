@@ -90,6 +90,7 @@ export const backupStatus = async (req: PayloadRequest) => {
     if (overdue) {
       await reportIncident(
         req.payload,
+        options.storage,
         options.namespace,
         "overdue-backup",
         "The newest committed snapshot is older than the scheduled interval allows.",
@@ -97,6 +98,7 @@ export const backupStatus = async (req: PayloadRequest) => {
     } else {
       await resolveIncident(
         req.payload,
+        options.storage,
         options.namespace,
         "overdue-backup",
         "A recent snapshot is committed.",
@@ -106,6 +108,7 @@ export const backupStatus = async (req: PayloadRequest) => {
   if (schedulerDegraded) {
     await reportIncident(
       req.payload,
+      options.storage,
       options.namespace,
       "scheduler-degraded",
       `The backup scheduler reports ${scheduler.status}.`,
@@ -113,6 +116,7 @@ export const backupStatus = async (req: PayloadRequest) => {
   } else if (scheduler.status === "healthy") {
     await resolveIncident(
       req.payload,
+      options.storage,
       options.namespace,
       "scheduler-degraded",
       "The backup scheduler is healthy.",

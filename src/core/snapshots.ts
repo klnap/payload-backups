@@ -27,8 +27,13 @@ import {
   withLease,
 } from "./coordination.js";
 import { type BackupManifest, parseManifest, sha256File, sha256Text } from "./manifest.js";
-import { DEFAULT_RETENTION_POLICY, type RetentionPolicy, selectRetention } from "./retention.js";
-import { type BackupStorageAdapter, assertNamespace } from "./storage.js";
+import {
+  DEFAULT_RETENTION_POLICY,
+  PROTECTED_RECENT_SNAPSHOTS,
+  type RetentionPolicy,
+  selectRetention,
+} from "./retention.js";
+import { type BackupStorageAdapter, BackupStorageError, assertNamespace } from "./storage.js";
 
 const SNAPSHOT_ID = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z_[a-f0-9]{8}$/;
 const INCOMPLETE_GRACE_MS = 24 * 60 * 60 * 1000;
@@ -43,7 +48,11 @@ export class SnapshotError extends Error {
     | "not-found"
     | "manifest-mismatch"
     | "artifact-mismatch"
-    | "capacity-exceeded";
+    | "capacity-exceeded"
+    | "not-committed"
+    | "pinned"
+    | "retention-floor"
+    | "delete-incomplete";
 
   constructor(code: SnapshotError["code"], message: string) {
     super(message);
@@ -132,6 +141,18 @@ const withWorkDir = async <T>(fn: (dir: string) => Promise<T>): Promise<T> => {
   }
 };
 
+/** A concurrent delete removes objects under a reader. That read reports not-found, never a raw storage error. */
+const readObject = async (ctx: SnapshotContext, id: string, key: string, file: string) => {
+  try {
+    await ctx.storage.get(key, file);
+  } catch (error) {
+    if (error instanceof BackupStorageError && error.code === "not-found") {
+      throw new SnapshotError("not-found", `Snapshot ${id} was deleted while it was being read.`);
+    }
+    throw error;
+  }
+};
+
 /** Reads the manifest and checks it against the hash in the committed state. */
 const loadManifest = async (
   ctx: SnapshotContext,
@@ -140,7 +161,7 @@ const loadManifest = async (
 ): Promise<BackupManifest> =>
   withWorkDir(async (dir) => {
     const file = join(dir, "manifest.json");
-    await ctx.storage.get(manifestKey(ctx, id), file);
+    await readObject(ctx, id, manifestKey(ctx, id), file);
     const text = await readFile(file, "utf8");
     if (sha256Text(text) !== manifestSha256) {
       throw new SnapshotError(
@@ -270,9 +291,57 @@ export const planPrune = async (
   };
 };
 
+/** Removes the artifact, then the manifest. A failure reports every object that may still exist. */
 const removeObjects = async (ctx: SnapshotContext, id: string): Promise<void> => {
-  await ctx.storage.delete(artifactKey(ctx, id));
-  await ctx.storage.delete(manifestKey(ctx, id));
+  const keys = [artifactKey(ctx, id), manifestKey(ctx, id)];
+  for (const key of keys) {
+    try {
+      await ctx.storage.delete(key);
+    } catch (error) {
+      const leftovers = await objectKeysOf(ctx, id).catch(() => keys);
+      throw new SnapshotError(
+        "delete-incomplete",
+        `Deleting snapshot ${id} failed; it is no longer listed. Leftover object keys: ${leftovers.join(", ")}. Run delete ${id} again to finish. Cause: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+};
+
+const objectKeysOf = async (ctx: SnapshotContext, id: string): Promise<string[]> => {
+  const keys: string[] = [];
+  for await (const object of ctx.storage.list(`${keyPrefix(ctx)}/${id}/`)) keys.push(object.key);
+  return keys;
+};
+
+/**
+ * Deletion refusals, checked on one state version. A snapshot already being deleted is allowed, so a
+ * later call finishes its removal. Only the pin refusal can be overridden.
+ */
+const assertDeletable = (state: NamespaceState, id: string, allowPinned: boolean): void => {
+  const entry = state.snapshots[id];
+  if (entry?.status === "deleting") return;
+  if (entry?.status !== "committed") {
+    throw new SnapshotError(
+      entry ? "not-committed" : "not-found",
+      entry
+        ? `Snapshot ${id} is not committed (status ${entry.status}). Only committed snapshots can be deleted.`
+        : `No snapshot ${id} in this namespace.`,
+    );
+  }
+  if (entry.pinned && !allowPinned) {
+    throw new SnapshotError("pinned", `Snapshot ${id} is pinned. Unpin it before deleting.`);
+  }
+  // IDs start with their UTC creation stamp, so reverse string order is newest first, as in listings.
+  const newest = Object.keys(state.snapshots)
+    .filter((key) => state.snapshots[key]?.status === "committed")
+    .sort((a, b) => b.localeCompare(a))
+    .slice(0, PROTECTED_RECENT_SNAPSHOTS);
+  if (newest.includes(id)) {
+    throw new SnapshotError(
+      "retention-floor",
+      `Snapshot ${id} is one of the ${PROTECTED_RECENT_SNAPSHOTS} newest completed snapshots and cannot be deleted.`,
+    );
+  }
 };
 
 /**
@@ -284,9 +353,10 @@ const deleteSnapshotLocked = async (
   ctx: SnapshotContext,
   lease: Lease,
   id: string,
+  guard?: StateGuard,
 ): Promise<void> => {
   assertSnapshotId(id);
-  await lease.record({ type: "delete", snapshotId: id });
+  await lease.record({ type: "delete", snapshotId: id }, guard);
   await removeObjects(ctx, id);
   await lease.record({ type: "purge", snapshotId: id });
 };
@@ -505,7 +575,7 @@ const verifyArtifact = async (
   dir: string,
 ): Promise<string> => {
   const file = join(dir, "database.dump");
-  await ctx.storage.get(manifest.artifact.key, file);
+  await readObject(ctx, manifest.snapshotId, manifest.artifact.key, file);
   const { size } = await stat(file);
   if (size !== manifest.artifact.size || (await sha256File(file)) !== manifest.artifact.sha256) {
     throw new SnapshotError(
@@ -539,6 +609,38 @@ export const restoreSnapshot = async (
     await restorePostgres(target, file);
     return manifest;
   });
+};
+
+export type DeleteOptions = {
+  /** Library-only override for pinned snapshots. The CLI and Admin never pass it. */
+  allowPinned?: boolean;
+};
+
+/**
+ * Deletes one committed snapshot under the namespace lease. Refusals (not found, not committed,
+ * pinned, retention floor) are checked on the freshest state. A snapshot left in `deleting` by an
+ * interrupted delete is finished by calling this again. Bytes are released only after removal.
+ */
+export const deleteSnapshot = (
+  ctx: SnapshotContext,
+  id: string,
+  options: DeleteOptions = {},
+): Promise<void> =>
+  withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) =>
+    deleteSnapshotLocked(ctx, lease, id, async (state) =>
+      assertDeletable(state, id, options.allowPinned === true),
+    ),
+  );
+
+/** Runs the deletion refusals without changing state, so a caller can refuse before prompting. */
+export const checkDeletion = async (
+  ctx: SnapshotContext,
+  id: string,
+  options: DeleteOptions = {},
+): Promise<void> => {
+  assertSnapshotId(id);
+  const { state } = await readState(ctx.storage, ctx.namespace);
+  assertDeletable(state, id, options.allowPinned === true);
 };
 
 const setPin = (ctx: SnapshotContext, id: string, pinned: boolean): Promise<void> => {
