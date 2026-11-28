@@ -129,6 +129,18 @@ suite("notification wiring through the plugin lifecycle", () => {
     );
   });
 
+  test("concurrent reports of one open incident send exactly one email", async () => {
+    sent = [];
+    const { reportIncident } = await import("../src/notifications/send.js");
+    await Promise.all(
+      Array.from({ length: 6 }, () =>
+        reportIncident(payload, NAMESPACE, "overdue-backup", "overdue"),
+      ),
+    );
+    const opens = sent.filter((m) => m.subject.includes("Backup overdue"));
+    expect(opens).toHaveLength(1);
+  });
+
   test("a failing email transport never changes a committed backup result", async () => {
     const offline: BackupStorageAdapter = {
       ...storage,

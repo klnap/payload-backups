@@ -8,6 +8,22 @@ import {
 } from "./settings.js";
 import { canSendTestEmail, type IncidentType, observeFailure, observeRecovery } from "./state.js";
 
+/**
+ * Runs notification state changes one at a time per namespace inside this process, so concurrent
+ * requests (Admin polling in several tabs, parallel job runs) cannot interleave read-modify-write of the
+ * dedup state. Cross-process serialization is not provided: see docs/requirements-evidence.md.
+ */
+const chains = new Map<string, Promise<unknown>>();
+const serialize = <T>(key: string, work: () => Promise<T>): Promise<T> => {
+  const previous = chains.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(work);
+  chains.set(
+    key,
+    next.catch(() => undefined),
+  );
+  return next;
+};
+
 const TITLES: Record<NotificationEvent, string> = {
   "backup-failed": "Backup failed",
   "verification-failed": "Backup verification failed",
@@ -123,7 +139,9 @@ export const reportIncident = (
   detail: string,
   at: number = Date.now(),
 ): Promise<void> =>
-  safely(payload, namespace, type, () => transition(payload, namespace, type, at, detail, true));
+  serialize(namespace, () =>
+    safely(payload, namespace, type, () => transition(payload, namespace, type, at, detail, true)),
+  );
 
 /** Reports that an incident has resolved. Sends one recovery email, and only if it was open. */
 export const resolveIncident = (
@@ -133,7 +151,9 @@ export const resolveIncident = (
   detail: string,
   at: number = Date.now(),
 ): Promise<void> =>
-  safely(payload, namespace, type, () => transition(payload, namespace, type, at, detail, false));
+  serialize(namespace, () =>
+    safely(payload, namespace, type, () => transition(payload, namespace, type, at, detail, false)),
+  );
 
 /** Sends the backup-completed event when enabled. It is not an incident, so it is not deduplicated. */
 export const notifyBackupCompleted = (
@@ -162,18 +182,26 @@ export const sendTestEmail = async (
 ): Promise<{ sent: boolean; reason?: "no-recipients" | "rate-limited" }> => {
   if ((await args.manage({ req: args.req })) !== true) throw new Forbidden(args.req.t);
   const at = args.now ?? Date.now();
-  const settings = await readSettings(payload);
-  if (!canSendTestEmail(settings.dedup.testEmailAt[args.namespace], at)) {
-    return { sent: false, reason: "rate-limited" };
-  }
-  if (settings.recipients.length === 0) return { sent: false, reason: "no-recipients" };
-  await saveDedup(payload, {
-    ...settings.dedup,
-    testEmailAt: { ...settings.dedup.testEmailAt, [args.namespace]: at },
+  return serialize(args.namespace, async () => {
+    const settings = await readSettings(payload);
+    if (!canSendTestEmail(settings.dedup.testEmailAt[args.namespace], at)) {
+      return { sent: false, reason: "rate-limited" as const };
+    }
+    if (settings.recipients.length === 0) return { sent: false, reason: "no-recipients" as const };
+    // Reserve the rate-limit slot before sending, so a concurrent request sees it.
+    await saveDedup(payload, {
+      ...settings.dedup,
+      testEmailAt: { ...settings.dedup.testEmailAt, [args.namespace]: at },
+    });
+    await payload.sendEmail({
+      to: settings.recipients,
+      ...compose(
+        args.namespace,
+        "Backup notification test",
+        "Test email from payload-backups.",
+        at,
+      ),
+    });
+    return { sent: true };
   });
-  await payload.sendEmail({
-    to: settings.recipients,
-    ...compose(args.namespace, "Backup notification test", "Test email from payload-backups.", at),
-  });
-  return { sent: true };
 };
