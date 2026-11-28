@@ -351,7 +351,15 @@ export const openBackupArtifact = async (
   const cleanup = () => rm(dir, { recursive: true, force: true });
   const file = join(dir, "database.dump");
   try {
-    await options.storage.get(record.manifest.artifact.key, file);
+    await options.storage.get(record.manifest.artifact.key, file).catch((error: unknown) => {
+      if (error instanceof BackupStorageError && error.code === "not-found") {
+        throw new SnapshotError(
+          "not-found",
+          `Snapshot ${args.id} was deleted while it was being downloaded.`,
+        );
+      }
+      throw error;
+    });
     // Never serve bytes that do not match the committed manifest: the operator would restore them.
     const { size } = await stat(file);
     if (

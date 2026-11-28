@@ -65,7 +65,12 @@ export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
       await mkdir(dirname(destinationFile), { recursive: true });
       const temp = tempName(dirname(destinationFile));
       try {
-        await copyFile(source, temp);
+        // The object can be removed between the stat above and this copy (a concurrent delete): that is not-found.
+        await copyFile(source, temp).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT")
+            throw new BackupStorageError("not-found", `Storage key "${key}" does not exist.`);
+          throw error;
+        });
         options?.signal?.throwIfAborted();
         await rename(temp, destinationFile);
       } finally {

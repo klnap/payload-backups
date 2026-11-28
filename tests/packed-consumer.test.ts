@@ -20,11 +20,14 @@ const ROOT_EXPORTS = [
   "CronError",
   "DEFAULT_RETENTION_POLICY",
   "DISPATCH_PATH",
+  "EncryptionError",
   "PROTECTED_RECENT_SNAPSHOTS",
   "backups",
+  "checkDeletion",
   "cloudflareBackupScheduler",
   "cloudflareR2BackupStorage",
   "defineBackupScheduler",
+  "deleteSnapshot",
   "generateCloudflareProject",
   "handleBackupDispatch",
   "listBackups",
@@ -32,6 +35,7 @@ const ROOT_EXPORTS = [
   "payloadBackupSchedule",
   "payloadBackupScheduler",
   "queueBackup",
+  "restoreSnapshot",
   "selectRetention",
 ];
 
