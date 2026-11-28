@@ -5,7 +5,10 @@ import {
   type BackupsPluginOptions,
   resolveBackupsOptions,
 } from "./options.js";
-import { CUSTOM_KEY, runBackup } from "./operations.js";
+import { backupEndpoints } from "../admin/endpoints.js";
+import { BACKUPS_NAV_LINK, BACKUPS_VIEW, BACKUPS_VIEW_KEY } from "../admin/constants.js";
+import { backupSettingsGlobal, BACKUP_SETTINGS_SLUG } from "../notifications/settings.js";
+import { CUSTOM_KEY, runBackupReported } from "./operations.js";
 
 /**
  * Payload plugin that backs up the Postgres database behind the initialized adapter. It adds one
@@ -31,7 +34,7 @@ export const backups = (options: BackupsPluginOptions): Plugin => {
         if (typeof occurrenceKey !== "string" || occurrenceKey.length === 0) {
           throw new Error(`payload-backups: job ${job.id} has no occurrenceKey in its input.`);
         }
-        const result = await runBackup(req.payload, {
+        const result = await runBackupReported(req.payload, {
           ...resolved,
           occurrenceKey,
         });
@@ -59,9 +62,40 @@ export const backups = (options: BackupsPluginOptions): Plugin => {
       }),
     };
 
+    if (config.globals?.some((global) => global.slug === BACKUP_SETTINGS_SLUG)) {
+      throw new Error(
+        `payload-backups: a global named "${BACKUP_SETTINGS_SLUG}" already exists. Rename the host global.`,
+      );
+    }
+    if (config.admin?.components?.views?.[BACKUPS_VIEW_KEY]) {
+      throw new Error(
+        `payload-backups: an admin view named "${BACKUPS_VIEW_KEY}" already exists. Rename the host view.`,
+      );
+    }
+    // Without a manage function, the settings global denies every read and update.
+    const manage = resolved.access.manage ?? (() => false);
+    const components = config.admin?.components;
+
     return {
       ...config,
+      admin: {
+        ...config.admin,
+        components: {
+          ...components,
+          afterNavLinks: [...(components?.afterNavLinks ?? []), BACKUPS_NAV_LINK],
+          views: {
+            ...components?.views,
+            [BACKUPS_VIEW_KEY]: {
+              Component: BACKUPS_VIEW,
+              path: "/backups",
+              meta: { title: "Backups" },
+            },
+          },
+        },
+      },
       custom: { ...config.custom, [CUSTOM_KEY]: resolved },
+      endpoints: [...(config.endpoints ?? []), ...backupEndpoints()],
+      globals: [...(config.globals ?? []), backupSettingsGlobal(manage)],
       jobs: { ...config.jobs, tasks: [...existing, task] },
     };
   };

@@ -13,6 +13,10 @@
     "./cloudflare-worker": {
       "types": "./dist/cloudflare/worker.d.ts",
       "import": "./dist/cloudflare/worker.js"
+    },
+    "./admin": {
+      "types": "./dist/admin/view.d.ts",
+      "import": "./dist/admin/view.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -80,16 +84,25 @@
     "@payloadcms/db-postgres": "3.94.2",
     "@payloadcms/db-sqlite": "3.94.2",
     "@payloadcms/db-vercel-postgres": "3.94.2",
+    "@payloadcms/next": "3.94.2",
+    "@payloadcms/ui": "3.94.2",
     "@types/bun": "1.4.5",
     "@types/node": "^22",
+    "@types/react": "19.2.14",
     "npm": "12.2.3",
     "payload": "3.94.2",
     "publint": "0.3.25",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
     "typescript": "7.0.2",
     "wrangler": "4.168.0"
   },
   "peerDependencies": {
-    "payload": "~3.94.2"
+    "@payloadcms/next": "3.94.2",
+    "@payloadcms/ui": "3.94.2",
+    "payload": "~3.94.2",
+    "react": "~19.2.9 || ^19.3.1",
+    "react-dom": "~19.2.9 || ^19.3.1"
   },
   "peerDependenciesMeta": {},
   "dependencies": {

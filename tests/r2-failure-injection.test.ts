@@ -36,6 +36,7 @@ const makeFake = () => {
   };
 
   const defaults: Record<string, Behavior> = {
+    // biome-ignore lint/correctness/noComponentHookFactories: fake AWS SDK command handler, not a React component.
     PutObjectCommand: ({ input }) => {
       if (input.IfNoneMatch === "*" && objects.has(input.Key)) {
         throw sdkError("PreconditionFailed", 412);
@@ -43,6 +44,7 @@ const makeFake = () => {
       commit(input);
       return {};
     },
+    // biome-ignore lint/correctness/noComponentHookFactories: fake AWS SDK command handler, not a React component.
     HeadObjectCommand: ({ input }) => {
       const object = objects.get(input.Key);
       if (object === undefined) {
@@ -50,10 +52,7 @@ const makeFake = () => {
       }
       return { ContentLength: object.size, Metadata: object.metadata };
     },
-    CreateMultipartUploadCommand: () => ({ UploadId: "upload-1" }),
-    UploadPartCommand: () => ({ ETag: '"etag"' }),
-    AbortMultipartUploadCommand: () => ({}),
-    DeleteObjectCommand: () => ({}),
+    ...staticBehaviors,
   };
 
   return {
@@ -76,6 +75,13 @@ const makeFake = () => {
       },
     },
   };
+};
+
+const staticBehaviors: Record<string, Behavior> = {
+  CreateMultipartUploadCommand: () => ({ UploadId: "upload-1" }),
+  UploadPartCommand: () => ({ ETag: '"etag"' }),
+  AbortMultipartUploadCommand: () => ({}),
+  DeleteObjectCommand: () => ({}),
 };
 
 describe("R2 adapter failure injection (fake SDK, error mapping and reconciliation only)", () => {

@@ -18,6 +18,7 @@ export const INCIDENT_TYPES = [
   "overdue-backup",
   "cleanup-failed",
   "retention-degraded",
+  "scheduler-degraded",
 ] as const;
 
 export type IncidentType = (typeof INCIDENT_TYPES)[number];

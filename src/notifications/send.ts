@@ -16,6 +16,7 @@ const TITLES: Record<NotificationEvent, string> = {
   "overdue-backup": "Backup overdue",
   "cleanup-failed": "Backup cleanup failed",
   "retention-degraded": "Backup retention degraded",
+  "scheduler-degraded": "Backup scheduler degraded",
   "service-recovered": "Backup service recovered",
   "backup-completed": "Backup completed",
 };

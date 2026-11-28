@@ -3,10 +3,20 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Forbidden, type Payload, type PayloadRequest } from "payload";
+import type { BackupManifest } from "../core/manifest.js";
 import { postgresSourceFromPayloadAdapter, redactedTarget } from "../adapters/database/postgres.js";
-import { sha256Text } from "../core/manifest.js";
-import { createSnapshot, listSnapshots, type SnapshotRecord } from "../core/snapshots.js";
+import {
+  createSnapshot,
+  listSnapshots,
+  pinSnapshot,
+  planPrune,
+  SnapshotError,
+  type SnapshotRecord,
+  unpinSnapshot,
+  verifySnapshot,
+} from "../core/snapshots.js";
 import { BackupStorageError } from "../core/storage.js";
+import { reportIncident, resolveIncident } from "../notifications/send.js";
 import {
   BACKUP_QUEUE,
   BACKUP_TASK_SLUG,
@@ -147,7 +157,7 @@ export const assertAllowed = async (
   if (!allowed) throw new Forbidden(req.t);
 };
 
-const optionsOf = (payload: Payload): ResolvedBackupsOptions => {
+export const optionsOf = (payload: Payload): ResolvedBackupsOptions => {
   const options = payload.config.custom?.[CUSTOM_KEY] as ResolvedBackupsOptions | undefined;
   if (!options) {
     throw new Error("payload-backups: the backups() plugin is not in this Payload config.");
@@ -181,4 +191,143 @@ export const listBackups = async (
   await assertAllowed(args.req, options.access.download);
   const listing = await listSnapshots({ storage: options.storage, namespace: options.namespace });
   return listing.completed;
+};
+
+/** Snapshot access context. Both paths use the resolved storage and namespace. */
+const contextOf = (options: ResolvedBackupsOptions) => ({
+  storage: options.storage,
+  namespace: options.namespace,
+});
+
+/** Snapshot IDs that the lifecycle rejects as invalid or unknown. Not an incident. */
+const isUnknownSnapshot = (error: unknown): boolean =>
+  error instanceof SnapshotError &&
+  (error.code === "not-found" || error.code === "invalid-snapshot-id");
+
+/**
+ * Runs one backup for a queued occurrence and reports the outcome. Notifications never throw, so
+ * they cannot change the committed result or the error the job reports.
+ */
+export const runBackupReported = async (
+  payload: Payload,
+  options: ResolvedBackupsOptions & { occurrenceKey: string },
+): Promise<BackupRunResult> => {
+  let result: BackupRunResult;
+  try {
+    result = await runBackup(payload, options);
+  } catch (error) {
+    await reportIncident(
+      payload,
+      options.namespace,
+      "backup-failed",
+      "The backup run failed. Check the Payload job log for the error.",
+    );
+    if (error instanceof SnapshotError && error.code === "capacity-exceeded") {
+      await reportIncident(
+        payload,
+        options.namespace,
+        "capacity-exceeded",
+        "No snapshot is eligible for removal, so the next backup does not fit the storage budget.",
+      );
+    }
+    throw error;
+  }
+  if (result.status === "completed") {
+    await resolveIncident(payload, options.namespace, "backup-failed", "A backup committed again.");
+  }
+  return result;
+};
+
+/** Verifies one committed snapshot after the access.download check. Reports a failed verification. */
+export const verifyBackup = async (
+  payload: Payload,
+  args: { req: PayloadRequest; id: string },
+): Promise<BackupManifest> => {
+  const options = optionsOf(payload);
+  await assertAllowed(args.req, options.access.download);
+  try {
+    const manifest = await verifySnapshot(contextOf(options), args.id);
+    await resolveIncident(
+      payload,
+      options.namespace,
+      "verification-failed",
+      `Snapshot ${args.id} verified.`,
+    );
+    return manifest;
+  } catch (error) {
+    if (!isUnknownSnapshot(error)) {
+      await reportIncident(
+        payload,
+        options.namespace,
+        "verification-failed",
+        `Snapshot ${args.id} failed verification. Inspect the namespace, then verify again.`,
+      );
+    }
+    throw error;
+  }
+};
+
+/** Pins or unpins a committed snapshot after the access.manage check. */
+export const setBackupPinned = async (
+  payload: Payload,
+  args: { req: PayloadRequest; id: string; pinned: boolean },
+): Promise<void> => {
+  const options = optionsOf(payload);
+  await assertAllowed(args.req, options.access.manage);
+  await (args.pinned ? pinSnapshot : unpinSnapshot)(contextOf(options), args.id);
+};
+
+/** Returns what retention would remove, after the access.download check. Nothing is deleted. */
+export const previewCleanup = async (
+  payload: Payload,
+  args: { req: PayloadRequest },
+): Promise<{
+  remove: { snapshotId: string; storedBytes: number; createdAt: string }[];
+  bytesReclaimed: number;
+  keep: { snapshotId: string; reasons: readonly string[] }[];
+}> => {
+  const options = optionsOf(payload);
+  await assertAllowed(args.req, options.access.download);
+  const plan = await planPrune(contextOf(options));
+  const remove = plan.delete.map((record) => ({
+    snapshotId: record.manifest.snapshotId,
+    storedBytes: record.storedBytes,
+    createdAt: record.manifest.createdAt,
+  }));
+  const keep = [...plan.reasons].map(([snapshotId, reasons]) => ({ snapshotId, reasons }));
+  return {
+    remove,
+    bytesReclaimed: remove.reduce((sum, item) => sum + item.storedBytes, 0),
+    keep,
+  };
+};
+
+/**
+ * Copies a committed snapshot artifact into a fresh directory after the access.download check.
+ * The caller streams `file` and then calls `cleanup`.
+ */
+export const openBackupArtifact = async (
+  payload: Payload,
+  args: { req: PayloadRequest; id: string },
+): Promise<{ file: string; size: number; cleanup: () => Promise<void> }> => {
+  const options = optionsOf(payload);
+  await assertAllowed(args.req, options.access.download);
+  const listing = await listSnapshots(contextOf(options));
+  const record = listing.completed.find((item) => item.manifest.snapshotId === args.id);
+  if (!record) {
+    throw new SnapshotError(
+      "not-found",
+      `No committed snapshot ${args.id} in namespace ${options.namespace}.`,
+    );
+  }
+  const dir = await mkdtemp(join(tmpdir(), "payload-backups-download-"));
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  const file = join(dir, "database.dump");
+  try {
+    await options.storage.get(record.manifest.artifact.key, file);
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+  return { file, size: record.manifest.artifact.size, cleanup };
 };
