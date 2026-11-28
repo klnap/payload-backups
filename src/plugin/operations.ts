@@ -135,7 +135,7 @@ export const runBackup = async (
     );
   }
   const manifest = await createSnapshot(
-    { storage: options.storage, namespace: options.namespace },
+    { storage: options.storage, namespace: options.namespace, encryption: options.encryption },
     resolveDatabaseSource(payload, options.database),
   );
   // The snapshot is already committed. A failed done marker must not turn a successful backup into a
