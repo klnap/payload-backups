@@ -28,6 +28,7 @@ import {
   LeaseError,
   type NamespaceState,
   readState,
+  SNAPSHOT_ID,
   type SnapshotState,
   type StateChange,
   type StateGuard,
@@ -48,7 +49,6 @@ import {
 } from "./retention.js";
 import { assertNamespace, type BackupStorageAdapter, BackupStorageError } from "./storage.js";
 
-const SNAPSHOT_ID = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z_[a-f0-9]{8}$/;
 const INCOMPLETE_GRACE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_LEASE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_UPLOAD_DEADLINE_MS = 2 * 60 * 60 * 1000;
@@ -89,7 +89,10 @@ export type SnapshotContext = {
   uploadDeadlineMs?: number;
   /** Public keys only. Omitted means artifacts are stored unencrypted, as before. */
   encryption?: { recipients: readonly string[] };
-  /** Receives warnings about work after a commit, which never fails the backup. Defaults to stderr. */
+  /**
+   * Receives warnings about unresolved reservations and about work after a commit. Neither fails the caller.
+   * Defaults to stderr.
+   */
   onWarning?: (message: string) => void;
   now?: () => Date;
 };
@@ -268,6 +271,13 @@ export const admitReservation =
     if (budget === undefined) return;
     const physical = await physicalUsage(ctx);
     const used = physical.total + reservedCharge(state, physical);
+    // A charge that is not finite cannot be compared with the budget: refuse rather than admit.
+    if (!Number.isFinite(used)) {
+      throw new SnapshotError(
+        "capacity-exceeded",
+        "Capacity cannot be verified: the charged bytes are not finite.",
+      );
+    }
     if (used + bytes > budget) {
       throw new SnapshotError(
         "capacity-exceeded",
@@ -453,19 +463,27 @@ const fenceArtifact = (ctx: SnapshotContext, id: string): Promise<boolean> =>
 
 /**
  * Aborts the in-progress uploads of an artifact key, for a caller that has fenced the key or found no reservation.
- * Returns false while uploads may remain, so the caller keeps the charge. An adapter without uploads returns true.
+ * Returns false when uploads may remain. An adapter that lists uploads but cannot abort them returns false.
+ * The result never releases a charge: an empty listing does not prove that no create will be applied later.
  */
-const retireUploads = async (ctx: SnapshotContext, id: string): Promise<boolean> =>
-  ctx.storage.abortUploads
-    ? ctx.storage.abortUploads(artifactKey(ctx, id)).catch(() => false)
-    : true;
+const retireUploads = async (ctx: SnapshotContext, id: string): Promise<boolean> => {
+  if (!ctx.storage.abortUploads) return ctx.storage.listUploads === undefined;
+  try {
+    return await ctx.storage.abortUploads(artifactKey(ctx, id));
+  } catch {
+    return false;
+  }
+};
 
 /**
  * Resolves one unresolved reservation under the lease. An earlier holder's request may still land, so a
  * reservation is resolved only by a definitive outcome:
- * - the artifact key is fenced, or already holds a zero-byte fence: abort the reservation;
  * - the artifact landed: it is verified against the stored manifest, the manifest is written, and the
- *   commit is recorded. A mismatch throws, and the reservation stays charged.
+ *   commit is recorded. A mismatch throws, and the reservation stays charged;
+ * - the artifact is absent, or the key holds a zero-byte fence: the key is fenced and its uploads are
+ *   aborted, but the reservation is never released. A create the holder started can still be applied after
+ *   any listing. Release needs a configured, verified incomplete-upload lifecycle bound, which does not exist
+ *   yet, so the charge stays and the reservation needs operator intervention.
  */
 const resolveReservation = async (
   ctx: SnapshotContext,
@@ -476,14 +494,15 @@ const resolveReservation = async (
   const key = artifactKey(ctx, id);
   const first = await ctx.storage.stat(key);
   if ((first === null && (await fenceArtifact(ctx, id))) || first?.size === 0) {
-    if (!(await retireUploads(ctx, id))) {
-      throw new SnapshotError(
-        "upload-in-progress",
-        `Snapshot ${id} has an upload that could not be aborted; its bytes stay charged.`,
-      );
+    if (ctx.storage.listUploads === undefined) {
+      await lease.record({ type: "abort", snapshotId: id });
+      return;
     }
-    await lease.record({ type: "abort", snapshotId: id });
-    return;
+    const retired = await retireUploads(ctx, id);
+    throw new SnapshotError(
+      "upload-in-progress",
+      `Snapshot ${id} has no artifact, so an upload may still be created. Its ${entry.bytes} bytes stay charged and need operator intervention${retired ? "" : "; its uploads could not be aborted"}.`,
+    );
   }
   const landed = first ?? (await ctx.storage.stat(key));
   const manifestText = entry.manifest;
@@ -530,8 +549,8 @@ const resolveReservation = async (
 };
 
 /**
- * Resolves every unresolved reservation. One that cannot be verified stays charged and is skipped, so the
- * namespace keeps working and its bytes stay counted until an operator clears it.
+ * Resolves every unresolved reservation. One that cannot be resolved stays charged, is reported through
+ * `onWarning`, and does not stop the others, so the namespace keeps working and its bytes stay counted.
  */
 const resolveReservations = async (
   ctx: SnapshotContext,
@@ -541,7 +560,10 @@ const resolveReservations = async (
   for (const [id, entry] of Object.entries(state.snapshots)) {
     if (entry.status !== "reserved") continue;
     await resolveReservation(ctx, lease, id, entry).catch((error: unknown) => {
-      if (!(error instanceof SnapshotError)) throw error;
+      const cause = error instanceof Error ? error.message : String(error);
+      (ctx.onWarning ?? console.warn)(
+        `Reservation ${id} is unresolved and stays charged: ${cause}`,
+      );
     });
   }
 };
@@ -549,7 +571,8 @@ const resolveReservations = async (
 /**
  * Resolves unresolved reservations, finishes interrupted deletes, then deletes orphaned physical objects
  * older than the grace period. Objects with a state entry are never removed here. A zero-byte artifact key
- * is a fence and is kept: removing it would let a late artifact write land.
+ * is a fence and is kept: removing it would let a late artifact write land. A reservation whose artifact is
+ * absent is fenced and its uploads are aborted, but its charge is kept (see `resolveReservation`).
  */
 export const cleanupIncomplete = (ctx: SnapshotContext): Promise<string[]> =>
   withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) => cleanupLocked(ctx, lease));
@@ -584,7 +607,10 @@ const cleanupLocked = async (ctx: SnapshotContext, lease: Lease): Promise<string
   return removed;
 };
 
-/** What `cleanupIncomplete` would abort and remove now. Read-only. */
+/**
+ * What `cleanupIncomplete` would fence and abort, and remove, now. Read-only. `abort` lists reservations whose
+ * artifact is absent or a zero-byte fence: cleanup fences them and aborts their uploads, but keeps their charge.
+ */
 export const planCleanup = async (
   ctx: SnapshotContext,
 ): Promise<{ abort: string[]; remove: string[] }> => {
@@ -592,7 +618,6 @@ export const planCleanup = async (
   const abort: string[] = [];
   for (const [id, entry] of Object.entries(state.snapshots)) {
     if (entry.status !== "reserved") continue;
-    // An absent artifact or a zero-byte fence resolves the reservation as aborted.
     const landed = await ctx.storage.stat(artifactKey(ctx, id));
     if (landed === null || landed.size === 0) abort.push(id);
   }
@@ -726,14 +751,24 @@ export const uploadManifest = (
     });
   });
 
-/** Records the commit. Publication is the committed state alone. */
-export const commitSnapshot = (lease: Lease, draft: SnapshotDraft): Promise<void> =>
-  lease.record({
+/**
+ * Records the commit. Publication is the committed state alone. Throws when the state refuses the commit, so a
+ * snapshot is never reported as committed without the state showing it.
+ */
+export const commitSnapshot = async (lease: Lease, draft: SnapshotDraft): Promise<void> => {
+  const written = await lease.record({
     type: "commit",
     snapshotId: draft.id,
     manifestSha256: sha256Text(draft.manifestText),
     bytes: parseManifest(draft.manifestText).artifact.size,
   });
+  if (!written) {
+    throw new SnapshotError(
+      "not-committed",
+      `Snapshot ${draft.id} was not committed: its reservation is no longer open.`,
+    );
+  }
+};
 
 /** Housekeeping after the commit. The snapshot stays committed; the failure is reported as a warning. */
 const warnAfterCommit = (ctx: SnapshotContext, step: string, error: unknown): void => {
@@ -954,9 +989,9 @@ export const checkDeletion = async (
   assertDeletable(state, id, options.allowPinned === true);
 };
 
-const setPin = (ctx: SnapshotContext, id: string, pinned: boolean): Promise<void> => {
+const setPin = async (ctx: SnapshotContext, id: string, pinned: boolean): Promise<void> => {
   assertSnapshotId(id);
-  return withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) =>
+  await withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) =>
     lease.record({ type: "pin", snapshotId: id, pinned }, async (state) => {
       if (state.snapshots[id]?.status !== "committed") {
         throw new SnapshotError(

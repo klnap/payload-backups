@@ -123,6 +123,17 @@ const classifyReservation = async (
   if (landed === null || landed.size === 0) {
     // In-flight uploads are reported as their own rows; the reservation is reclaimable only after they are aborted.
     if (inputs.uploads > 0) return undefined;
+    if (ctx.storage.listUploads !== undefined) {
+      return {
+        category: "intervention",
+        id,
+        bytes: entry.bytes,
+        detail:
+          "artifact absent or fenced; a delayed multipart upload may still be created, so the reservation stays charged",
+        actionable: false,
+        procedure: uploadProcedure(key),
+      };
+    }
     return {
       category: "reclaimable",
       id,

@@ -42,7 +42,27 @@ describe("doctor checks", () => {
   });
 
   test("capacity warns at 80% and fails above the budget", async () => {
-    // Physical bytes count even before any coordination state exists, so a bare object sets the usage.
+    // A valid reservation accounts for the physical bytes while exercising capacity diagnostics.
+    const storage = createFilesystemStorage(root);
+    const stateFile = join(dir, "coordination-state.json");
+    await writeFile(
+      stateFile,
+      `${JSON.stringify({
+        changeId: "a".repeat(32),
+        recent: [],
+        epoch: 1,
+        snapshots: {
+          "2026-11-28T02-00-00Z_abcdef12": {
+            status: "reserved",
+            createdAt: Date.parse("2026-11-28T02:00:00Z"),
+            bytes: 100,
+            pinned: false,
+            reservedUntil: Date.parse("2026-11-28T03:00:00Z"),
+          },
+        },
+      })}\n`,
+    );
+    await storage.put(`${NAMESPACE}/coordination/state.json`, stateFile, { overwrite: false });
     const key = join(
       root,
       NAMESPACE,

@@ -134,7 +134,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
     expect(fk.stdout.trim()).toBe("1");
   });
 
-  test("an uncommitted upload is not advertised as a snapshot", async () => {
+  test("a missing coordination state refuses listing when an uncommitted artifact exists", async () => {
     const ctx = ctxFor({ namespace: "partial/prod" });
     const partial = join(workDir, "partial.dump");
     await writeFile(partial, "not really a dump");
@@ -145,9 +145,10 @@ suite("PostgreSQL vertical slice (real database)", () => {
         overwrite: false,
       },
     );
-    const { completed, incomplete } = await listSnapshots(ctx);
-    expect(completed).toEqual([]);
-    expect(incomplete.map((i) => i.id)).toEqual(["2026-01-01T00-00-00Z_deadbeef"]);
+    await expect(listSnapshots(ctx)).rejects.toMatchObject({ code: "missing-state" });
+    await expect(
+      ctx.storage.stat("partial/prod/snapshots/2026-01-01T00-00-00Z_deadbeef/database.dump"),
+    ).resolves.toMatchObject({ size: Buffer.byteLength("not really a dump") });
   });
 
   test("a corrupted artifact fails verification and restore", async () => {

@@ -29,6 +29,9 @@ import {
   type SdkHooks,
 } from "./r2-support.js";
 
+const testSnapshotId = (n: number) =>
+  `2026-11-28T00-00-${String(n).padStart(2, "0")}Z_${n.toString(16).padStart(8, "0")}`;
+
 /**
  * Model-based simulator of the documented Cloudflare R2 semantics, used as a `BackupStorageAdapter`.
  * It proves the protocol against that documented model. It does not prove behavior of live R2.
@@ -350,13 +353,18 @@ describe("R2 model: coordination protocol against documented conditional-write s
       const lease = await acquireQuiet(m, "A");
       await quietly(
         m,
-        lease.record({ type: "reserve", snapshotId: "s1", bytes: 1, reservedUntil: 1 }),
+        lease.record({
+          type: "reserve",
+          snapshotId: testSnapshotId(1),
+          bytes: 1,
+          reservedUntil: 1,
+        }),
       );
       m.forced = { mode: "abandon", commitDelay: 300, respondDelay: 1 };
       const [outcome] = await run(m, [
         lease.record({
           type: "commit",
-          snapshotId: "s1",
+          snapshotId: testSnapshotId(1),
           manifestSha256: "a".repeat(64),
           bytes: 1,
         }),
@@ -365,7 +373,7 @@ describe("R2 model: coordination protocol against documented conditional-write s
       expectAgreement(
         "cancel",
         outcome as PromiseSettledResult<unknown>,
-        head.snapshots.s1?.status === "committed",
+        head.snapshots[testSnapshotId(1)]?.status === "committed",
       );
     });
   });
@@ -375,12 +383,17 @@ describe("R2 model: coordination protocol against documented conditional-write s
       const lease = await acquireQuiet(m, "A");
       await quietly(
         m,
-        lease.record({ type: "reserve", snapshotId: "s2", bytes: 1, reservedUntil: 1 }),
+        lease.record({
+          type: "reserve",
+          snapshotId: testSnapshotId(2),
+          bytes: 1,
+          reservedUntil: 1,
+        }),
       );
       m.forced = { mode: "ok", commitDelay: 5000, respondDelay: 5001 };
       const stalled = lease.record({
         type: "commit",
-        snapshotId: "s2",
+        snapshotId: testSnapshotId(2),
         manifestSha256: "b".repeat(64),
         bytes: 1,
       });
@@ -397,7 +410,7 @@ describe("R2 model: coordination protocol against documented conditional-write s
         m,
         "takeover",
         outcome as PromiseSettledResult<unknown>,
-        (s) => s.snapshots.s2?.status === "committed",
+        (s) => s.snapshots[testSnapshotId(2)]?.status === "committed",
         "B",
       );
     });
@@ -409,7 +422,7 @@ describe("R2 model: coordination protocol against documented conditional-write s
       m.forced = { mode: "ok", commitDelay: 2000, respondDelay: 2001 };
       const stalled = lease.record({
         type: "reserve",
-        snapshotId: "old",
+        snapshotId: testSnapshotId(10),
         bytes: 1,
         reservedUntil: 1,
       });
@@ -424,7 +437,7 @@ describe("R2 model: coordination protocol against documented conditional-write s
         m,
         "resurrection",
         outcome as PromiseSettledResult<unknown>,
-        (s) => s.snapshots.old !== undefined,
+        (s) => s.snapshots[testSnapshotId(10)] !== undefined,
         "B",
       );
     });
@@ -435,19 +448,24 @@ describe("R2 model: coordination protocol against documented conditional-write s
       const lease = await acquireQuiet(m, "A");
       await quietly(
         m,
-        lease.record({ type: "reserve", snapshotId: "s4", bytes: 1, reservedUntil: 1 }),
+        lease.record({
+          type: "reserve",
+          snapshotId: testSnapshotId(4),
+          bytes: 1,
+          reservedUntil: 1,
+        }),
       );
       m.forced = { mode: "lost", commitDelay: 0, respondDelay: 1 };
       const [outcome] = await run(m, [
         lease.record({
           type: "commit",
-          snapshotId: "s4",
+          snapshotId: testSnapshotId(4),
           manifestSha256: "c".repeat(64),
           bytes: 1,
         }),
       ]);
       const head = await headOf(m);
-      expect(head.snapshots.s4?.status).toBe("committed");
+      expect(head.snapshots[testSnapshotId(4)]?.status).toBe("committed");
       expectAgreement("lost response", outcome as PromiseSettledResult<unknown>, true);
     });
   });
@@ -472,13 +490,18 @@ describe("R2 model: coordination protocol against documented conditional-write s
       const lease = await acquireQuiet(m, "A");
       m.forced = { mode: "ok", commitDelay: 4000, respondDelay: 4001 };
       const [outcome] = await run(m, [
-        lease.record({ type: "reserve", snapshotId: "s6", bytes: 1, reservedUntil: 1 }),
+        lease.record({
+          type: "reserve",
+          snapshotId: testSnapshotId(6),
+          bytes: 1,
+          reservedUntil: 1,
+        }),
       ]);
       const head = await headOf(m);
       expectAgreement(
         "suspension",
         outcome as PromiseSettledResult<unknown>,
-        head.snapshots.s6?.status === "reserved",
+        head.snapshots[testSnapshotId(6)]?.status === "reserved",
       );
     });
   });
@@ -490,12 +513,17 @@ describe("R2 model: coordination protocol against documented conditional-write s
       m.clockMs.value -= 3_600_000;
       await quietly(
         m,
-        lease.record({ type: "reserve", snapshotId: "s7", bytes: 1, reservedUntil: 1 }),
+        lease.record({
+          type: "reserve",
+          snapshotId: testSnapshotId(7),
+          bytes: 1,
+          reservedUntil: 1,
+        }),
       );
       m.forced = { mode: "ok", commitDelay: 5000, respondDelay: 5001 };
       const stalled = lease.record({
         type: "commit",
-        snapshotId: "s7",
+        snapshotId: testSnapshotId(7),
         manifestSha256: "d".repeat(64),
         bytes: 1,
       });
@@ -512,7 +540,7 @@ describe("R2 model: coordination protocol against documented conditional-write s
         m,
         "clock",
         outcome as PromiseSettledResult<unknown>,
-        (s) => s.snapshots.s7?.status === "committed",
+        (s) => s.snapshots[testSnapshotId(7)]?.status === "committed",
         "B",
       );
     });
@@ -524,7 +552,12 @@ describe("R2 model: coordination protocol against documented conditional-write s
         const lease = await acquireQuiet(m, `A${round}`);
         await quietly(
           m,
-          lease.record({ type: "reserve", snapshotId: `s8-${round}`, bytes: 1, reservedUntil: 1 }),
+          lease.record({
+            type: "reserve",
+            snapshotId: testSnapshotId(20 + round),
+            bytes: 1,
+            reservedUntil: 1,
+          }),
         );
         await quietly(m, releaseLease(ctxOf(m), lease));
       }
@@ -538,7 +571,7 @@ describe("R2 model: coordination protocol against documented conditional-write s
       m.forced = { mode: "abandon", commitDelay: 800, respondDelay: 2 };
       const interrupted = lease.record({
         type: "reserve",
-        snapshotId: "s9",
+        snapshotId: testSnapshotId(9),
         bytes: 1,
         reservedUntil: 1,
       });
@@ -551,7 +584,7 @@ describe("R2 model: coordination protocol against documented conditional-write s
       expectAgreement(
         "restart",
         outcome as PromiseSettledResult<unknown>,
-        head.snapshots.s9?.status === "reserved",
+        head.snapshots[testSnapshotId(9)]?.status === "reserved",
       );
     });
   });
@@ -659,19 +692,14 @@ describe("R2 model: late artifact upload and the budget", () => {
         expect(cleanupError).toBeUndefined();
         const head = await headOf(m);
         const listing = await quietly(m, listSnapshots(ctx));
-        if (head.snapshots[LATE_ID] === undefined) {
-          // Aborted: the key holds only a zero-byte fence, and the late artifact never committed.
-          outcomes.fenced++;
-          expect(m.objects.get(LATE_KEY)?.body ?? "").toBe("");
-          expect(m.commits.includes(LATE_BODY)).toBe(false);
-          expect(listing.totalBytes).toBe(0);
-        } else {
-          // Not aborted: the artifact landed first, so its bytes stay charged.
-          outcomes.landed++;
-          expect(head.snapshots[LATE_ID]?.status).toBe("reserved");
-          expect(m.objects.get(LATE_KEY)?.body).toBe(LATE_BODY);
-          expect(listing.totalBytes).toBe(LATE_RESERVE);
-        }
+        // Without multipart uploads, a fence resolves absence. A landed artifact without its manifest stays charged.
+        const landed = (m.objects.get(LATE_KEY)?.body ?? "") === LATE_BODY;
+        if (landed) outcomes.landed++;
+        else outcomes.fenced++;
+        if (landed) expect(head.snapshots[LATE_ID]?.status).toBe("reserved");
+        else expect(head.snapshots[LATE_ID]).toBeUndefined();
+        expect(m.commits.includes(LATE_BODY)).toBe(landed);
+        expect(listing.totalBytes).toBe(landed ? LATE_RESERVE : 0);
       });
       console.log(`[r2-model] fence outcomes: ${JSON.stringify(outcomes)}`);
     } finally {
@@ -724,7 +752,9 @@ describe("R2 model: ambiguous write and the 16-entry history", () => {
     // The ambiguous write commits at 3000 ms, after the other holder's changes; the other holder runs fault-free.
     m.forced = { mode: "ok", commitDelay: 3000, respondDelay: 3001 };
     m.quiet = true;
-    const pending = lease.record({ type: "reserve", snapshotId: "o1", bytes: 1, reservedUntil: 1 });
+    const pending = lease
+      .record({ type: "reserve", snapshotId: testSnapshotId(11), bytes: 1, reservedUntil: 1 })
+      .then(noop);
     // Heartbeat, as in the fence test: the other holder's changes finish before the write's own commit (3000 ms).
     let running = true;
     const beat = (): void => {
@@ -738,7 +768,12 @@ describe("R2 model: ambiguous write and the 16-entry history", () => {
         m.clockMs.value += TTL + SKEW_MARGIN_MS;
         const next = await acquireLease(ctxOf(m), "B", TTL);
         for (let i = 0; i < changes; i++) {
-          await next.record({ type: "reserve", snapshotId: `h${i}`, bytes: 1, reservedUntil: 1 });
+          await next.record({
+            type: "reserve",
+            snapshotId: testSnapshotId(30 + i),
+            bytes: 1,
+            reservedUntil: 1,
+          });
         }
       } catch (error) {
         holderError = error;
@@ -752,7 +787,7 @@ describe("R2 model: ambiguous write and the 16-entry history", () => {
     const head = await headOf(m);
     return {
       outcome: outcome as PromiseSettledResult<unknown>,
-      applied: head.snapshots.o1 !== undefined,
+      applied: head.snapshots[testSnapshotId(11)] !== undefined,
     };
   };
 
@@ -863,13 +898,56 @@ describe("R2 model: multipart completion, cancellation and takeover (file model,
       await reached.promise;
       await releaseLease({ storage, namespace: NS }, lease);
 
-      // A recovering holder fences the key, aborts the upload, and resolves the reservation as absent.
+      // A recovering holder fences the key and aborts the upload. The reservation stays open and charged.
       expect(await cleanupIncomplete(ctx)).toEqual([]);
       expect(await model.openUploads()).toBe(0);
-      expect((await readState(storage, NS)).state.snapshots[ID]).toBeUndefined();
+      expect((await readState(storage, NS)).state.snapshots[ID]?.status).toBe("reserved");
+      expect((await listSnapshots(ctx)).reservedBytes).toBeGreaterThan(0);
 
       held.open();
       expect(await put).toBeInstanceOf(BackupStorageError);
+      expect((await model.headObject(artifact))?.size).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a create applied after the takeover's empty listing keeps its reservation charged", async () => {
+    const held = gate();
+    const reached = gate();
+    const { dir, model, storage } = await setup((op) => {
+      if (op !== "CreateMultipartUploadCommand") return undefined;
+      reached.open();
+      return held.promise;
+    });
+    try {
+      const ctx = fileCtxOf(storage);
+      const lease = await acquireLease({ storage, namespace: NS }, "runner-a", 60_000);
+      const draft = await draftOf(dir, ID, body, Date.now() + 60_000);
+      await reserveSnapshot(ctx, lease, draft);
+      const controller = new AbortController();
+      const put = storage
+        .put(artifact, draft.artifactFile, { overwrite: false, signal: controller.signal })
+        .catch((error: unknown) => error);
+      await reached.promise;
+      controller.abort();
+      await releaseLease({ storage, namespace: NS }, lease);
+
+      // The takeover fences the key and lists no upload, because the create has not been applied yet.
+      const later = fileCtxOf(storage, () => new Date(Date.now() + 2 * 60 * 60 * 1000));
+      const charged = (await listSnapshots(ctx)).reservedBytes;
+      expect(charged).toBeGreaterThan(0);
+      expect(await cleanupIncomplete(later)).toEqual([]);
+      expect(await model.openUploads()).toBe(0);
+      expect((await listSnapshots(later)).reservedBytes).toBe(charged);
+
+      // The held create now applies. Its upload is open, and the reservation must still be charged.
+      held.open();
+      await put;
+      expect(await model.openUploads()).toBe(1);
+      expect(await cleanupIncomplete(later)).toEqual([]);
+      expect(await model.openUploads()).toBe(0);
+      expect((await listSnapshots(later)).reservedBytes).toBe(charged);
       expect((await model.headObject(artifact))?.size).toBe(0);
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -902,7 +980,10 @@ describe("R2 model: multipart completion, cancellation and takeover (file model,
       expect(await put).toBeInstanceOf(Error);
       await expect(stale.assertHeld()).rejects.toMatchObject({ code: "lost" });
       expect((await model.headObject(artifact))?.size).toBe(0);
-      expect((await listSnapshots(later)).totalBytes).toBe(0);
+      // The part landed after the listing was taken: the reservation stays charged.
+      const listing = await listSnapshots(later);
+      expect(listing.reservedBytes).toBeGreaterThan(0);
+      expect(listing.totalBytes).toBe(listing.reservedBytes);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

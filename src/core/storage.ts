@@ -55,8 +55,9 @@ export type BackupStorageAdapter = {
   listUploads?(prefix: string): AsyncIterable<string>;
   /**
    * Optional, paired with `listUploads`. Aborts every in-progress upload for `key` and resolves `true` only when a
-   * listing made after the aborts shows none. `false` means uploads may remain: the caller keeps its charge.
-   * The caller must fence `key` first, so an in-flight completion cannot publish.
+   * listing made after the aborts shows none. `false` means uploads may remain. A `true` result is not a release:
+   * a create still in flight can be applied after the listing. The caller must fence `key` first, so an in-flight
+   * completion cannot publish, and it keeps its charge in both cases.
    */
   abortUploads?(key: string): Promise<boolean>;
 };

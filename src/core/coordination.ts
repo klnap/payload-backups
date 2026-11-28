@@ -38,7 +38,7 @@ import { assertNamespace, type BackupStorageAdapter, BackupStorageError } from "
 
 export class LeaseError extends Error {
   /** "unknown": the write may or may not have been applied and the state could not decide it. */
-  readonly code: "busy" | "lost" | "unknown" | "unsafe-storage";
+  readonly code: "busy" | "lost" | "unknown" | "unsafe-storage" | "missing-state";
 
   constructor(code: LeaseError["code"], message: string) {
     super(message);
@@ -113,10 +113,12 @@ export type Lease = {
   /** Throws `LeaseError("lost")` unless this lease is the active epoch right now. */
   assertHeld: () => Promise<void>;
   /**
-   * Applies a change under this lease. Throws `LeaseError("lost")` if the lease was superseded or expired,
-   * and `LeaseError("unknown")` if the outcome cannot be decided from the authoritative state.
+   * Applies a change under this lease. Resolves true when the change was written, and false when the state
+   * refuses it (for example, a commit with no open reservation); nothing is written then. Throws
+   * `LeaseError("lost")` if the lease was superseded or expired, and `LeaseError("unknown")` if the outcome
+   * cannot be decided from the authoritative state.
    */
-  record: (change: StateChange, guard?: StateGuard) => Promise<void>;
+  record: (change: StateChange, guard?: StateGuard) => Promise<boolean>;
 };
 
 const MAX_WRITE_ATTEMPTS = 64;
@@ -132,6 +134,8 @@ export const SKEW_MARGIN_MS = 60_000;
 /** Bound on one state write. A longer write is abandoned and resolved from the object, not assumed to fail. */
 const WRITE_DEADLINE_MS = SKEW_MARGIN_MS / 2;
 const STATE_KEY_SUFFIX = "coordination/state.json";
+/** Snapshot IDs, which name the object keys of snapshots: `<ns>/snapshots/<id>/...`. */
+export const SNAPSHOT_ID = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z_[a-f0-9]{8}$/;
 
 const nowMs = (ctx: LeaseContext) => (ctx.now ?? (() => new Date()))().getTime();
 const stateKey = (ns: string) => `${ns}/${STATE_KEY_SUFFIX}`;
@@ -145,16 +149,63 @@ const emptyState = (): NamespaceState => ({
   snapshots: {},
 });
 
+/** A byte count, timestamp or epoch: a non-negative safe integer. Anything else fails closed in admission. */
+const isCount = (value: unknown): boolean => Number.isSafeInteger(value) && (value as number) >= 0;
+
+const validLease = (lease: unknown): boolean => {
+  const l = lease as Record<string, unknown> | null;
+  return (
+    typeof l === "object" &&
+    l !== null &&
+    typeof l.owner === "string" &&
+    l.owner.length > 0 &&
+    typeof l.token === "string" &&
+    l.token.length > 0 &&
+    isCount(l.acquiredAt) &&
+    isCount(l.expiresAt) &&
+    (l.expiresAt as number) >= (l.acquiredAt as number) &&
+    typeof l.released === "boolean"
+  );
+};
+
+const validSnapshot = (entry: unknown): boolean => {
+  const e = entry as Record<string, unknown> | null;
+  if (typeof e !== "object" || e === null) return false;
+  if (typeof e.pinned !== "boolean" || !isCount(e.createdAt) || !isCount(e.bytes)) return false;
+  switch (e.status) {
+    case "reserved":
+      return (
+        isCount(e.reservedUntil) && (e.manifest === undefined || typeof e.manifest === "string")
+      );
+    case "committed":
+      return typeof e.manifestSha256 === "string" && /^[a-f0-9]{64}$/.test(e.manifestSha256);
+    case "deleting":
+      return true;
+    default:
+      return false;
+  }
+};
+
 const parseState = (text: string): NamespaceState => {
   const value = JSON.parse(text) as Partial<NamespaceState>;
-  if (
-    typeof value.changeId !== "string" ||
+  const invalid = [
+    typeof value.changeId !== "string" || !/^[a-f0-9]{32}$/.test(value.changeId),
     !Array.isArray(value.recent) ||
-    !value.recent.every((id) => typeof id === "string") ||
-    !Number.isSafeInteger(value.epoch) ||
+      value.recent.length > RECENT_CHANGES ||
+      !value.recent.every(
+        (id) => typeof id === "string" && (id === "" || /^[a-f0-9]{32}$/.test(id)),
+      ) ||
+      new Set(value.recent).size !== value.recent.length ||
+      (typeof value.changeId === "string" && value.recent.includes(value.changeId)),
+    !isCount(value.epoch),
     typeof value.snapshots !== "object" ||
-    value.snapshots === null
-  ) {
+      value.snapshots === null ||
+      !Object.entries(value.snapshots).every(
+        ([id, entry]) => SNAPSHOT_ID.test(id) && validSnapshot(entry),
+      ),
+    value.lease !== undefined && !validLease(value.lease),
+  ];
+  if (invalid.some(Boolean)) {
     throw new Error("Malformed coordination state.");
   }
   return value as NamespaceState;
@@ -167,7 +218,7 @@ export type Head = { etag: string | undefined; state: NamespaceState };
 const historyOf = (head: Head): string[] =>
   head.etag === undefined ? [""] : [head.state.changeId, ...head.state.recent];
 
-/** One GET of the authoritative object, retried on transient failure. An absent object reads as empty. */
+/** One GET of the authoritative object, retried on transient failure. An absent object reads as empty only at bootstrap. */
 export const readState = async (
   storage: BackupStorageAdapter,
   namespace: string,
@@ -184,6 +235,19 @@ export const readState = async (
   throw lastError;
 };
 
+/**
+ * True when a snapshot object of this namespace exists. Keys under `<ns>/snapshots/` that are not snapshot IDs
+ * belong to nested namespaces, and are ignored.
+ */
+const hasSnapshotObjects = async (storage: BackupStorageAdapter, namespace: string) => {
+  const prefix = `${namespace}/snapshots/`;
+  for await (const object of storage.list(prefix)) {
+    if (!object.key.startsWith(prefix)) continue;
+    if (SNAPSHOT_ID.test(object.key.slice(prefix.length).split("/")[0] ?? "")) return true;
+  }
+  return false;
+};
+
 const readObject = async (storage: BackupStorageAdapter, namespace: string): Promise<Head> => {
   const dir = await mkdtemp(join(tmpdir(), "pb-state-"));
   try {
@@ -193,6 +257,13 @@ const readObject = async (storage: BackupStorageAdapter, namespace: string): Pro
       info = await storage.get(stateKey(namespace), file);
     } catch (error) {
       if (error instanceof BackupStorageError && error.code === "not-found") {
+        // Snapshot objects without a state object would all look orphaned. Refuse, and remove nothing.
+        if (await hasSnapshotObjects(storage, namespace)) {
+          throw new LeaseError(
+            "missing-state",
+            `Coordination state for ${namespace} is missing, but snapshot objects exist. Nothing is changed; restore the state object first.`,
+          );
+        }
         return { etag: undefined, state: emptyState() };
       }
       throw error;
@@ -286,6 +357,7 @@ const transition = async (
       changeId: newChangeId(),
       recent: historyOf(head).slice(0, RECENT_CHANGES),
     };
+    parseState(JSON.stringify(next));
     // Checked as late as possible: a stall between this check and the write is bounded by WRITE_DEADLINE_MS.
     beforeWrite?.();
     try {
@@ -393,7 +465,7 @@ const makeLease = (
         );
       }
     };
-    await transition(
+    const written = await transition(
       ctx.storage,
       ctx.namespace,
       async (state) => {
@@ -409,6 +481,7 @@ const makeLease = (
       },
       refuseIfExpired,
     );
+    return written !== undefined;
   },
 });
 

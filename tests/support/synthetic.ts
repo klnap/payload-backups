@@ -34,11 +34,11 @@ export const writeSyntheticSnapshot = async (
   const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
   const manifestFile = join(workDir, `${id}.manifest.json`);
   await writeFile(manifestFile, manifestText);
-  await storage.put(`${base}/database.dump`, artifactFile, { overwrite: false });
-  await storage.put(`${base}/manifest.json`, manifestFile, { overwrite: false });
   await withLease({ storage, namespace }, "synthetic-seeder", 60_000, async (lease) => {
     // Publication requires this holder's reservation, as in the production lifecycle.
     await lease.record({ type: "reserve", snapshotId: id, bytes, reservedUntil: 0 });
+    await storage.put(`${base}/database.dump`, artifactFile, { overwrite: false });
+    await storage.put(`${base}/manifest.json`, manifestFile, { overwrite: false });
     await lease.record({
       type: "commit",
       snapshotId: id,

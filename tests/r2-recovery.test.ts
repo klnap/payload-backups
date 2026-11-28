@@ -65,7 +65,7 @@ const uploadIdOf = async (model: FileR2Model, key: string): Promise<string> => {
 };
 
 describe("R2 recovery after SIGKILL: multipart boundaries", () => {
-  test("lost CreateMultipartUpload response, and a kill before any UploadId is persisted: the upload is found by key, aborted, and its charge released", async () => {
+  test("lost CreateMultipartUpload response, and a kill before any UploadId is persisted: the upload is found by key and aborted, and its charge stays", async () => {
     const { dir, root, model, storage } = await fixture();
     try {
       const id = idOf(1);
@@ -78,8 +78,9 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
       expect(await cleanupIncomplete(ctx)).toEqual([]);
 
       expect(await model.openUploads()).toBe(0);
-      expect((await readState(storage, NS)).state.snapshots[id]).toBeUndefined();
-      expect((await listSnapshots(ctx)).totalBytes).toBe(0);
+      // Absent artifact: fenced and aborted, but still charged. No verified lifecycle bound releases it.
+      expect((await readState(storage, NS)).state.snapshots[id]?.status).toBe("reserved");
+      expect((await listSnapshots(ctx)).totalBytes).toBe(RESERVED_BYTES);
       // The killed holder's completion, had it been sent, now fails: the upload is gone for good.
       await expect(model.completeUpload(uploadId, [1, 2, 3, 4], true)).rejects.toMatchObject({
         code: "NoSuchUpload",
@@ -89,7 +90,7 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
     }
   });
 
-  test("interrupted UploadPart: the parts sent so far stay charged until the upload is aborted, then the charge is released", async () => {
+  test("interrupted UploadPart: the parts sent so far are aborted, and the reservation stays charged", async () => {
     const { dir, root, model, storage } = await fixture();
     try {
       const id = idOf(2);
@@ -101,7 +102,7 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
 
       expect(await cleanupIncomplete(ctx)).toEqual([]);
       expect(await model.openUploads()).toBe(0);
-      expect((await listSnapshots(ctx)).totalBytes).toBe(0);
+      expect((await listSnapshots(ctx)).totalBytes).toBe(RESERVED_BYTES);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -117,9 +118,10 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
 
       expect(await cleanupIncomplete(ctx)).toEqual([]);
       expect(await model.openUploads()).toBe(0);
-      // The fence stays: a zero-byte object holds the artifact key.
+      // The fence stays: a zero-byte object holds the artifact key. The reservation stays charged.
       expect((await storage.stat(artifactKey(id)))?.size).toBe(0);
-      expect((await readState(storage, NS)).state.snapshots[id]).toBeUndefined();
+      expect((await readState(storage, NS)).state.snapshots[id]?.status).toBe("reserved");
+      expect((await listSnapshots(ctx)).reservedBytes).toBe(RESERVED_BYTES);
       await expect(model.completeUpload(uploadId, [1, 2, 3, 4], true)).rejects.toMatchObject({
         code: "NoSuchUpload",
       });
@@ -173,7 +175,7 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
     }
   });
 
-  test("delayed listing visibility: an abort that a delayed listing still shows fails closed for this pass and resolves on the next", async () => {
+  test("delayed listing visibility: a listing that still shows the aborted upload never releases the charge", async () => {
     const { dir, root } = await fixture();
     try {
       const id = idOf(6);
@@ -188,15 +190,14 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
       expect((await listSnapshots(ctx)).totalBytes).toBe(RESERVED_BYTES);
 
       expect(await cleanupIncomplete(ctx)).toEqual([]);
-      expect((await readState(storage, NS)).state.snapshots[id]).toBeUndefined();
-      expect((await listSnapshots(ctx)).totalBytes).toBe(0);
-      expect(await cleanupIncomplete(ctx)).toEqual([]);
+      expect((await readState(storage, NS)).state.snapshots[id]?.status).toBe("reserved");
+      expect((await listSnapshots(ctx)).totalBytes).toBe(RESERVED_BYTES);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  test("concurrent reconciliation: two passes at once resolve the reservation once; each either runs or is refused as busy", async () => {
+  test("concurrent reconciliation: two passes at once fence and abort once; each either runs or is refused as busy", async () => {
     const { dir, root, model, storage } = await fixture();
     try {
       const id = idOf(7);
@@ -216,7 +217,7 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
       );
       expect(results).toContain("ran");
       expect(await model.openUploads()).toBe(0);
-      expect((await listSnapshots(ctx)).totalBytes).toBe(0);
+      expect((await listSnapshots(ctx)).totalBytes).toBe(RESERVED_BYTES);
       expect(await cleanupIncomplete(ctx)).toEqual([]);
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -250,7 +251,7 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
     "complete-lost",
     "committed",
   ])("restart at the %s boundary", (scenario) => {
-    test("two recovery passes converge to one outcome, with no open upload and the charge resolved", async () => {
+    test("two recovery passes converge to one outcome: committed, or still charged with no open upload", async () => {
       const { dir, root, model, storage } = await fixture();
       try {
         const id = idOf(8);
@@ -267,7 +268,8 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
           expect(listing.reservedBytes).toBe(0);
         } else {
           expect(committed).toEqual([]);
-          expect(listing.totalBytes).toBe(0);
+          expect(listing.reservedBytes).toBe(RESERVED_BYTES);
+          expect(listing.totalBytes).toBe(RESERVED_BYTES);
         }
       } finally {
         await rm(dir, { recursive: true, force: true });
@@ -298,7 +300,7 @@ describe("R2 recovery after SIGKILL: multipart boundaries", () => {
 });
 
 describe("R2 recovery after SIGKILL", () => {
-  test("recovery point a, reservation without artifact: the artifact is fenced and the charge is released", async () => {
+  test("recovery point a, reservation without artifact: the artifact is fenced and the charge stays", async () => {
     const { dir, root, storage } = await fixture();
     try {
       const id = idOf(1);
@@ -310,8 +312,8 @@ describe("R2 recovery after SIGKILL", () => {
       expect(before.completed).toEqual([]);
 
       expect(await cleanupIncomplete(ctx)).toEqual([]);
-      expect((await readState(storage, NS)).state.snapshots[id]).toBeUndefined();
-      expect((await listSnapshots(ctx)).totalBytes).toBe(0);
+      expect((await readState(storage, NS)).state.snapshots[id]?.status).toBe("reserved");
+      expect((await listSnapshots(ctx)).totalBytes).toBe(RESERVED_BYTES);
 
       // The fence stays: an artifact written late under the same key is refused.
       const late = join(dir, "late.dump");

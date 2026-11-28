@@ -306,7 +306,11 @@ suite("encrypted snapshots against a real PostgreSQL database", () => {
     });
     // SIGKILL skips every finally block: the parent dies first, then the orphaned age process.
     child.kill("SIGKILL");
-    process.kill(ageEncrypting, "SIGKILL");
+    try {
+      process.kill(ageEncrypting, "SIGKILL");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
     await new Promise((resolve) => child.once("exit", resolve));
     await psql(source, "drop table big");
 

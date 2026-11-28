@@ -14,6 +14,7 @@ import {
 import type { BackupManifest } from "../src/core/manifest.js";
 import {
   applyReconcile,
+  needsOperator,
   type ReconcileCategory,
   type ReconcilePlan,
   planReconcile,
@@ -246,6 +247,27 @@ describe("payload-backups reconcile: classification", () => {
     expect(plan.leaseHeld).toBe(true);
     expect(byCategory(plan).pending).toEqual([ids.pending]);
     expect(plan.refusal).toContain("lease");
+  });
+
+  test("an empty multipart listing does not make an absent reservation reclaimable", async () => {
+    const { storage } = await build();
+    const multipartStorage: BackupStorageAdapter = {
+      ...storage,
+      listUploads: async function* () {},
+      abortUploads: async () => true,
+    };
+    const plan = await planReconcile(ctxOf(multipartStorage), { verify: true });
+    const reservation = plan.items.find((item) => item.id === ids.reclaimable);
+
+    expect(reservation?.category).toBe("intervention");
+    expect(reservation?.actionable).toBe(false);
+    expect(reservation?.detail).toContain("reservation stays charged");
+    expect(reservation?.procedure).toContain("Abort the in-progress multipart upload");
+
+    await applyReconcile(ctxOf(multipartStorage), plan);
+    const after = await planReconcile(ctxOf(multipartStorage), { verify: true });
+    expect(after.items.find((item) => item.id === ids.reclaimable)?.category).toBe("intervention");
+    expect(needsOperator(after)).toBe(true);
   });
 
   test("an interrupted delete is reported separately and finished by apply", async () => {

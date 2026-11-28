@@ -40,6 +40,30 @@ Recovery needs no in-process state. A new holder, under the lease, resolves ever
 finishes interrupted deletes, then removes orphans older than the grace period. Orphan removal never touches an object
 with a state entry, nor a zero-byte artifact key (a fence).
 
+**Absent artifacts are fenced before resolution.** A conditional fence prevents any later artifact create from
+publishing. An adapter without multipart uploads can then release the reservation. For R2, an in-flight
+`CreateMultipartUpload` may still be applied after a listing and abort, leaving a provider upload obligation even
+though the fence prevents publication. R2 reservations stay charged until safely resolved; elapsed time, lifecycle
+rules, and empty listings do not release them. `resolveReservations` reports them through `onWarning`, and no command
+clears them. This is an operational capacity limit, not a reason to guess that a provider obligation ended.
+
+**Safe operator recovery.** Run `payload-backups reconcile --dry-run` and retain its output with the namespace and
+snapshot ID. Keep the authoritative state and artifact fence; never edit or delete either. Abort only the multipart
+upload IDs for that artifact key, using the provider's own controls. An empty upload listing or a timed wait does not
+release the charge. This package has no force-release command: pause backups if capacity is exhausted, or raise the
+application budget only after independently checking account-wide storage headroom. Escalate before changing state.
+
+**Missing or malformed state.** A missing state object reads as empty only while no snapshot object exists. Otherwise
+every read and write fails with `LeaseError("missing-state")`, and cleanup removes nothing. Every state entry is
+validated on read: a status, and integer bytes, timestamps and deadlines, must be present. A malformed object fails
+with `Malformed coordination state.` Admission also fails closed on a non-finite charge.
+
+**Refused commits.** `Lease.record` resolves `false` when the state refuses a change. `commitSnapshot` throws
+`SnapshotError("not-committed")` in that case, so a snapshot is never reported committed without the state showing it.
+
+**Failures are isolated.** One reservation that fails to resolve, for any reason, is reported through `onWarning` and
+stays charged. The other reservations are still resolved.
+
 ## Multipart
 
 An artifact above the single-PutObject limit is uploaded in parts. The reservation is the intent: it is recorded
@@ -51,20 +75,23 @@ parts stay counted until the upload is resolved.
   lists uploads by the artifact key.
 - **Completion is conditional.** `CompleteMultipartUpload` carries `If-None-Match: *`. While the artifact key holds its
   fence, every completion fails with 412, and R2 removes the upload.
-- **Resolving an absent artifact.** The key is fenced first. Then every upload listed for the key is aborted, and a
-  listing made after the aborts must be empty before the reservation is released. Otherwise the charge stays.
-- **Ambiguous completion.** A lost, cancelled, or 404 completion is decided by the object: the write id and size on
-  `HeadObject`, or for recovery, the landed artifact's size and SHA-256 against the manifest. Never by a timeout.
+- **Resolving an absent artifact.** The key is fenced first, then every upload listed for the key is aborted. Adapters
+  without multipart uploads can release the reservation; R2 keeps it charged while a delayed upload creation can
+  remain an unresolved provider obligation; see [Absent artifacts are fenced before resolution](#artifact-reservations).
+- **Ambiguous completion.** A lost, cancelled, or 404 completion is decided by the object. The writer checks the write
+  id and size on its own `HeadObject`. A later holder reads a landed artifact: `HeadObject` for its size, then a GET
+  whose SHA-256 is checked against the manifest. Never by a timeout.
 - **Orphans.** Cleanup aborts uploads whose snapshot has no state entry. It lists uploads before it reads the state, so
   a reservation recorded before its upload is never mistaken for an orphan.
-- **Residual risk.** An upload that a delayed listing does not show yet cannot be proven absent. The protocol then
-  releases a charge that an unseen part still uses. The model's delayed listing covers only aborted uploads that stay
-  visible, which fails closed. Live verification is required, and [R2](r2.md) lists it as acceptance criterion 1.
+- **Residual risk.** R2 accounting keeps the reservation charged while a delayed upload creation can remain unresolved.
+  The cost of that rule is open item "Absent reservations" below. Live listing behaviour still matters for
+  [R2](r2.md) acceptance criterion 1, which decides whether a lost create can be bounded another way.
 
 ## Operator procedure for unresolved reservations
 
 `payload-backups reconcile --dry-run` classifies every unresolved reservation. Its output names each item
-that needs a person, with the steps below.
+that needs a person, with the steps below. An adapter that supports multipart uploads may keep an absent-artifact
+reservation charged even after every currently listed upload has been aborted: an in-flight create can still be applied.
 
 - **Pending.** The lease is live and the upload window is open. Wait for the backup to finish, then run
   `reconcile --dry-run` again. Nothing is done meanwhile.
@@ -73,12 +100,12 @@ that needs a person, with the steps below.
   1. Copy the object at the artifact key out of the namespace and keep the copy.
   2. Compare its size and SHA-256 with the reservation's manifest.
   3. If it is not the intended dump, move it out of the namespace after step 1. Then run
-     `payload-backups reconcile --dry-run`, then `payload-backups reconcile`. The run fences the key
-     and aborts the reservation, which releases its bytes by proof.
+     `payload-backups reconcile --dry-run`, then `payload-backups reconcile`. The run fences the key and aborts
+     visible uploads. A multipart-capable adapter keeps the charge until its provider obligation is bounded.
   4. If it is the intended dump and still does not match, the manifest is wrong. Keep the copy, escalate,
      and leave the reservation charged.
-- **In-progress multipart upload that reconcile could not abort.** Abort the upload for the key in the
-  storage provider's console or with its CLI, then run `reconcile --dry-run` again. Delete no other object.
+- **In-progress multipart upload.** Abort the upload for the key in the storage provider's console or with its
+  CLI, then run `reconcile --dry-run` again. Delete no other object. An empty listing does not clear an R2 reservation.
 
 Never edit `coordination/state.json` by hand. Never delete a reservation outside a reconcile run, because
 only the run's fence proves that a late write cannot land.
@@ -130,6 +157,12 @@ Error codes added: `changed` (condition refused), `busy` (filesystem lock held).
 | Recovery after SIGKILL during a delete                                         | `tests/r2-recovery.test.ts`: cleanup finishes the delete and leaves other committed snapshots intact.                                                                 |
 | "Not applied" only from the history; overflow fails closed                     | `tests/r2-protocol.test.ts` "16-entry history": 15 later records resolve to `lost`; 16 resolve to `unknown`.                                                          |
 | Read-only operations work with `coordinationSafe` false                        | `tests/r2-recovery.test.ts` "read-only operations".                                                                                                                   |
+| A missing state object with snapshot objects refuses and removes nothing       | `tests/coordination-refusals.test.ts` "F1"; a nested namespace named `snapshots` does not trigger it ("bootstrap with nested namespaces").                            |
+| Malformed state is refused; admission fails closed on a bytes-less entry       | `tests/coordination-refusals.test.ts` "F3" (committed and reserved entries without bytes).                                                                            |
+| A create applied after an empty listing keeps its charge                       | `tests/r2-protocol.test.ts` "a create applied after the takeover's empty listing"; a part applied after the listing: "lease takeover during an upload".               |
+| A refused commit is an error; `record` reports the refusal                     | `tests/coordination-refusals.test.ts` "F4".                                                                                                                           |
+| An adapter that cannot abort listed uploads keeps the charge and reports it    | `tests/coordination-refusals.test.ts` "F5".                                                                                                                           |
+| One failing reservation does not stop the others                               | `tests/coordination-refusals.test.ts` "F6".                                                                                                                           |
 
 ## Scenarios (R2 model)
 
@@ -189,6 +222,17 @@ stays at one, and the 16-entry `recent` history is fixed in size.
 
 - **Multipart uploads (blocks `coordinationSafe`).** Modelled, not live. Open: whether `ListMultipartUploads` is
   read-after-write, which the lost-create case depends on. Acceptance criteria are in [R2](r2.md).
+- **Absent reservations (operator intervention).** Every reservation whose artifact is absent stays charged, including
+  one whose create never landed. No elapsed-time or lifecycle rule releases it, and no command clears it. Each failed
+  multipart upload with an absent artifact therefore keeps its bytes charged until safely resolved. This may consume
+  the namespace budget; operators must not force-release the reservation.
+- **Zero-byte fences.** A fence is never removed, because removing it would reopen the key for a late write. Fences
+  are listed on every admission. Their number is bounded by the number of failed reservations. The protocol is
+  unchanged.
+- **Listing cost.** `listSnapshots` reads one GET per committed snapshot, which is three to four GETs per
+  `createSnapshot`. It is documented here and not changed.
+- **Download content.** The R2 adapter checks a download's length against its response, not its content. Content is
+  checked by the state parser (for coordination state) and by the manifest SHA-256 (for artifacts).
 - **Artifact budget, landed but unverifiable.** A landed artifact whose size or SHA-256 does not match its
   reservation stays charged until an operator clears it. No command does this yet.
 - **Live R2.** Not run. No credentials. `tests/storage-contract/r2.test.ts` must run before R2 is declared safe.

@@ -28,8 +28,8 @@ const stateWithLive = (live: number): NamespaceState => {
     };
   }
   return {
-    changeId: sha("head"),
-    recent: Array.from({ length: 16 }, (_, i) => sha(`recent-${i}`)),
+    changeId: sha("head").slice(0, 32),
+    recent: Array.from({ length: 16 }, (_, i) => sha(`recent-${i}`).slice(0, 32)),
     epoch: 1,
     lease: undefined,
     snapshots,

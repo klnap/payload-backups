@@ -201,8 +201,7 @@ suite("fencing under injected takeover (real PostgreSQL)", () => {
     expect(during.completed).toEqual([]);
     expect(during.reservedBytes).toBeGreaterThan(0);
     clock.advance(120_000); // past the upload window: nothing is in flight any more
-    // The window closing does not release the charge: only a resolution does. The reservation stays charged
-    // until a fence proves the artifact absent, because an abandoned upload may still land after the deadline.
+    // The deadline does not release the charge. Cleanup fences the key, resolving this filesystem adapter's single write.
     const after = await listSnapshots({ storage: base, namespace: ns, now: clock.now });
     expect(after.reservedBytes).toBe(during.reservedBytes);
     await cleanupIncomplete({ storage: base, namespace: ns, now: clock.now });
@@ -352,7 +351,7 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
     expect((await listSnapshots({ storage: base, namespace: ns })).completed).toHaveLength(1);
   });
 
-  test("a reservation is charged until it is resolved, not until the instant cleanup may abort it", async () => {
+  test("a reservation stays charged after its deadline until cleanup fences the absent filesystem artifact", async () => {
     const base = createFilesystemStorage(join(dir, "window"));
     const ns = "win/prod";
     const clock = mutable(Date.parse("2026-11-28T10:00:00Z"));
@@ -374,7 +373,7 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
       leaseTtlMs: 60_000_000,
     };
     await expect(createSnapshot(ctx, { connectionString: source })).rejects.toBeDefined();
-    // The charge is not released at the deadline: an abandoned upload may still land, so only a resolution releases it.
+    // The charge is not released at the deadline. Cleanup's fence resolves the filesystem adapter's single write.
     const SKEW = 60_000;
     clock.advance(60_000 + SKEW);
     expect(

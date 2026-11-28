@@ -120,6 +120,27 @@ export const runStorageContract = (
       expect((await adapter.stat(key))?.size).toBe(14);
     });
 
+    test("ifMatch permits one update and refuses a stale concurrent update", async () => {
+      const key = `${run}/if-match`;
+      await adapter.put(key, small, { overwrite: false });
+      const initial = await adapter.get(key, join(work, "if-match-initial.bin"));
+      if (!initial.etag) throw new Error("The adapter did not return an ETag.");
+
+      const left = join(work, "if-match-left.bin");
+      const right = join(work, "if-match-right.bin");
+      await writeFile(left, "left update");
+      await writeFile(right, "right update");
+      const updates = await Promise.allSettled([
+        adapter.put(key, left, { ifMatch: initial.etag }),
+        adapter.put(key, right, { ifMatch: initial.etag }),
+      ]);
+      expect(updates.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      const rejected = updates.find((result) => result.status === "rejected");
+      expect(rejected?.status).toBe("rejected");
+      expect((rejected as PromiseRejectedResult).reason).toMatchObject({ code: "changed" });
+      expect((await adapter.stat(key))?.etag).not.toBe(initial.etag);
+    });
+
     test("concurrent puts of the same key yield exactly one success", async () => {
       const key = `${run}/race`;
       const results = await Promise.allSettled(
