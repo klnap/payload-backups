@@ -1,0 +1,85 @@
+{
+  "name": "@klnap/payload-backups",
+  "version": "0.1.0",
+  "description": "Database-aware, recovery-first backups for Payload CMS: native dumps, immutable snapshots, GFS retention, capacity budgets and a standalone restore CLI.",
+  "type": "module",
+  "private": true,
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "packageManager": "bun@1.4.5",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/klnap/payload-backups.git"
+  },
+  "homepage": "https://github.com/klnap/payload-backups#readme",
+  "bugs": {
+    "url": "https://github.com/klnap/payload-backups/issues"
+  },
+  "license": "MIT",
+  "keywords": [
+    "payload",
+    "payload-cms",
+    "plugin",
+    "backup",
+    "backups",
+    "disaster-recovery",
+    "postgres",
+    "mongodb",
+    "sqlite",
+    "d1",
+    "libsql",
+    "cloudflare-r2"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "lint": "biome lint .",
+    "format": "biome format .",
+    "format:write": "biome format --write .",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test",
+    "verify:package": "publint --strict && attw --profile esm-only --pack .",
+    "check": "bun run format && bun run lint && bun run typecheck && bun test && bun run build && bun run verify:package",
+    "prepublishOnly": "node -e \"if (require('./package.json').private) throw new Error('This package is private and cannot be published')\"",
+    "changeset": "changeset",
+    "changeset:version": "changeset version",
+    "changeset:version-check": "bun run changeset:version && bun run check"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.5",
+    "@biomejs/biome": "2.6.8",
+    "@changesets/cli": "3.0.3",
+    "@payloadcms/db-d1-sqlite": "3.94.2",
+    "@payloadcms/db-mongodb": "3.94.2",
+    "@payloadcms/db-postgres": "3.94.2",
+    "@payloadcms/db-sqlite": "3.94.2",
+    "@payloadcms/db-vercel-postgres": "3.94.2",
+    "@types/bun": "1.4.5",
+    "npm": "12.2.3",
+    "payload": "3.94.2",
+    "publint": "0.3.25",
+    "typescript": "7.0.2"
+  },
+  "peerDependencies": {
+    "payload": "~3.94.2"
+  },
+  "peerDependenciesMeta": {}
+}

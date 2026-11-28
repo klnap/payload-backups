@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+*.log
+*.tgz
+.env*
+.DS_Store
+
+# Local agent and tooling state
+.serena/
+.claude/
