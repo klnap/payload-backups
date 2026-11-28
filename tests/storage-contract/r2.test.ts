@@ -9,6 +9,11 @@ const secretAccessKey = process.env.R2_TEST_SECRET_ACCESS_KEY;
 const configured = [accountId, bucket, accessKeyId, secretAccessKey].every(
   (value) => value !== undefined && value !== "",
 );
+if (!configured) {
+  console.log(
+    "SKIPPED r2 storage contract: set R2_TEST_ACCOUNT_ID, R2_TEST_BUCKET, R2_TEST_ACCESS_KEY_ID and R2_TEST_SECRET_ACCESS_KEY to run it.",
+  );
+}
 
 /**
  * Not executed unless all four R2_TEST_* variables are set. A skipped suite is not a pass.

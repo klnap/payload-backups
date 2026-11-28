@@ -1,10 +1,10 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Config, Forbidden, getPayload, type Payload, type PayloadRequest } from "payload";
 import {
   notifyBackupCompleted,
@@ -16,10 +16,13 @@ import { BACKUP_SETTINGS_SLUG, backupSettingsGlobal } from "../src/notifications
 import { REMINDER_INTERVAL_MS } from "../src/notifications/state.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { buildTestConfig } from "./payload/app/config.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 const run = promisify(execFile);
 const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
-const suite = ADMIN_URL ? describe : describe.skip;
+const suite = suiteWith(
+  missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]),
+);
 const NAMESPACE = "test/notify";
 const RECIPIENT = "ops@example.test";
 const HOUR = 60 * 60 * 1000;

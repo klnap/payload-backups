@@ -1,18 +1,21 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import { listSnapshots } from "../src/core/snapshots.js";
-import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { runBackup } from "../src/plugin/operations.js";
+import { createFilesystemStorage } from "../src/storage/filesystem.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 const run = promisify(execFile);
 const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
-const suite = ADMIN_URL ? describe : describe.skip;
+const suite = suiteWith(
+  missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]),
+);
 
 suite("occurrence markers (real PostgreSQL)", () => {
   let dir: string;

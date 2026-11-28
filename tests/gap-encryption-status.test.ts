@@ -1,17 +1,18 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { getPayload, type Payload, type PayloadRequest } from "payload";
 import { backupStatus, snapshotPage } from "../src/admin/status.js";
 import { createSnapshot } from "../src/core/snapshots.js";
 import { backups } from "../src/plugin/backups.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
-import { generateIdentity, type TestIdentity } from "./support/age-keys.js";
 import { buildTestConfig } from "./payload/app/config.js";
+import { generateIdentity, type TestIdentity } from "./support/age-keys.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 /**
  * Gap 3: the Admin status reports the configured encryption and each snapshot's encryption, read from
@@ -20,7 +21,12 @@ import { buildTestConfig } from "./payload/app/config.js";
 const run = promisify(execFile);
 const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
 const NS = "test/encryption-status";
-const suite = ADMIN_URL ? describe : describe.skip;
+const suite = suiteWith(
+  missingPrerequisites(
+    ["age", "age-keygen", "pg_dump", "psql"],
+    ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"],
+  ),
+);
 
 suite("admin status reports configured and per-snapshot encryption", () => {
   const suffix = randomBytes(4).toString("hex");
