@@ -1,0 +1,59 @@
+# payload-backups CLI
+
+The CLI runs the same lifecycle as the library. It reads and writes the filesystem storage root
+given by `--storage-dir`. Every storage command needs `--storage-dir` (or
+`PAYLOAD_BACKUPS_STORAGE_DIR`) and `--namespace` (or `PAYLOAD_BACKUPS_NAMESPACE`).
+
+Output is human text by default. `--json` prints machine output on stdout. Errors go to stderr,
+as `{"error": "..."}` with `--json`.
+
+Exit codes: `0` success, `1` operation failed, `2` usage error or refused action.
+
+Connection strings are never printed. Restore prints only `host:port/database`.
+
+## Commands
+
+| Command                                              | Confirmation                                 | Without a terminal and without `--yes`            | Notes                                                                                                                                                               |
+| ---------------------------------------------------- | -------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create`                                             | none                                         | runs                                              | Reads `PAYLOAD_BACKUPS_DATABASE_URL`. `--max-bytes` sets the budget.                                                                                                |
+| `list`                                               | none                                         | runs                                              | Lists completed snapshots and pinned state.                                                                                                                         |
+| `download <id> [--out <path>] [--force]`             | none                                         | runs                                              | Copies the artifact, checks size and SHA-256, then writes `--out` (default `<id>.dump`). Refuses an existing file unless `--force`.                                 |
+| `verify <id>`                                        | none                                         | runs                                              | Checks ledger commit, manifest hash, artifact hash, and archive readability.                                                                                        |
+| `pin <id>` / `unpin <id>`                            | none                                         | runs                                              | Pinned snapshots are never pruned.                                                                                                                                  |
+| `prune [--dry-run]`                                  | `y` prompt, default No; shows the plan first | exit 2 unless `--yes`                             | `--dry-run` prints the plan and reclaimable bytes only. Nothing to prune runs without a prompt.                                                                     |
+| `restore <id>`                                       | type the exact target database name          | exit 2 unless `--yes --confirm-target <database>` | Reads `PAYLOAD_BACKUPS_TARGET_URL`. Shows the source snapshot, target, verification result, and whether the target is empty. Refuses a target that has user tables. |
+| `doctor`                                             | none (read-only)                             | runs                                              | Exit 1 when any check fails.                                                                                                                                        |
+| `init cloudflare [--target-dir <dir>] [--overwrite]` | `y` prompt only with `--overwrite`           | exit 2 with `--overwrite` unless `--yes`          | Writes the scheduler Worker project. Without `--overwrite`, existing files cause exit 1 and nothing is written.                                                     |
+
+`--yes` skips the prompt only. It never bypasses authorization, pinned protection, the retention
+safety floor, integrity checks, or target checks. For restore, `--yes` still requires
+`--confirm-target` with the exact database name, because the target must be named explicitly.
+
+`--confirm-target` is a script check. It is accepted in any mode and must match the target
+database, or the command exits 2.
+
+The restore target comes only from `PAYLOAD_BACKUPS_TARGET_URL`. The CLI never infers a database
+from the source or from the environment of the Payload application.
+
+## Doctor checks
+
+| Check                                          | ok                                              | warn                                          | fail                                      |
+| ---------------------------------------------- | ----------------------------------------------- | --------------------------------------------- | ----------------------------------------- |
+| `config:namespace`                             | valid namespace                                 | -                                             | invalid; storage checks are skipped       |
+| `config:storage-dir`                           | readable and writable directory                 | -                                             | missing, not a directory, or not writable |
+| `storage:reachable`                            | namespace listed                                | -                                             | storage cannot be listed                  |
+| `snapshot:latest`                              | newest committed snapshot is under 26 hours old | no committed snapshot, or older than 26 hours | -                                         |
+| `capacity`                                     | under 80% of `--max-bytes`, or no budget set    | 80% or more                                   | above `--max-bytes`                       |
+| `lease`                                        | no holder                                       | a holder currently owns the namespace lease   | -                                         |
+| `tool:pg_dump`, `tool:pg_restore`, `tool:psql` | version reported                                | -                                             | not on PATH, or no version                |
+| `schedule`                                     | UTC note                                        | -                                             | -                                         |
+
+Each warn or fail carries one remediation sentence. Doctor never writes storage and never connects
+to a database.
+
+Schedules run in UTC. A cron of `0 2 * * *` means 02:00 UTC.
+
+## Not available
+
+- `delete <id>`: the library has no public single-snapshot delete. Retention through `prune` is the
+  only deletion path.
