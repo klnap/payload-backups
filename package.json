@@ -22,7 +22,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.14.0"
+    "node": "^22.23.5 || ^24.22.3 || >=26.13.1"
   },
   "packageManager": "bun@1.4.5",
   "repository": {
@@ -76,7 +76,7 @@
     "@payloadcms/db-sqlite": "3.94.2",
     "@payloadcms/db-vercel-postgres": "3.94.2",
     "@types/bun": "1.4.5",
-    "@types/node": "^26.6.10",
+    "@types/node": "^22",
     "npm": "12.2.3",
     "payload": "3.94.2",
     "publint": "0.3.25",
