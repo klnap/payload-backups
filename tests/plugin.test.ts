@@ -1,3 +1,5 @@
+import { assertCron, assertUtcProcess } from "../src/plugin/options.js";
+import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import { describe, expect, test } from "bun:test";
 import type { Config, Payload, PayloadRequest } from "payload";
 import { backups } from "../src/plugin/backups.js";
@@ -5,6 +7,14 @@ import { assertAllowed, resolveDatabaseSource } from "../src/plugin/operations.j
 import { BACKUP_QUEUE, BACKUP_TASK_SLUG } from "../src/plugin/options.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 
+const processIsUtc = (): boolean => {
+  try {
+    assertUtcProcess();
+    return true;
+  } catch {
+    return false;
+  }
+};
 const storage = createFilesystemStorage("/tmp/payload-backups-plugin-unit");
 const req = { t: undefined } as unknown as PayloadRequest;
 const baseConfig = { secret: "x" } as unknown as Config;
@@ -44,11 +54,46 @@ describe("backups() plugin config", () => {
     expect(() => backups({ ...options, schedule })(baseConfig)).toThrow(/jobs.autoRun/);
     const withAutorun = { ...baseConfig, jobs: { autoRun: [] } } as unknown as Config;
     expect(() => backups({ ...options, schedule: { cron: "0 0 2 * * *" } })(withAutorun)).toThrow(
-      /five numeric or wildcard fields/,
+      /must have five fields/,
     );
-    const scheduled = backups({ ...options, schedule })(withAutorun) as Config;
-    const task = scheduled.jobs?.tasks?.find((t) => t.slug === BACKUP_TASK_SLUG);
-    expect(task?.schedule?.[0]?.queue).toBe(BACKUP_QUEUE);
+    // Scheduling requires a UTC process; the scheduled-config assertion runs only where that holds.
+    if (processIsUtc()) {
+      const scheduled = backups({ ...options, schedule })(withAutorun) as Config;
+      const task = scheduled.jobs?.tasks?.find((t) => t.slug === BACKUP_TASK_SLUG);
+      expect(task?.schedule?.[0]?.queue).toBe(BACKUP_QUEUE);
+    }
+  });
+
+  test("scheduling is refused unless the process timezone is UTC", () => {
+    expect(() => assertUtcProcess("Europe/Warsaw")).toThrow(/TZ=UTC/);
+    expect(() => assertUtcProcess("UTC")).not.toThrow();
+    expect(() => assertUtcProcess("Etc/UTC")).not.toThrow();
+  });
+
+  test("cron fields are checked against their ranges and reversed ranges are rejected", () => {
+    for (const bad of [
+      "60 * * * *",
+      "* 24 * * *",
+      "* * 0 * *",
+      "* * * 13 *",
+      "* * * * 8",
+      "5-1 * * * *",
+      "*/0 * * * *",
+      "JAN * * * *",
+    ]) {
+      expect(() => assertCron(bad)).toThrow(/payload-backups/);
+    }
+    for (const good of ["0 2 * * *", "*/15 0-23 1,15 * 0-7", "0 0 29 2 *"]) {
+      expect(() => assertCron(good)).not.toThrow();
+    }
+  });
+
+  test("connection strings with query parameters other than sslmode are refused", () => {
+    expect(() => libpqEnvironment("postgres://u:p@h:5432/d?host=/var/run/pg")).toThrow(
+      /parameter "host"/,
+    );
+    expect(() => libpqEnvironment("postgres://u:p@h:5432/d?port=9999")).toThrow(/parameter "port"/);
+    expect(libpqEnvironment("postgres://u:p@h:5432/d?sslmode=require").PGSSLMODE).toBe("require");
   });
 
   test("refuses a host task with the same slug", () => {

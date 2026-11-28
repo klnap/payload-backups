@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Forbidden, type Payload, type PayloadRequest } from "payload";
@@ -19,7 +19,7 @@ export const CUSTOM_KEY = "payloadBackups";
 
 export type BackupRunResult =
   | { status: "completed"; snapshotId: string }
-  | { status: "skipped"; reason: "occurrence-already-handled" };
+  | { status: "skipped"; reason: "occurrence-already-handled" | "occurrence-in-progress" };
 
 /**
  * Chooses the database source. The Payload adapter is authoritative. An explicit override is only
@@ -47,26 +47,31 @@ export const resolveDatabaseSource = (
   );
 };
 
+const occurrenceKeys = (namespace: string, occurrenceKey: string) => {
+  const digest = createHash("sha256").update(occurrenceKey).digest("hex");
+  return {
+    claim: `${namespace}/occurrences/${digest}`,
+    done: `${namespace}/occurrences/${digest}.done`,
+  };
+};
+
 /**
- * Claims an occurrence with an exclusive storage write. Payload deletes completed job records by
- * default, so job records cannot prove that an occurrence ran. The claim lives beside the snapshots,
- * outside the snapshot prefix, and is never removed: each occurrence runs at most once.
+ * A claim younger than this is treated as a run in progress. It matches the default lease TTL, so a
+ * run that is still alive is never reported as interrupted.
  */
-const claimOccurrence = async (
+const CLAIM_WINDOW_MS = 6 * 60 * 60 * 1000;
+
+/** Creates a marker with content. Returns false when it already exists. */
+const createMarker = async (
   storage: ResolvedBackupsOptions["storage"],
-  namespace: string,
-  occurrenceKey: string,
+  key: string,
+  content: string,
 ): Promise<boolean> => {
   const dir = await mkdtemp(join(tmpdir(), "payload-backups-claim-"));
   try {
-    const file = join(dir, "claim.json");
-    await writeFile(
-      file,
-      `${JSON.stringify({ occurrenceKey, claimedAt: new Date().toISOString() })}\n`,
-    );
-    await storage.put(`${namespace}/occurrences/${sha256Text(occurrenceKey)}`, file, {
-      overwrite: false,
-    });
+    const file = join(dir, "marker");
+    await writeFile(file, content);
+    await storage.put(key, file, { overwrite: false });
     return true;
   } catch (error) {
     if (error instanceof BackupStorageError && error.code === "exists") return false;
@@ -76,21 +81,53 @@ const claimOccurrence = async (
   }
 };
 
+/** Reads a claim time. An unreadable claim has no trustworthy time and counts as interrupted. */
+const claimedAtMs = async (
+  storage: ResolvedBackupsOptions["storage"],
+  key: string,
+): Promise<number> => {
+  const dir = await mkdtemp(join(tmpdir(), "payload-backups-claim-"));
+  try {
+    const file = join(dir, "marker");
+    await storage.get(key, file);
+    const parsed = JSON.parse(await readFile(file, "utf8")) as { claimedAt?: unknown };
+    return typeof parsed.claimedAt === "string" ? Date.parse(parsed.claimedAt) : 0;
+  } catch {
+    return 0;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
 /**
- * Runs one backup for an occurrence. A repeat of an occurrence that was already claimed returns
- * `skipped` without touching the database or creating a snapshot. A failed run is not retried.
+ * Runs one backup for an occurrence. Two markers: a claim carrying its start time, written before the
+ * run, and a done marker written after the snapshot commits.
+ * - done exists: skipped.
+ * - claim exists and is younger than the run window: another delivery is running it, so skipped.
+ * - claim exists and the window has passed: the run was interrupted. Throws, so the failure is visible.
  */
 export const runBackup = async (
   payload: Payload,
   options: ResolvedBackupsOptions & { occurrenceKey: string },
 ): Promise<BackupRunResult> => {
-  if (!(await claimOccurrence(options.storage, options.namespace, options.occurrenceKey))) {
+  const keys = occurrenceKeys(options.namespace, options.occurrenceKey);
+  if (await options.storage.stat(keys.done)) {
     return { status: "skipped", reason: "occurrence-already-handled" };
+  }
+  const claimContent = JSON.stringify({ claimedAt: new Date().toISOString() });
+  if (!(await createMarker(options.storage, keys.claim, claimContent))) {
+    if (Date.now() - (await claimedAtMs(options.storage, keys.claim)) < CLAIM_WINDOW_MS) {
+      return { status: "skipped", reason: "occurrence-in-progress" };
+    }
+    throw new Error(
+      "payload-backups: this occurrence was started by an earlier run that did not record completion. It is not retried automatically; inspect the namespace before re-running.",
+    );
   }
   const manifest = await createSnapshot(
     { storage: options.storage, namespace: options.namespace },
     resolveDatabaseSource(payload, options.database),
   );
+  await createMarker(options.storage, keys.done, "");
   return { status: "completed", snapshotId: manifest.snapshotId };
 };
 

@@ -42,6 +42,15 @@ export const libpqEnvironment = (connectionString: string): Record<string, strin
   if (url.password) env.PGPASSWORD = decodeURIComponent(url.password);
   const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
   if (database) env.PGDATABASE = database;
+  for (const key of url.searchParams.keys()) {
+    if (key !== "sslmode") {
+      // Query parameters such as host or port can redirect the connection away from the checked target.
+      throw new PostgresBackupError(
+        "unsupported-url",
+        `Connection string parameter "${key}" is not supported by backups. Only sslmode is.`,
+      );
+    }
+  }
   const sslmode = url.searchParams.get("sslmode");
   if (sslmode) env.PGSSLMODE = sslmode;
   return env;

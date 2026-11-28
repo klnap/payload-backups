@@ -38,19 +38,70 @@ export type ResolvedBackupsOptions = {
   access: { manage?: BackupAccessFunction; download?: BackupAccessFunction };
 };
 
-const CRON_FIELD = /^[0-9*/,-]+$/;
+const CRON_FIELDS: ReadonlyArray<readonly [name: string, min: number, max: number]> = [
+  ["minute", 0, 59],
+  ["hour", 0, 23],
+  ["day-of-month", 1, 31],
+  ["month", 1, 12],
+  ["day-of-week", 0, 7],
+];
+const CRON_PART = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/;
 
-/** Validates a five-field cron. Payload's optional seconds field is rejected to keep one meaning. */
+/**
+ * Validates a five-field UTC cron the way the scheduler will read it: each field's values must lie in
+ * range, ranges must not be reversed, and steps must be positive. Letters (month or weekday names)
+ * and seconds fields are rejected to keep one meaning.
+ */
 export const assertCron = (cron: string): void => {
   const fields = cron.trim().split(/\s+/);
-  if (fields.length !== 5 || !fields.every((field) => CRON_FIELD.test(field))) {
+  const shape = `payload-backups: schedule.cron "${cron}" must have five fields: minute hour day-of-month month day-of-week (UTC).`;
+  if (fields.length !== 5) throw new Error(shape);
+  fields.forEach((field, index) => {
+    const [name, min, max] = CRON_FIELDS[index]!;
+    if (field === "*") return;
+    for (const part of field.split(",")) {
+      const match = CRON_PART.exec(part);
+      if (!match) {
+        throw new Error(
+          `payload-backups: schedule.cron ${name} "${part}" is not supported. Use numbers, ranges a-b, lists, steps */n, or *.`,
+        );
+      }
+      const [start, end] =
+        match[1] === "*"
+          ? [min, max]
+          : match[1]!.includes("-")
+            ? (match[1]!.split("-").map(Number) as [number, number])
+            : [Number(match[1]), Number(match[1])];
+      if (start < min || end > max || start > end) {
+        throw new Error(
+          `payload-backups: schedule.cron ${name} "${part}" is out of range ${min}-${max} or reversed.`,
+        );
+      }
+      if (match[2] !== undefined && Number(match[2]) < 1) {
+        throw new Error(
+          `payload-backups: schedule.cron ${name} step "${part}" must be at least 1.`,
+        );
+      }
+    }
+  });
+};
+
+const UTC_ZONES = new Set(["UTC", "Etc/UTC", "GMT", "Etc/GMT", "Etc/Universal", "Universal"]);
+
+/**
+ * Payload 3.94.2 evaluates schedules in the process timezone (queues/operations/handleSchedules),
+ * not in UTC. Scheduling is therefore allowed only when the process itself runs in UTC.
+ */
+export const assertUtcProcess = (
+  timeZone: string = Intl.DateTimeFormat().resolvedOptions().timeZone,
+): void => {
+  if (!UTC_ZONES.has(timeZone)) {
     throw new Error(
-      `payload-backups: schedule.cron "${cron}" must have five numeric or wildcard fields: minute hour day-of-month month day-of-week (UTC).`,
+      `payload-backups: scheduled backups require the process timezone to be UTC, but it is "${timeZone}". Payload evaluates schedules in the process timezone. Start the process with TZ=UTC.`,
     );
   }
 };
 
-/** Validates plugin options against the host config. Fails before any job or database access. */
 export const resolveBackupsOptions = (
   options: BackupsPluginOptions,
   config: Config,
@@ -72,6 +123,7 @@ export const resolveBackupsOptions = (
   }
   if (options.schedule) {
     assertCron(options.schedule.cron);
+    assertUtcProcess();
     if (config.jobs?.autoRun === undefined) {
       throw new Error(
         "payload-backups: schedule needs a scheduler. Configure jobs.autoRun in the Payload config so the payload-backups queue is processed on the cron.",

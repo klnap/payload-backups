@@ -223,6 +223,15 @@ const readState = async (ctx: LeaseContext) => {
 export const confirmLedgerEntry = async (ctx: LeaseContext, index: number): Promise<boolean> =>
   (await readStateRetrying(ctx)).valid.has(index);
 
+/**
+ * Read-only check: true while a holder's lease is active by the same rule acquisition uses. It never
+ * writes, so it cannot disturb a live holder.
+ */
+export const namespaceLeaseHeld = async (ctx: LeaseContext): Promise<boolean> => {
+  const { state } = await readState(ctx);
+  return Boolean(state.current?.active && nowMs(ctx) < state.current.expiresAt + SKEW_MARGIN_MS);
+};
+
 /** Creates a lease handle. Every method re-reads the ledger, so no cached state is trusted. */
 const readStateRetrying = async (ctx: LeaseContext): Promise<LedgerState> => {
   // A failed read after a successful append must not be reported as a failed write. Retry the read.
