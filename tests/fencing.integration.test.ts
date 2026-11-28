@@ -6,7 +6,12 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import { acquireLease, LeaseError, releaseLease } from "../src/core/coordination.js";
-import { createSnapshot, listSnapshots, type SnapshotContext } from "../src/core/snapshots.js";
+import {
+  createSnapshot,
+  listSnapshots,
+  type SnapshotContext,
+  verifySnapshot,
+} from "../src/core/snapshots.js";
 import type { BackupStorageAdapter } from "../src/core/storage.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 
@@ -92,5 +97,49 @@ suite("fencing under injected lease loss (real PostgreSQL)", () => {
     await releaseLease({ storage, namespace: ns, now }, stale);
     await fresh.assertHeld();
     await releaseLease({ storage, namespace: ns, now }, fresh);
+  });
+});
+
+suite("documented fencing window (check-then-write)", () => {
+  test("takeover between the final lease check and the commit write lets a stale runner publish a valid snapshot", async () => {
+    const dirRoot = await mkdtemp(join(tmpdir(), "pb-window-"));
+    try {
+      const base = createFilesystemStorage(join(dirRoot, "storage"));
+      const ns = "window/prod";
+      let clockMs = Date.parse("2026-11-28T04:00:00Z");
+      const now = () => new Date(clockMs);
+      let injected = false;
+      const storage: BackupStorageAdapter = {
+        name: "window-injected",
+        put: async (key, file, options) => {
+          if (key.endsWith("/commit.json") && !injected) {
+            injected = true;
+            clockMs += 5_000;
+            await acquireLease({ storage: base, namespace: ns, now }, "rival", 60_000);
+          }
+          return base.put(key, file, options);
+        },
+        get: base.get,
+        stat: base.stat,
+        list: base.list,
+        delete: base.delete,
+      };
+      const source = (() => {
+        const u = new URL(ADMIN_URL!);
+        u.pathname = "/pb_fence_src";
+        return u.toString();
+      })();
+      const manifest = await createSnapshot(
+        { storage, namespace: ns, now, leaseTtlMs: 1_000 },
+        { connectionString: source },
+      );
+      expect(injected).toBe(true);
+      // Known limitation: the stale runner's commit went through. The snapshot is still internally valid,
+      // because the artifact, manifest, and commit hash agree. What is violated is the ownership invariant.
+      const verified = await verifySnapshot({ storage: base, namespace: ns }, manifest.snapshotId);
+      expect(verified.snapshotId).toBe(manifest.snapshotId);
+    } finally {
+      await rm(dirRoot, { recursive: true, force: true });
+    }
   });
 });
