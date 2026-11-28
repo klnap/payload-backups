@@ -61,6 +61,28 @@ parts stay counted until the upload is resolved.
   releases a charge that an unseen part still uses. The model's delayed listing covers only aborted uploads that stay
   visible, which fails closed. Live verification is required, and [R2](r2.md) lists it as acceptance criterion 1.
 
+## Operator procedure for unresolved reservations
+
+`payload-backups reconcile --dry-run` classifies every unresolved reservation. Its output names each item
+that needs a person, with the steps below.
+
+- **Pending.** The lease is live and the upload window is open. Wait for the backup to finish, then run
+  `reconcile --dry-run` again. Nothing is done meanwhile.
+- **Landed artifact that does not match its reservation.** Its size or SHA-256 differs from the `artifact`
+  entry of the manifest in the state. The reservation stays charged. The steps are:
+  1. Copy the object at the artifact key out of the namespace and keep the copy.
+  2. Compare its size and SHA-256 with the reservation's manifest.
+  3. If it is not the intended dump, move it out of the namespace after step 1. Then run
+     `payload-backups reconcile --dry-run`, then `payload-backups reconcile`. The run fences the key
+     and aborts the reservation, which releases its bytes by proof.
+  4. If it is the intended dump and still does not match, the manifest is wrong. Keep the copy, escalate,
+     and leave the reservation charged.
+- **In-progress multipart upload that reconcile could not abort.** Abort the upload for the key in the
+  storage provider's console or with its CLI, then run `reconcile --dry-run` again. Delete no other object.
+
+Never edit `coordination/state.json` by hand. Never delete a reservation outside a reconcile run, because
+only the run's fence proves that a late write cannot land.
+
 ## Mechanism comparison
 
 | Property                                    | (a) single object, ETag CAS (chosen)                           | (b) version chain, unique ids, no reuse                                                                                                | (c) hybrid                      |

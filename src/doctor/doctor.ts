@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
 import { promisify } from "node:util";
-import { listSnapshots } from "../core/snapshots.js";
 import { namespaceLeaseHeld } from "../core/coordination.js";
+import { planReconcile } from "../core/reconcile.js";
+import { listSnapshots } from "../core/snapshots.js";
 import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
 
 const run = promisify(execFile);
@@ -170,6 +171,36 @@ const leaseCheck = async (options: DoctorOptions): Promise<DoctorCheck> => {
     : ok("lease", "No backup holds the namespace lease.");
 };
 
+/** Reconcile's read-only plan, counted per category. A fail means an operator must intervene. */
+const reconcileCheck = async (options: DoctorOptions): Promise<DoctorCheck> => {
+  const plan = await planReconcile(
+    {
+      storage: options.storage,
+      namespace: options.namespace,
+      now: options.now,
+      maxBytes: options.maxBytes,
+    },
+    // Verification reads landed artifacts. It runs only for reservations that have landed, which are rare.
+    { verify: true },
+  );
+  const counts = new Map<string, number>();
+  for (const item of plan.items) {
+    if (item.category === "committed" || item.category === "aborted") continue;
+    counts.set(item.category, (counts.get(item.category) ?? 0) + 1);
+  }
+  if (plan.interruptedDeletes.length > 0) {
+    counts.set("interruptedDeletes", plan.interruptedDeletes.length);
+  }
+  if (counts.size === 0) return ok("reconcile", "No unresolved storage obligations.");
+  const summary = [...counts].map(([category, count]) => `${category} ${count}`).join(", ");
+  return problem(
+    "reconcile",
+    counts.has("intervention") ? "fail" : "warn",
+    `Unresolved storage obligations: ${summary}.`,
+    "Run `payload-backups reconcile --dry-run` to see the plan, then `payload-backups reconcile` to apply it.",
+  );
+};
+
 /** A check that throws (for example, an unreadable manifest) is reported as a failure, not a crash. */
 const guarded = async (name: string, check: () => Promise<DoctorCheck>): Promise<DoctorCheck> => {
   try {
@@ -200,6 +231,7 @@ export const runDoctor = async (options: DoctorOptions): Promise<DoctorCheck[]> 
       await guarded("snapshot:latest", () => snapshotAge(options)),
       await guarded("capacity", () => capacityCheck(options)),
       await guarded("lease", () => leaseCheck(options)),
+      await guarded("reconcile", () => reconcileCheck(options)),
     );
   }
   checks.push(
