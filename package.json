@@ -89,6 +89,8 @@
   },
   "peerDependenciesMeta": {},
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1177.0"
+    "@aws-sdk/client-s3": "^3.1177.0",
+    "@libsql/client": "0.14.0",
+    "mongodb": "6.20.0"
   }
 }
