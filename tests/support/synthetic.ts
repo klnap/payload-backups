@@ -6,9 +6,9 @@ import { withLease } from "../../src/core/coordination.js";
 import type { BackupStorageAdapter } from "../../src/core/storage.js";
 
 /**
- * Writes a structurally valid, ledger-committed snapshot whose artifact is exactly `bytes` long.
- * The commit and pin go through the real ledger, so every test using this helper exercises the
- * same publication authority as production code. Artifact content is not a real dump.
+ * Writes a structurally valid, state-committed snapshot whose artifact is exactly `bytes` long.
+ * The commit and pin go through the real coordination state, so every test using this helper
+ * exercises the same publication authority as production code. Artifact content is not a real dump.
  */
 export const writeSyntheticSnapshot = async (
   storage: BackupStorageAdapter,
