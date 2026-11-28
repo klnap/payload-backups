@@ -64,6 +64,7 @@ const occurrenceKeys = (namespace: string, occurrenceKey: string) => {
   return {
     claim: `${namespace}/occurrences/${digest}`,
     done: `${namespace}/occurrences/${digest}.done`,
+    failed: `${namespace}/occurrences/${digest}.failed`,
   };
 };
 
@@ -122,9 +123,21 @@ export const runBackup = async (
   payload: Payload,
   options: ResolvedBackupsOptions & { occurrenceKey: string },
 ): Promise<BackupRunResult> => {
+  // Refuse before any write when the storage cannot coordinate. The claim is itself a write.
+  if (options.storage.coordinationSafe !== true) {
+    throw new Error(
+      `payload-backups: storage "${options.storage.name}" does not guarantee coordination safety, so backups are refused. See docs/coordination.md.`,
+    );
+  }
   const keys = occurrenceKeys(options.namespace, options.occurrenceKey);
   if (await options.storage.stat(keys.done)) {
     return { status: "skipped", reason: "occurrence-already-handled" };
+  }
+  // An earlier run of this occurrence that failed is reported again, never as success.
+  if (await options.storage.stat(keys.failed)) {
+    throw new Error(
+      "payload-backups: an earlier run of this occurrence failed. It is not retried automatically; inspect the failure and the namespace before re-running.",
+    );
   }
   const claimContent = JSON.stringify({ claimedAt: new Date().toISOString() });
   if (!(await createMarker(options.storage, keys.claim, claimContent))) {
@@ -135,10 +148,22 @@ export const runBackup = async (
       "payload-backups: this occurrence was started by an earlier run that did not record completion. It is not retried automatically; inspect the namespace before re-running.",
     );
   }
-  const manifest = await createSnapshot(
-    { storage: options.storage, namespace: options.namespace, encryption: options.encryption },
-    resolveDatabaseSource(payload, options.database),
-  );
+  let manifest: Awaited<ReturnType<typeof createSnapshot>>;
+  try {
+    manifest = await createSnapshot(
+      { storage: options.storage, namespace: options.namespace, encryption: options.encryption },
+      resolveDatabaseSource(payload, options.database),
+    );
+  } catch (error) {
+    // Record the failure so a re-run cannot report a false success. The marker is best effort: if it
+    // cannot be written, the claim without a done marker still blocks success after the run window.
+    await createMarker(
+      options.storage,
+      keys.failed,
+      JSON.stringify({ failedAt: new Date().toISOString() }),
+    ).catch(() => undefined);
+    throw error;
+  }
   // The snapshot is already committed. A failed done marker must not turn a successful backup into a
   // reported failure. A later delivery then sees only the claim; after the run window it fails loudly.
   await createMarker(options.storage, keys.done, "").catch(() => undefined);
