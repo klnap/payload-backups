@@ -1,0 +1,14 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "payload-backups",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [{ "name": "BACKUP_SCHEDULER", "class_name": "BackupScheduler" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BackupScheduler"] }],
+  "triggers": { "crons": ["0 * * * *"] },
+  "vars": {
+    "BACKUP_DISPATCH_URL": "https://your-payload-app.example.com/api/payload-backups/dispatch"
+  }
+}
