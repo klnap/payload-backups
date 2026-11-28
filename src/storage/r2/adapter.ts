@@ -66,12 +66,8 @@ const isTransient = (error: unknown) => {
   return status === undefined || status === 429 || status >= 500;
 };
 
-/**
- * shortcut: core BackupStorageErrorCode lacks "ambiguous" and "locked", so the cast hides the
- * missing union members. Upgrade: add both codes to BackupStorageErrorCode in src/core/storage.ts.
- */
-const r2Error = (code: "ambiguous" | "locked", message: string) =>
-  new BackupStorageError(code as BackupStorageErrorCode, message);
+const r2Error = (code: BackupStorageErrorCode, message: string) =>
+  new BackupStorageError(code, message);
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 

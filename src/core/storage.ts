@@ -35,7 +35,13 @@ export type BackupStorageAdapter = {
   delete(key: string): Promise<void>;
 };
 
-export type BackupStorageErrorCode = "exists" | "not-found" | "invalid-key" | "invalid-namespace";
+export type BackupStorageErrorCode =
+  | "exists"
+  | "not-found"
+  | "invalid-key"
+  | "invalid-namespace"
+  | "locked"
+  | "ambiguous";
 
 export class BackupStorageError extends Error {
   readonly code: BackupStorageErrorCode;
