@@ -120,15 +120,15 @@ as every other backup. The Worker treats `202` and `200` as success.
 
 Each scheduled occurrence has one key. Its markers live under `<namespace>/occurrences/`:
 
-| Scenario                                                      | Outcome                                                                  |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| First delivery                                                | Runs; one snapshot is committed; done marker written.                    |
-| Repeat delivery after completion (lost response)              | Skipped as `occurrence-already-handled`; no second snapshot.             |
-| Repeat delivery while the first run is in progress            | Skipped as `occurrence-in-progress` (claim younger than 6 hours).        |
-| Two processes retry at once                                   | Exactly one run claims; the other is skipped.                            |
-| Failure after the claim                                       | Failed marker written; the job fails; a re-run throws.                   |
-| Successful retry after a failed attempt                       | Throws `not retried automatically`; it never reports success.            |
-| Process killed after the claim, claim older than 6 hours      | Throws `interrupted before it recorded completion`; never skipped.       |
+| Scenario                                                 | Outcome                                                            |
+| -------------------------------------------------------- | ------------------------------------------------------------------ |
+| First delivery                                           | Runs; one snapshot is committed; done marker written.              |
+| Repeat delivery after completion (lost response)         | Skipped as `occurrence-already-handled`; no second snapshot.       |
+| Repeat delivery while the first run is in progress       | Skipped as `occurrence-in-progress` (claim younger than 6 hours).  |
+| Two processes retry at once                              | Exactly one run claims; the other is skipped.                      |
+| Failure after the claim                                  | Failed marker written; the job fails; a re-run throws.             |
+| Successful retry after a failed attempt                  | Throws `not retried automatically`; it never reports success.      |
+| Process killed after the claim, claim older than 6 hours | Throws `interrupted before it recorded completion`; never skipped. |
 
 A failed or interrupted occurrence is not retried automatically. The dispatch endpoint answers `200`
 for a repeat of any occurrence it already queued, so the Worker stops. Later occurrences and manual
