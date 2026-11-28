@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,6 +10,13 @@ import {
   postgresToolVersion,
   restorePostgres,
 } from "../adapters/database/postgres.js";
+import {
+  decryptFile,
+  EncryptionError,
+  encryptFile,
+  parseRecipients,
+  recipientFingerprint,
+} from "../encryption/age.js";
 import {
   planAdaptiveReduction,
   type ReductionCandidate,
@@ -26,7 +33,13 @@ import {
   SKEW_MARGIN_MS,
   withLease,
 } from "./coordination.js";
-import { type BackupManifest, parseManifest, sha256File, sha256Text } from "./manifest.js";
+import {
+  type BackupManifest,
+  type ManifestEncryption,
+  parseManifest,
+  sha256File,
+  sha256Text,
+} from "./manifest.js";
 import {
   DEFAULT_RETENTION_POLICY,
   PROTECTED_RECENT_SNAPSHOTS,
@@ -52,7 +65,10 @@ export class SnapshotError extends Error {
     | "not-committed"
     | "pinned"
     | "retention-floor"
-    | "delete-incomplete";
+    | "delete-incomplete"
+    | "identity-required"
+    | "identity-mismatch"
+    | "decrypt-failed";
 
   constructor(code: SnapshotError["code"], message: string) {
     super(message);
@@ -70,6 +86,8 @@ export type SnapshotContext = {
   leaseTtlMs?: number;
   /** An upload may not start after this window from its reservation. */
   uploadDeadlineMs?: number;
+  /** Public keys only. Omitted means artifacts are stored unencrypted, as before. */
+  encryption?: { recipients: readonly string[] };
   now?: () => Date;
 };
 
@@ -132,8 +150,33 @@ const idCreatedAt = (id: string): number => {
   return Date.parse(`${date}T${time.slice(0, 2)}:${time.slice(3, 5)}:${time.slice(6, 8)}Z`);
 };
 
+const WORK_DIR_PREFIX = "payload-backups-work-";
+/** A holder loses its lease after the lease TTL, so a work directory older than that has no live owner. */
+const STALE_WORK_MS = DEFAULT_LEASE_TTL_MS;
+
+/**
+ * Removes work directories left by a killed process (SIGKILL skips `finally`), which can hold
+ * plaintext dumps. Only this package's prefix, owned by the current uid, and older than STALE_WORK_MS.
+ */
+const sweepStaleWorkDirs = async (): Promise<void> => {
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  const root = tmpdir();
+  for (const entry of await readdir(root).catch(() => [] as string[])) {
+    if (!entry.startsWith(WORK_DIR_PREFIX)) continue;
+    const path = join(root, entry);
+    const info = await lstat(path).catch(() => undefined);
+    if (!info?.isDirectory() || info.uid !== uid || Date.now() - info.mtimeMs < STALE_WORK_MS) {
+      continue;
+    }
+    await rm(path, { recursive: true, force: true }).catch(() => undefined);
+  }
+};
+
 const withWorkDir = async <T>(fn: (dir: string) => Promise<T>): Promise<T> => {
-  const dir = await mkdtemp(join(tmpdir(), "payload-backups-"));
+  await sweepStaleWorkDirs();
+  // mkdtemp creates the directory with mode 0700, so the files inside are private to this uid.
+  const dir = await mkdtemp(join(tmpdir(), WORK_DIR_PREFIX));
   try {
     return await fn(dir);
   } finally {
@@ -476,7 +519,8 @@ const reserveCapacity = async (
 /**
  * Creates one snapshot under the namespace lease.
  *
- * Order: dump, reservation with admission, guarded uploads, commit, retention, reserve.
+ * Order: dump, encryption when configured, reservation with admission, guarded uploads, commit,
+ * retention, reserve. Reservation and manifest size the stored object, which is the ciphertext.
  * Publication is the committed state version alone. Uploads happen before it, so a holder that loses
  * its lease during upload leaves only orphaned bytes, which stay reserved until the upload window closes.
  */
@@ -488,11 +532,27 @@ export const createSnapshot = (
     withWorkDir(async (dir) => {
       const now = new Date(clockMs(ctx));
       const id = newSnapshotId(now);
+      const recipients = ctx.encryption && parseRecipients(ctx.encryption.recipients);
       const dumpFile = join(dir, "database.dump");
       await dumpPostgres(source, dumpFile);
       await lease.assertHeld();
-      const { size } = await stat(dumpFile);
-      const sha256 = await sha256File(dumpFile);
+      let artifactFile = dumpFile;
+      let encryption: ManifestEncryption | undefined;
+      if (recipients) {
+        // The plaintext dump is removed as soon as it is encrypted, before any upload.
+        await chmod(dumpFile, 0o600);
+        artifactFile = join(dir, "database.dump.age");
+        await encryptFile(dumpFile, artifactFile, recipients);
+        await rm(dumpFile, { force: true });
+        encryption = {
+          format: "age-v1",
+          recipientCount: recipients.length,
+          recipientFingerprints: recipients.map(recipientFingerprint),
+        };
+      }
+      // Size and hash describe the stored object: the ciphertext when encrypted.
+      const { size } = await stat(artifactFile);
+      const sha256 = await sha256File(artifactFile);
 
       const reservationBytes = size + MANIFEST_RESERVE_BYTES;
       const reservedUntil = clockMs(ctx) + uploadDeadline(ctx);
@@ -514,6 +574,7 @@ export const createSnapshot = (
         format: "pg-custom",
         consistency: "transaction-snapshot",
         artifact: { key: artifactKey(ctx, id), size, sha256 },
+        ...(encryption && { encryption }),
       };
       const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
       const manifestFile = join(dir, "manifest.json");
@@ -531,7 +592,7 @@ export const createSnapshot = (
         }
       };
       await guard();
-      await ctx.storage.put(artifactKey(ctx, id), dumpFile, {
+      await ctx.storage.put(artifactKey(ctx, id), artifactFile, {
         overwrite: false,
         signal: uploadSignal(),
       });
@@ -586,25 +647,76 @@ const verifyArtifact = async (
   return file;
 };
 
-/** Verifies a committed snapshot: state commit, manifest hash, artifact size and SHA-256, archive readability. */
+/**
+ * Verifies a committed snapshot: state commit, manifest hash, artifact size and SHA-256, archive readability.
+ * An encrypted artifact is checked by its ciphertext hash only: reading it needs an identity, which
+ * verification never takes. Restore reads the archive after decryption.
+ */
 export const verifySnapshot = async (ctx: SnapshotContext, id: string): Promise<BackupManifest> => {
   const { manifest } = await loadCommitted(ctx, id);
   return withWorkDir(async (dir) => {
     const file = await verifyArtifact(ctx, manifest, dir);
-    await listPostgresArchive(file);
+    if (!manifest.encryption) await listPostgresArchive(file);
     return manifest;
   });
 };
 
-/** Restores a verified snapshot into an explicitly selected, empty database. Read-only on storage. */
+export type RestoreOptions = {
+  /**
+   * age identity file content (AGE-SECRET-KEY-1...). Required for encrypted snapshots. The caller
+   * supplies it from an operator-chosen source; the backup runner never has one.
+   */
+  identity?: string;
+};
+
+/** Maps decryption failures to snapshot errors. The identity and age's stderr never appear in them. */
+const decryptArtifact = async (
+  id: string,
+  input: string,
+  output: string,
+  identity: string,
+): Promise<void> => {
+  try {
+    await decryptFile(input, output, identity);
+  } catch (error) {
+    if (error instanceof EncryptionError && error.code === "identity-mismatch") {
+      throw new SnapshotError(
+        "identity-mismatch",
+        `The identity does not match any recipient of snapshot ${id}. Use a recipient or recovery identity for this snapshot.`,
+      );
+    }
+    if (error instanceof EncryptionError && error.code === "decrypt-failed") {
+      throw new SnapshotError("decrypt-failed", `Snapshot ${id}: ${error.message}`);
+    }
+    throw error;
+  }
+};
+
+/**
+ * Restores a verified snapshot into an explicitly selected, empty database. Read-only on storage.
+ * An encrypted snapshot is decrypted into the private work directory before the database is touched.
+ */
 export const restoreSnapshot = async (
   ctx: SnapshotContext,
   id: string,
   target: PostgresSource,
+  options: RestoreOptions = {},
 ): Promise<BackupManifest> => {
   const { manifest } = await loadCommitted(ctx, id);
+  if (manifest.encryption && !options.identity) {
+    throw new SnapshotError(
+      "identity-required",
+      `Snapshot ${id} is encrypted. Pass an identity (--identity or --identity-env) to restore it.`,
+    );
+  }
   return withWorkDir(async (dir) => {
-    const file = await verifyArtifact(ctx, manifest, dir);
+    let file = await verifyArtifact(ctx, manifest, dir);
+    if (manifest.encryption && options.identity) {
+      // verifyArtifact stored the ciphertext as database.dump, so the plaintext needs its own name.
+      const plain = join(dir, "decrypted.dump");
+      await decryptArtifact(id, file, plain, options.identity);
+      file = plain;
+    }
     await listPostgresArchive(file);
     await restorePostgres(target, file);
     return manifest;

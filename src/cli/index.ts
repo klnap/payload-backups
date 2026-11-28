@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { access, link, mkdtemp, rename, rm, stat } from "node:fs/promises";
+import { access, link, mkdtemp, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
@@ -58,6 +58,8 @@ Options:
   --namespace <ns>          Installation namespace (env: PAYLOAD_BACKUPS_NAMESPACE)
   --max-bytes <n>           Optional storage budget in decimal bytes (create, doctor)
   --confirm-target <name>   Restore only: the target database name, for scripts
+  --identity <file>         Restore only: age identity file for an encrypted snapshot
+  --identity-env <name>     Restore only: environment variable holding the age identity
   --yes, -y                 Skip the prompt. Never skips authorization or safety checks.
   --json                    Machine-readable output on stdout; errors on stderr as JSON
 
@@ -77,6 +79,8 @@ const parsed = (() => {
         namespace: { type: "string" },
         "max-bytes": { type: "string" },
         "confirm-target": { type: "string" },
+        identity: { type: "string" },
+        "identity-env": { type: "string" },
         "dry-run": { type: "boolean", default: false },
         yes: { type: "boolean", short: "y", default: false },
         force: { type: "boolean", default: false },
@@ -177,8 +181,23 @@ const download = async (
   }
 };
 
+/** The identity comes only from an operator-named file or environment variable, never from config. */
+const identityFromOptions = async (): Promise<string | undefined> => {
+  if (values.identity !== undefined && values["identity-env"] !== undefined) {
+    throw new UsageError("Pass --identity or --identity-env, not both. Nothing changed.");
+  }
+  if (values["identity-env"] !== undefined) return requireEnv(values["identity-env"]);
+  if (values.identity !== undefined) {
+    return readFile(values.identity, "utf8").catch(() => {
+      throw new UsageError("--identity file cannot be read. Nothing changed.");
+    });
+  }
+  return undefined;
+};
+
 const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
   const id = positional(1, "id");
+  const identity = await identityFromOptions();
   if (!values.yes && !isInteractive()) {
     throw new UsageError(
       "Restore needs confirmation: run in a terminal, or pass --yes and --confirm-target <database> in scripts. Nothing changed.",
@@ -193,6 +212,11 @@ const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
     throw new UsageError(`--confirm-target does not match the target database. Nothing changed.`);
   }
   const manifest = await verifySnapshot(ctx, id);
+  if (manifest.encryption && identity === undefined) {
+    throw new UsageError(
+      `Snapshot ${id} is encrypted. Pass --identity <file> or --identity-env <name>. Nothing changed.`,
+    );
+  }
   const empty = await isEmptyPostgresDatabase(target);
   const targetName = redactedTarget(targetUrl);
   if (!empty) {
@@ -221,7 +245,7 @@ const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
       question: `Type the target database name "${database}" to restore into it: `,
     });
   }
-  await restoreSnapshot(ctx, id, target);
+  await restoreSnapshot(ctx, id, target, { identity });
   emit({ restored: id, target: targetName }, `Restored ${id} into ${targetName}.`);
   return 0;
 };
