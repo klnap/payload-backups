@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Forbidden, type Payload, type PayloadRequest } from "payload";
+import { LeaseError } from "../core/coordination.js";
 import { type BackupManifest, sha256File } from "../core/manifest.js";
 import { postgresSourceFromPayloadAdapter, redactedTarget } from "../adapters/database/postgres.js";
 import {
@@ -161,6 +162,12 @@ export const runBackup = async (
       resolveDatabaseSource(payload, options.database),
     );
   } catch (error) {
+    // A busy lease means no dump ran: another operation holds the namespace. Release the claim so a later
+    // delivery can run the occurrence. Do not record a failure for it.
+    if (error instanceof LeaseError && error.code === "busy") {
+      await options.storage.delete(keys.claim).catch(() => undefined);
+      throw error;
+    }
     // Record the failure so a re-run cannot report a false success. The marker is best effort: if it
     // cannot be written, the claim without a done marker still blocks success after the run window.
     await createMarker(

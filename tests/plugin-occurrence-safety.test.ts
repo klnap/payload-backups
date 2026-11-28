@@ -68,3 +68,49 @@ describe("occurrence runs fail visibly and unsafe storage is refused before any 
     expect(writes).toEqual([]);
   });
 });
+
+describe("a busy namespace does not poison the occurrence", () => {
+  test("runBackup while another operation holds the lease releases its claim and records no failure", async () => {
+    const { acquireLease, releaseLease } = await import("../src/core/coordination.js");
+    const dir = await mkdtemp(join(tmpdir(), "pb-busy-"));
+    try {
+      const storage = createFilesystemStorage(join(dir, "busy"));
+      const namespace = "busy/prod";
+      const holder = await acquireLease({ storage, namespace }, "manual-prune", 60_000);
+      const payload = {
+        db: { poolOptions: { connectionString: "postgres://u:p@127.0.0.1:1/none" } },
+      } as never;
+      const options = {
+        storage,
+        namespace,
+        database: undefined,
+        occurrenceKey: "schedule:2026-12-01T02:00:00.000Z",
+      } as never;
+
+      const busy = await runBackup(payload, options).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect((busy as { code?: string }).code).toBe("busy");
+      const keys = [
+        ...(await import("node:crypto"))
+          .createHash("sha256")
+          .update("schedule:2026-12-01T02:00:00.000Z")
+          .digest("hex"),
+      ];
+      const digest = keys[0]!;
+      expect(await storage.stat(`${namespace}/occurrences/${digest}`)).toBeNull();
+      expect(await storage.stat(`${namespace}/occurrences/${digest}.failed`)).toBeNull();
+
+      await releaseLease({ storage, namespace }, holder);
+      // Once the lease is free the occurrence can run again: the failure is not replayed.
+      const retry = await runBackup(payload, options).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(String((retry as Error).message)).not.toMatch(/earlier run of this occurrence failed/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
