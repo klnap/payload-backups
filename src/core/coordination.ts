@@ -57,7 +57,17 @@ export type LeaseRecord = {
 
 /** A snapshot's state. Committed snapshots that are fully deleted have no entry at all. */
 export type SnapshotState =
-  | { status: "reserved"; createdAt: number; bytes: number; reservedUntil: number; pinned: boolean }
+  | {
+      status: "reserved";
+      createdAt: number;
+      /** Size charged until resolved, whether or not the artifact has landed. */
+      bytes: number;
+      /** Upload deadline. Expiry does not release `bytes`: only a resolution does. */
+      reservedUntil: number;
+      pinned: boolean;
+      /** Manifest text, so a recovering holder can finish the snapshot. Absent: a landed artifact stays charged. */
+      manifest?: string;
+    }
   | {
       status: "committed";
       createdAt: number;
@@ -79,7 +89,7 @@ export type NamespaceState = {
 
 /** A change applied under the lease. The lease check always runs before the change. */
 export type StateChange =
-  | { type: "reserve"; snapshotId: string; bytes: number; reservedUntil: number }
+  | { type: "reserve"; snapshotId: string; bytes: number; reservedUntil: number; manifest?: string }
   | { type: "commit"; snapshotId: string; manifestSha256: string; bytes: number }
   | { type: "abort"; snapshotId: string }
   | { type: "delete"; snapshotId: string }
@@ -311,6 +321,7 @@ const applyChange = (
         bytes: change.bytes,
         reservedUntil: change.reservedUntil,
         pinned: false,
+        manifest: change.manifest,
       };
       break;
     case "commit":

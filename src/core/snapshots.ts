@@ -21,9 +21,9 @@ import {
   LeaseError,
   type NamespaceState,
   readState,
+  type SnapshotState,
   type StateChange,
   type StateGuard,
-  SKEW_MARGIN_MS,
   withLease,
 } from "./coordination.js";
 import { type BackupManifest, parseManifest, sha256File, sha256Text } from "./manifest.js";
@@ -198,14 +198,13 @@ const physicalUsage = async (ctx: SnapshotContext): Promise<Physical> => {
 };
 
 /**
- * Bytes charged for unresolved reservations: the larger of the reserved size and what has landed.
- * Counted until the same instant at which cleanup may abort the reservation. A late write that lands
- * after that margin is uncharged until it lands; the storage contract forbids landing after the signal.
+ * Bytes charged for unresolved reservations: the reserved size less what has landed. A reservation is charged
+ * until it is resolved, not until its deadline: an abandoned upload may still land after the deadline.
  */
-const reservedCharge = (state: NamespaceState, physical: Physical, now: number): number => {
+const reservedCharge = (state: NamespaceState, physical: Physical): number => {
   let bytes = 0;
   for (const [id, entry] of Object.entries(state.snapshots)) {
-    if (entry.status !== "reserved" || now >= entry.reservedUntil + SKEW_MARGIN_MS) continue;
+    if (entry.status !== "reserved") continue;
     bytes += Math.max(0, entry.bytes - (physical.bySnapshot.get(id) ?? 0));
   }
   return bytes;
@@ -222,7 +221,7 @@ export const admitReservation =
     const budget = ctx.maxBytes;
     if (budget === undefined) return;
     const physical = await physicalUsage(ctx);
-    const used = physical.total + reservedCharge(state, physical, clockMs(ctx));
+    const used = physical.total + reservedCharge(state, physical);
     if (used + bytes > budget) {
       throw new SnapshotError(
         "capacity-exceeded",
@@ -233,13 +232,13 @@ export const admitReservation =
 
 /**
  * One physical listing plus one state read. `completed` requires a committed state entry. Unresolved
- * reservations count toward `totalBytes` until their deadline passes.
+ * reservations count toward `totalBytes` until they are resolved.
  */
 export const listSnapshots = async (ctx: SnapshotContext): Promise<NamespaceListing> => {
   assertNamespace(ctx.namespace);
   const { state } = await readState(ctx.storage, ctx.namespace);
   const physical = await physicalUsage(ctx);
-  const reservedBytes = reservedCharge(state, physical, clockMs(ctx));
+  const reservedBytes = reservedCharge(state, physical);
 
   const completed: SnapshotRecord[] = [];
   for (const [id, entry] of Object.entries(state.snapshots)) {
@@ -375,6 +374,7 @@ const resumeDeletes = async (
 };
 
 const pruneLocked = async (ctx: SnapshotContext, lease: Lease): Promise<string[]> => {
+  await resolveReservations(ctx, lease, (await readState(ctx.storage, ctx.namespace)).state);
   const plan = await planPrune(ctx);
   await resumeDeletes(ctx, lease, (await readState(ctx.storage, ctx.namespace)).state);
   for (const record of plan.delete) {
@@ -388,26 +388,119 @@ export const pruneSnapshots = (ctx: SnapshotContext): Promise<string[]> =>
   withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) => pruneLocked(ctx, lease));
 
 /**
- * Releases abandoned reservations whose upload window has closed, then deletes orphaned physical
- * objects older than the grace period. Newer objects may belong to a holder that is still uploading.
+ * Fences the artifact key of an unresolved reservation whose artifact is absent. The conditional create
+ * commits before any later artifact write, and a later write to the key fails with "exists". Returns false
+ * when an artifact landed at the key first.
+ */
+const fenceArtifact = (ctx: SnapshotContext, id: string): Promise<boolean> =>
+  withWorkDir(async (dir) => {
+    const file = join(dir, "fence");
+    await writeFile(file, "");
+    try {
+      await ctx.storage.put(artifactKey(ctx, id), file, { overwrite: false });
+      return true;
+    } catch (error) {
+      if (error instanceof BackupStorageError && error.code === "exists") return false;
+      throw error;
+    }
+  });
+
+/**
+ * Resolves one unresolved reservation under the lease. An earlier holder's request may still land, so a
+ * reservation is resolved only by a definitive outcome:
+ * - the artifact key is fenced, or already holds a zero-byte fence: abort the reservation;
+ * - the artifact landed: it is verified against the stored manifest, the manifest is written, and the
+ *   commit is recorded. A mismatch throws, and the reservation stays charged.
+ */
+const resolveReservation = async (
+  ctx: SnapshotContext,
+  lease: Lease,
+  id: string,
+  entry: Extract<SnapshotState, { status: "reserved" }>,
+): Promise<void> => {
+  const key = artifactKey(ctx, id);
+  const first = await ctx.storage.stat(key);
+  if ((first === null && (await fenceArtifact(ctx, id))) || first?.size === 0) {
+    await lease.record({ type: "abort", snapshotId: id });
+    return;
+  }
+  const landed = first ?? (await ctx.storage.stat(key));
+  const manifestText = entry.manifest;
+  if (manifestText === undefined) {
+    throw new SnapshotError(
+      "artifact-mismatch",
+      `Snapshot ${id} has no manifest to verify its artifact.`,
+    );
+  }
+  const manifest = parseManifest(manifestText);
+  if (landed?.size !== manifest.artifact.size) {
+    throw new SnapshotError(
+      "artifact-mismatch",
+      `Snapshot ${id} artifact does not match its reservation.`,
+    );
+  }
+  await withWorkDir(async (dir) => {
+    const file = join(dir, "database.dump");
+    await readObject(ctx, id, key, file);
+    if ((await sha256File(file)) !== manifest.artifact.sha256) {
+      throw new SnapshotError(
+        "artifact-mismatch",
+        `Snapshot ${id} artifact does not match its reservation.`,
+      );
+    }
+  });
+  await withWorkDir(async (dir) => {
+    const file = join(dir, "manifest.json");
+    await writeFile(file, manifestText);
+    try {
+      await ctx.storage.put(manifestKey(ctx, id), file, { overwrite: false });
+    } catch (error) {
+      if (!(error instanceof BackupStorageError && error.code === "exists")) throw error;
+      // A manifest from an earlier attempt is accepted only when it is byte-identical.
+      await loadManifest(ctx, id, sha256Text(manifestText));
+    }
+  });
+  await lease.record({
+    type: "commit",
+    snapshotId: id,
+    manifestSha256: sha256Text(manifestText),
+    bytes: manifest.artifact.size,
+  });
+};
+
+/**
+ * Resolves every unresolved reservation. One that cannot be verified stays charged and is skipped, so the
+ * namespace keeps working and its bytes stay counted until an operator clears it.
+ */
+const resolveReservations = async (
+  ctx: SnapshotContext,
+  lease: Lease,
+  state: NamespaceState,
+): Promise<void> => {
+  for (const [id, entry] of Object.entries(state.snapshots)) {
+    if (entry.status !== "reserved") continue;
+    await resolveReservation(ctx, lease, id, entry).catch((error: unknown) => {
+      if (!(error instanceof SnapshotError)) throw error;
+    });
+  }
+};
+
+/**
+ * Resolves unresolved reservations, finishes interrupted deletes, then deletes orphaned physical objects
+ * older than the grace period. Objects with a state entry are never removed here. A zero-byte artifact key
+ * is a fence and is kept: removing it would let a late artifact write land.
  */
 export const cleanupIncomplete = (ctx: SnapshotContext): Promise<string[]> =>
   withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), async (lease) => {
+    await resolveReservations(ctx, lease, (await readState(ctx.storage, ctx.namespace)).state);
     const { state } = await readState(ctx.storage, ctx.namespace);
-    const now = clockMs(ctx);
-    for (const [id, entry] of Object.entries(state.snapshots)) {
-      if (entry.status === "reserved" && now >= entry.reservedUntil + SKEW_MARGIN_MS) {
-        await lease.record({ type: "abort", snapshotId: id });
-      }
-    }
     await resumeDeletes(ctx, lease, state);
     const listing = await listSnapshots(ctx);
+    const now = clockMs(ctx);
     const removed: string[] = [];
-    for (const { id } of listing.incomplete) {
-      const entry = state.snapshots[id];
-      if (now - (entry?.createdAt ?? idCreatedAt(id)) < INCOMPLETE_GRACE_MS) continue;
-      // Never delete bytes that a holder may still be uploading under an open reservation.
-      if (entry?.status === "reserved" && now < entry.reservedUntil + SKEW_MARGIN_MS) continue;
+    for (const { id, storedBytes } of listing.incomplete) {
+      if (storedBytes === 0 || state.snapshots[id] !== undefined) continue;
+      if (now - idCreatedAt(id) < INCOMPLETE_GRACE_MS) continue;
       await removeObjects(ctx, id);
       removed.push(id);
     }
@@ -458,12 +551,28 @@ export const reserveAfterCommit = async (
   };
 };
 
+/** A snapshot whose dump and manifest exist locally. Its reservation, uploads and commit use the same values. */
+export type SnapshotDraft = {
+  id: string;
+  dumpFile: string;
+  manifestText: string;
+  reservedUntil: number;
+};
+
 /** Reserves capacity atomically with the admission check. On refusal, retention runs once and retries. */
-const reserveCapacity = async (
+export const reserveSnapshot = async (
   ctx: SnapshotContext,
   lease: Lease,
-  change: Extract<StateChange, { type: "reserve" }>,
+  draft: SnapshotDraft,
 ): Promise<void> => {
+  const { size } = await stat(draft.dumpFile);
+  const change: Extract<StateChange, { type: "reserve" }> = {
+    type: "reserve",
+    snapshotId: draft.id,
+    bytes: size + MANIFEST_RESERVE_BYTES,
+    reservedUntil: draft.reservedUntil,
+    manifest: draft.manifestText,
+  };
   try {
     await lease.record(change, admitReservation(ctx, change.bytes));
   } catch (error) {
@@ -473,12 +582,62 @@ const reserveCapacity = async (
   }
 };
 
+/** Refuses an upload that starts after the window closed or after the lease was lost. */
+const assertWindow = async (ctx: SnapshotContext, lease: Lease, draft: SnapshotDraft) => {
+  await lease.assertHeld();
+  if (clockMs(ctx) >= draft.reservedUntil) {
+    throw new LeaseError("lost", `Upload window for ${draft.id} closed before the next write.`);
+  }
+};
+
+/** Uploads abort at the window's end or the lease expiry, so a late transfer is abandoned by the client. */
+const windowSignal = (ctx: SnapshotContext, lease: Lease, draft: SnapshotDraft) =>
+  AbortSignal.timeout(Math.max(0, Math.min(draft.reservedUntil, lease.expiresAt) - clockMs(ctx)));
+
+/** Uploads the artifact. A failure may still land later: the reservation stays unresolved until fenced. */
+export const uploadArtifact = async (
+  ctx: SnapshotContext,
+  lease: Lease,
+  draft: SnapshotDraft,
+): Promise<void> => {
+  await assertWindow(ctx, lease, draft);
+  await ctx.storage.put(artifactKey(ctx, draft.id), draft.dumpFile, {
+    overwrite: false,
+    signal: windowSignal(ctx, lease, draft),
+  });
+};
+
+/** Uploads the manifest after the artifact. */
+export const uploadManifest = (
+  ctx: SnapshotContext,
+  lease: Lease,
+  draft: SnapshotDraft,
+): Promise<void> =>
+  withWorkDir(async (dir) => {
+    await assertWindow(ctx, lease, draft);
+    const file = join(dir, "manifest.json");
+    await writeFile(file, draft.manifestText);
+    await ctx.storage.put(manifestKey(ctx, draft.id), file, {
+      overwrite: false,
+      signal: windowSignal(ctx, lease, draft),
+    });
+  });
+
+/** Records the commit. Publication is the committed state alone. */
+export const commitSnapshot = (lease: Lease, draft: SnapshotDraft): Promise<void> =>
+  lease.record({
+    type: "commit",
+    snapshotId: draft.id,
+    manifestSha256: sha256Text(draft.manifestText),
+    bytes: parseManifest(draft.manifestText).artifact.size,
+  });
+
 /**
  * Creates one snapshot under the namespace lease.
  *
- * Order: dump, reservation with admission, guarded uploads, commit, retention, reserve.
- * Publication is the committed state alone. Uploads happen before it, so a holder that loses
- * its lease during upload leaves only orphaned bytes, which stay reserved until the upload window closes.
+ * Order: dump, reservation with admission, artifact, manifest, commit, retention, reserve.
+ * Publication is the committed state alone. Uploads happen before it, so a holder that loses its lease
+ * during upload leaves an unresolved reservation, which stays charged until a later holder resolves it.
  */
 export const createSnapshot = (
   ctx: SnapshotContext,
@@ -493,16 +652,6 @@ export const createSnapshot = (
       await lease.assertHeld();
       const { size } = await stat(dumpFile);
       const sha256 = await sha256File(dumpFile);
-
-      const reservationBytes = size + MANIFEST_RESERVE_BYTES;
-      const reservedUntil = clockMs(ctx) + uploadDeadline(ctx);
-      await reserveCapacity(ctx, lease, {
-        type: "reserve",
-        snapshotId: id,
-        bytes: reservationBytes,
-        reservedUntil,
-      });
-
       const manifest: BackupManifest = {
         formatVersion: 1,
         snapshotId: id,
@@ -515,38 +664,16 @@ export const createSnapshot = (
         consistency: "transaction-snapshot",
         artifact: { key: artifactKey(ctx, id), size, sha256 },
       };
-      const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
-      const manifestFile = join(dir, "manifest.json");
-      await writeFile(manifestFile, manifestText);
-
-      // Uploads abort at the window's end, so a late transfer cannot land after reservedUntil.
-      // Uploads stop at the reservation deadline and at the lease expiry, whichever comes first.
-      const uploadSignal = () =>
-        AbortSignal.timeout(Math.max(0, Math.min(reservedUntil, lease.expiresAt) - clockMs(ctx)));
-      // A holder never starts an upload after its window closes, nor after losing the lease.
-      const guard = async () => {
-        await lease.assertHeld();
-        if (clockMs(ctx) >= reservedUntil) {
-          throw new LeaseError("lost", `Upload window for ${id} closed before the next write.`);
-        }
+      const draft: SnapshotDraft = {
+        id,
+        dumpFile,
+        manifestText: `${JSON.stringify(manifest, null, 2)}\n`,
+        reservedUntil: clockMs(ctx) + uploadDeadline(ctx),
       };
-      await guard();
-      await ctx.storage.put(artifactKey(ctx, id), dumpFile, {
-        overwrite: false,
-        signal: uploadSignal(),
-      });
-      await guard();
-      await ctx.storage.put(manifestKey(ctx, id), manifestFile, {
-        overwrite: false,
-        signal: uploadSignal(),
-      });
-
-      await lease.record({
-        type: "commit",
-        snapshotId: id,
-        manifestSha256: sha256Text(manifestText),
-        bytes: size,
-      });
+      await reserveSnapshot(ctx, lease, draft);
+      await uploadArtifact(ctx, lease, draft);
+      await uploadManifest(ctx, lease, draft);
+      await commitSnapshot(lease, draft);
       await pruneLocked(ctx, lease);
       await reserveAfterCommit(ctx, lease);
       return manifest;

@@ -295,7 +295,7 @@ describe("coordination state", () => {
     expect((error as LeaseError).code).toBe("unknown");
   });
 
-  test("a holder that crashes after uploading artifacts leaves nothing advertised; cleanup removes the orphan after the grace period", async () => {
+  test("a holder that crashes after uploading artifacts keeps its landed bytes charged until an operator clears them", async () => {
     const storage = createFilesystemStorage(join(dir, "crash"));
     const ns = "crash/prod";
     const clock = clockAt(T0);
@@ -312,18 +312,18 @@ describe("coordination state", () => {
       reservedUntil: T0 + 60_000,
     });
     await storage.put(`${ns}/snapshots/${id}/database.dump`, artifact, { overwrite: false });
-    // The holder stops here: no commit, no release.
+    // The holder stops here: no commit, no release, and no manifest to verify the artifact against.
 
     clock.advance(60_000 + SKEW_MARGIN_MS);
     const during = await listSnapshots(ctx);
     expect(during.completed).toEqual([]);
-    expect(during.totalBytes).toBe(100); // reservation expired: only the landed bytes remain
-    expect(await cleanupIncomplete(ctx)).toEqual([]); // inside the grace period
-    expect((await readState(storage, ns)).state.snapshots[id]).toBeUndefined();
+    expect(during.totalBytes).toBe(100);
+    expect(await cleanupIncomplete(ctx)).toEqual([]);
+    expect((await readState(storage, ns)).state.snapshots[id]?.status).toBe("reserved");
 
     clock.advance(DAY);
-    expect(await cleanupIncomplete(ctx)).toEqual([id]);
-    expect((await listSnapshots(ctx)).totalBytes).toBe(0);
+    expect(await cleanupIncomplete(ctx)).toEqual([]);
+    expect((await listSnapshots(ctx)).totalBytes).toBe(100);
   });
 
   test("after 50 writes the state is one object that is never deleted, and reads return the latest", async () => {

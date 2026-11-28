@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
   acquireLease,
@@ -10,6 +12,7 @@ import {
   releaseLease,
   SKEW_MARGIN_MS,
 } from "../src/core/coordination.js";
+import { admitReservation, cleanupIncomplete, listSnapshots } from "../src/core/snapshots.js";
 import { type BackupStorageAdapter, BackupStorageError } from "../src/core/storage.js";
 
 /**
@@ -536,6 +539,233 @@ describe("R2 model: coordination protocol against documented conditional-write s
         outcome as PromiseSettledResult<unknown>,
         head.snapshots.s9?.status === "reserved",
       );
+    });
+  });
+});
+
+/** A reservation's artifact key and bytes, as createSnapshot would reserve them. */
+const LATE_ID = "2026-11-28T00-00-00Z_0000000a";
+const LATE_KEY = `${NS}/snapshots/${LATE_ID}/database.dump`;
+const LATE_BODY = `artifact-${"z".repeat(1000)}`;
+const LATE_RESERVE = Buffer.byteLength(LATE_BODY) + 64 * 1024;
+const LATE_LANDING_MS = 5_000;
+
+/**
+ * Starts a reservation, then an artifact upload that the client abandons but the model still lands after
+ * `LATE_LANDING_MS`. Returns the lease, the context, and the upload promise that settles at abandonment.
+ */
+const reserveWithAbandonedUpload = async (m: R2Model, dir: string) => {
+  const ctx = { ...ctxOf(m), maxBytes: LATE_RESERVE };
+  const lease = await acquireQuiet(m, "A");
+  await quietly(
+    m,
+    lease.record(
+      {
+        type: "reserve",
+        snapshotId: LATE_ID,
+        bytes: LATE_RESERVE,
+        reservedUntil: m.clockMs.value + TTL,
+      },
+      admitReservation(ctx, LATE_RESERVE),
+    ),
+  );
+  const file = join(dir, "artifact.dump");
+  await writeFile(file, LATE_BODY);
+  m.forced = { mode: "abandon", commitDelay: LATE_LANDING_MS, respondDelay: 1 };
+  const upload = m
+    .track(m.adapter().put(LATE_KEY, file, { overwrite: false }))
+    .catch((e: unknown) => e);
+  return { ctx, lease, upload };
+};
+
+describe("R2 model: late artifact upload and the budget", () => {
+  test("late artifact lands after its reservation expired: the bytes stay counted and the budget refuses more", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "r2-late-"));
+    try {
+      await explore("late artifact landed after expiry", SEEDS, async (m) => {
+        const { ctx, upload } = await reserveWithAbandonedUpload(m, dir);
+        await run(m, [upload]);
+        expect(m.objects.get(LATE_KEY)?.body).toBe(LATE_BODY);
+
+        m.clockMs.value += TTL + SKEW_MARGIN_MS + 1;
+        const listing = await quietly(m, listSnapshots(ctx));
+        expect(listing.totalBytes).toBe(LATE_RESERVE);
+        expect(listing.completed).toEqual([]);
+
+        // A new holder cannot admit any bytes into a budget that the landed artifact already fills.
+        const next = await acquireQuiet(m, "B");
+        const refused = await quietly(
+          m,
+          next.record(
+            {
+              type: "reserve",
+              snapshotId: "2026-11-28T00-00-00Z_0000000b",
+              bytes: 1,
+              reservedUntil: 0,
+            },
+            admitReservation(ctx, 1),
+          ),
+        ).catch((error: unknown) => error);
+        expect(refused).toMatchObject({ code: "capacity-exceeded" });
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("late artifact in flight when cleanup runs: an abort happens only after a fence, and a late artifact is never published", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "r2-late-"));
+    const outcomes = { fenced: 0, landed: 0 };
+    try {
+      await explore("late artifact fenced or landed", SEEDS, async (m) => {
+        const { ctx, upload } = await reserveWithAbandonedUpload(m, dir);
+        // Heartbeat: keeps virtual time moving while cleanup does client I/O, so the late commit cannot be
+        // processed before cleanup's fence. Stops when cleanup returns.
+        let running = true;
+        const beat = (): void => {
+          if (running) m.later(1, beat);
+        };
+        m.later(1, beat);
+        let cleanupError: unknown;
+        await run(m, [
+          (async () => {
+            await upload;
+            m.clockMs.value += TTL + SKEW_MARGIN_MS + 1;
+            m.quiet = true;
+            try {
+              await cleanupIncomplete(ctx);
+            } catch (error) {
+              cleanupError = error;
+            } finally {
+              m.quiet = false;
+              running = false;
+            }
+          })(),
+        ]);
+        expect(cleanupError).toBeUndefined();
+        const head = await headOf(m);
+        const listing = await quietly(m, listSnapshots(ctx));
+        if (head.snapshots[LATE_ID] === undefined) {
+          // Aborted: the key holds only a zero-byte fence, and the late artifact never committed.
+          outcomes.fenced++;
+          expect(m.objects.get(LATE_KEY)?.body ?? "").toBe("");
+          expect(m.commits.includes(LATE_BODY)).toBe(false);
+          expect(listing.totalBytes).toBe(0);
+        } else {
+          // Not aborted: the artifact landed first, so its bytes stay charged.
+          outcomes.landed++;
+          expect(head.snapshots[LATE_ID]?.status).toBe("reserved");
+          expect(m.objects.get(LATE_KEY)?.body).toBe(LATE_BODY);
+          expect(listing.totalBytes).toBe(LATE_RESERVE);
+        }
+      });
+      console.log(`[r2-model] fence outcomes: ${JSON.stringify(outcomes)}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("R2 model: ambiguous write and the 16-entry history", () => {
+  const noop = (): void => undefined;
+  /**
+   * One write whose client error arrives only after `changes` more records by another holder. Its acquisition is one more change. The request
+   * was sent, so it may still commit; its outcome must come from the history, never from absence.
+   */
+  const ambiguousAfter = (changes: number) => async (m: R2Model) => {
+    const base = m.adapter();
+    let armed = false;
+    let gated = false;
+    let issue: () => void = () => undefined;
+    const issued = new Promise<void>((resolve) => {
+      issue = resolve;
+    });
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const gatedAdapter: BackupStorageAdapter = {
+      ...base,
+      put: (key, file, options) => {
+        if (!armed || gated) return base.put(key, file, options);
+        gated = true;
+        issue();
+        const attempt = base.put(key, file, options).catch(() => undefined);
+        return attempt
+          .then(() => gate)
+          .then(() => {
+            throw new Error("client connection dropped");
+          });
+      },
+    };
+    const lease = await quietly(
+      m,
+      acquireLease(
+        { storage: gatedAdapter, namespace: NS, now: () => new Date(m.clockMs.value) },
+        "A",
+        TTL,
+      ),
+    );
+    armed = true;
+    // The ambiguous write commits at 3000 ms, after the other holder's changes; the other holder runs fault-free.
+    m.forced = { mode: "ok", commitDelay: 3000, respondDelay: 3001 };
+    m.quiet = true;
+    const pending = lease.record({ type: "reserve", snapshotId: "o1", bytes: 1, reservedUntil: 1 });
+    // Heartbeat, as in the fence test: the other holder's changes finish before the write's own commit (3000 ms).
+    let running = true;
+    const beat = (): void => {
+      if (running) m.later(1, beat);
+    };
+    m.later(1, beat);
+    let holderError: unknown;
+    const holderB = (async () => {
+      try {
+        await Promise.race([issued, pending.then(noop, noop)]);
+        m.clockMs.value += TTL + SKEW_MARGIN_MS;
+        const next = await acquireLease(ctxOf(m), "B", TTL);
+        for (let i = 0; i < changes; i++) {
+          await next.record({ type: "reserve", snapshotId: `h${i}`, bytes: 1, reservedUntil: 1 });
+        }
+      } catch (error) {
+        holderError = error;
+      } finally {
+        running = false;
+        release();
+      }
+    })();
+    const [outcome] = await run(m, [pending, holderB]);
+    expect(String(holderError)).toBe("undefined");
+    const head = await headOf(m);
+    return {
+      outcome: outcome as PromiseSettledResult<unknown>,
+      applied: head.snapshots.o1 !== undefined,
+    };
+  };
+
+  test("the base within the 16-entry history resolves from the history: applied or not applied", async () => {
+    const counts = { applied: 0, notApplied: 0 };
+    await explore("history within window", SEEDS, async (m) => {
+      const { outcome, applied } = await ambiguousAfter(15)(m);
+      const result =
+        outcome.status === "fulfilled"
+          ? "success"
+          : ((outcome as PromiseRejectedResult).reason as LeaseError).code;
+      expect(result).toBe(applied ? "success" : "lost");
+      if (applied) {
+        counts.applied++;
+      } else {
+        counts.notApplied++;
+        expect((outcome as PromiseRejectedResult).reason).toMatchObject({ code: "lost" });
+      }
+    });
+    console.log(`[r2-model] history within window outcomes: ${JSON.stringify(counts)}`);
+  });
+
+  test("the base past the 16-entry history resolves to unknown, never to not applied", async () => {
+    await explore("history overflow", SEEDS, async (m) => {
+      const { outcome } = await ambiguousAfter(16)(m);
+      expect(outcome.status).toBe("rejected");
+      expect((outcome as PromiseRejectedResult).reason).toMatchObject({ code: "unknown" });
     });
   });
 });

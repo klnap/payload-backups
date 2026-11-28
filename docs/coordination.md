@@ -1,8 +1,9 @@
 # Coordination protocol
 
 Status: R2 is **not** declared coordination-safe. The protocol is proven against a model of the documented
-R2 semantics (`tests/r2-protocol.test.ts`). Requirement 5 (artifact budget and multipart cleanup) is open. See
-[Open items](#open-items).
+R2 semantics (`tests/r2-protocol.test.ts`, `tests/r2-recovery.test.ts`). The single-object artifact budget and
+recovery are implemented. Multipart uploads are not, so the R2 adapter stays fail-closed. See
+[Open items](#open-items) and [R2](r2.md).
 
 ## Protocol
 
@@ -18,6 +19,30 @@ R2 semantics (`tests/r2-protocol.test.ts`). Requirement 5 (artifact budget and m
 6. A holder checks its lease (epoch and token) against the object it is about to replace. A superseded holder's write
    fails its ETag condition or is refused on that check. Fencing does not depend on any clock.
 7. Reads are one GET of the object. Its size follows live snapshots and open reservations, not history.
+
+## Artifact reservations
+
+A reservation records the snapshot's bytes and its manifest text in the authoritative state. The bytes stay charged
+until the reservation is resolved, not until its upload deadline: an abandoned upload may still land after the
+deadline. Only two resolutions exist:
+
+- **Absent, proven by a fence.** A zero-byte conditional create (`overwrite: false`) at the artifact key. R2 evaluates
+  the create at commit, and a later write to the same key fails with `412`. The reservation is then aborted. The
+  fence stays forever; deleting it would reopen the key for a late write.
+- **Landed.** The artifact is read back and its size and SHA-256 are checked against the stored manifest. The manifest
+  is written (or its identical copy is found) and the commit is recorded. A landed artifact that does not verify stays
+  charged until an operator clears it.
+
+Capacity counts each unresolved reservation at its full size, less what has landed. The budget invariant is
+`physical bytes + unresolved reservation charge <= budget`, checked at admission.
+
+Recovery needs no in-process state. A new holder, under the lease, resolves every unresolved reservation first, then
+finishes interrupted deletes, then removes orphans older than the grace period. Orphan removal never touches an object
+with a state entry, nor a zero-byte artifact key (a fence).
+
+Multipart is not implemented. A multipart upload has no fence of its own: a conditional `CompleteMultipartUpload`
+could land after an abort that was sent before it. Until multipart is tracked by `UploadId`, large snapshots keep the
+R2 adapter fail-closed.
 
 ## Mechanism comparison
 
@@ -53,15 +78,19 @@ Error codes added: `changed` (condition refused), `busy` (filesystem lock held).
 
 ## Invariants and where they are tested
 
-| Invariant                                                                      | Test                                                                                                                                         |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| (a) Publication only from the authoritative object                             | `tests/r2-protocol.test.ts` outcome agreement: a reported success is in the commit log, a reported `lost` is not.                            |
-| (c) Fencing: a superseded holder cannot change state                           | `tests/r2-protocol.test.ts` "late write after lease takeover", "clock adjusted", "resurrection": `expectFenced` checks the commit log order. |
-| Outcome never a raw storage error                                              | Same file; a raw error fails the scenario.                                                                                                   |
-| Filesystem CAS semantics, lock, abort                                          | `tests/coordination-storage.test.ts`                                                                                                         |
-| R2 `If-Match` mapping, no SDK or adapter retry on CAS                          | `tests/r2-conditional.test.ts`                                                                                                               |
-| (b) Deletion never removes a committed snapshot a reader lists                 | Not separately modelled. Covered only by the existing deletion tests.                                                                        |
-| (d) Physical capacity: stored bytes plus unresolved reservations within budget | Open (see below).                                                                                                                            |
+| Invariant                                                                      | Test                                                                                                                                                                  |
+| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| (a) Publication only from the authoritative object                             | `tests/r2-protocol.test.ts` outcome agreement: a reported success is in the commit log, a reported `lost` is not.                                                     |
+| (c) Fencing: a superseded holder cannot change state                           | `tests/r2-protocol.test.ts` "late write after lease takeover", "clock adjusted", "resurrection": `expectFenced` checks the commit log order.                          |
+| Outcome never a raw storage error                                              | Same file; a raw error fails the scenario.                                                                                                                            |
+| Filesystem CAS semantics, lock, abort                                          | `tests/coordination-storage.test.ts`                                                                                                                                  |
+| R2 `If-Match` mapping, no SDK or adapter retry on CAS                          | `tests/r2-conditional.test.ts`                                                                                                                                        |
+| (b) Deletion never removes a committed snapshot a reader lists                 | `tests/r2-recovery.test.ts` "concurrent delete and cleanup": a second process's cleanup is refused while the delete holds the lease, and committed snapshots survive. |
+| (d) Physical capacity: stored bytes plus unresolved reservations within budget | `tests/r2-protocol.test.ts` "late artifact landed after expiry": the bytes stay counted and admission refuses. "fenced or landed": an abort only after a fence.       |
+| Recovery after SIGKILL at each point (a), (b), (c)                             | `tests/r2-recovery.test.ts`: a child process is killed by SIGKILL after the reservation, after the artifact, and after the commit.                                    |
+| Recovery after SIGKILL during a delete                                         | `tests/r2-recovery.test.ts`: cleanup finishes the delete and leaves other committed snapshots intact.                                                                 |
+| "Not applied" only from the history; overflow fails closed                     | `tests/r2-protocol.test.ts` "16-entry history": 15 later records resolve to `lost`; 16 resolve to `unknown`.                                                          |
+| Read-only operations work with `coordinationSafe` false                        | `tests/r2-recovery.test.ts` "read-only operations".                                                                                                                   |
 
 ## Scenarios (R2 model)
 
@@ -80,7 +109,19 @@ delays. One schedule is one seed. Counts below are from one full run.
 | ABA and version reuse (commit bodies distinct)        | 300       | 8,100  | pass   |
 | Restart after an interrupted write                    | 300       | 3,060  | pass   |
 
-Not run: ambiguous multipart completion, delayed artifact upload budget, concurrent cleanup and publication.
+| Late artifact landed after its reservation expired | 300 | 4,800 | pass |
+| Late artifact still in flight at cleanup (fence) | 300 | 18,365 | pass |
+| Ambiguous write, 15 later records (base in window) | 300 | 57,617 | pass |
+| Ambiguous write, 16 later records (base past window) | 300 | 57,359 | pass |
+
+The last four rows were added in this change. The first two budget rows fail on 903a294: the landed artifact reports
+1,009 bytes where 66,545 are charged. The fence row fails there too, because no fence exists.
+
+Process scenarios (`tests/r2-recovery.test.ts`) are deterministic, one schedule each: reservation without artifact,
+artifact without commit, commit without return, delete killed after the artifact, concurrent delete and cleanup (two
+processes), and read-only operations. Each child sends itself SIGKILL at the named point.
+
+Not run: ambiguous multipart completion.
 
 The model does not prove live R2. It implements the documented rules: conditional writes atomic against committed
 state; responses lost after commit; abandoned requests that commit later with their condition re-evaluated; reads
@@ -105,11 +146,11 @@ stays at one, and the 16-entry `recent` history is fixed in size.
 
 ## Open items
 
-- **Requirement 5, artifact budget.** A late artifact `PutObject` can commit after the client aborts. The snapshot
-  layer stops counting a reservation at `reservedUntil + SKEW_MARGIN_MS`, so a late landing can exceed the budget.
-  Fixing this needs artifact keys to be retired (fenced) before their reservation stops counting. Not implemented.
-- **Requirement 5, multipart.** The R2 adapter aborts a failed upload, but stale uploads are not aborted by a
-  cleanup. Not implemented.
+- **Multipart uploads (blocks `coordinationSafe`).** Not tracked by `UploadId`. The adapter aborts a failed upload, but
+  no cleanup lists and aborts stale uploads, and no reservation records an `UploadId`. A `CompleteMultipartUpload`
+  sent before an abort can land later, so an abort is not proof of absence. Required before R2 is declared safe.
+- **Artifact budget, landed but unverifiable.** A landed artifact whose size or SHA-256 does not match its
+  reservation stays charged until an operator clears it. No command does this yet.
 - **Live R2.** Not run. No credentials. `tests/storage-contract/r2.test.ts` must run before R2 is declared safe.
 - **Resolution depth.** An outcome is `unknown` once more than 16 changes have happened since the base. This
   fails closed.
