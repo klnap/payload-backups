@@ -48,7 +48,11 @@ export interface BackupDatabaseAdapter {
   readonly engine: DatabaseEngine;
   /** Default consistency for this adapter. A specific dump may only report the same or a weaker one. */
   readonly consistency: DatabaseConsistency;
-  dump(source: DatabaseSource, outputFile: string, options?: { signal?: AbortSignal }): Promise<DatabaseDumpResult>;
+  dump(
+    source: DatabaseSource,
+    outputFile: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<DatabaseDumpResult>;
   /** Throws if the artifact is not a readable archive of this engine and format. */
   verifyArchive(file: string): Promise<void>;
   /** Restores into an explicit target. Refuses non-empty targets. */
