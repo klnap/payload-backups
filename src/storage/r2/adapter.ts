@@ -1,0 +1,375 @@
+import { randomUUID } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, rename, stat, unlink } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
+import type { ReadableStream as WebReadableStream } from "node:stream/web";
+import { pipeline } from "node:stream/promises";
+import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
+  DeleteObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectsV2Command,
+  PutObjectCommand,
+  S3Client,
+  UploadPartCommand,
+} from "@aws-sdk/client-s3";
+import {
+  type BackupStorageAdapter,
+  BackupStorageError,
+  type BackupStorageErrorCode,
+  type StoredObjectInfo,
+  assertSafeKey,
+} from "../../core/storage.js";
+
+const MIB = 1024 * 1024;
+/** Single PutObject accepts up to 5 GiB less 5 MiB. Larger objects use multipart upload. */
+const SINGLE_PUT_LIMIT = 4 * 1024 * MIB;
+const PART_SIZE = 128 * MIB;
+/** Multipart uploads allow at most 10,000 parts. */
+const MAX_PARTS = 10_000;
+const MAX_ATTEMPTS = 3;
+const BASE_BACKOFF_MS = 200;
+const WRITE_ID = "write-id";
+
+/** The only SDK surface the adapter uses. Tests inject a fake through `client`. */
+export type R2SendClient = {
+  send(command: object, options?: { abortSignal?: AbortSignal }): Promise<unknown>;
+};
+
+export type CloudflareR2Options = {
+  accountId: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  /** Replaces the SDK client. Only `send` is used. Intended for tests. */
+  client?: R2SendClient;
+};
+
+type SdkError = { name?: string; $metadata?: { httpStatusCode?: number } };
+
+const statusOf = (error: unknown): number | undefined =>
+  (error as SdkError | undefined)?.$metadata?.httpStatusCode;
+
+const isMissing = (error: unknown) =>
+  statusOf(error) === 404 || (error as SdkError | undefined)?.name === "NotFound";
+
+/** Transient: network failure (no HTTP status), 429, or 5xx. Aborts are never transient. */
+const isTransient = (error: unknown) => {
+  if ((error as SdkError | undefined)?.name === "AbortError") {
+    return false;
+  }
+  const status = statusOf(error);
+  return status === undefined || status === 429 || status >= 500;
+};
+
+/**
+ * shortcut: core BackupStorageErrorCode lacks "ambiguous" and "locked", so the cast hides the
+ * missing union members. Upgrade: add both codes to BackupStorageErrorCode in src/core/storage.ts.
+ */
+const r2Error = (code: "ambiguous" | "locked", message: string) =>
+  new BackupStorageError(code as BackupStorageErrorCode, message);
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Cloudflare R2 over the S3 API. Writes use `If-None-Match: *` so the object is created only if
+ * the key is absent. An ambiguous write is reconciled by HEAD and the `write-id` metadata.
+ */
+export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupStorageAdapter => {
+  const sdk: R2SendClient =
+    options.client ??
+    new S3Client({
+      region: "auto",
+      endpoint: `https://${options.accountId}.r2.cloudflarestorage.com`,
+      forcePathStyle: true,
+      credentials: { accessKeyId: options.accessKeyId, secretAccessKey: options.secretAccessKey },
+      // R2 rejects some default SDK checksum headers; send checksums only when required.
+      requestChecksumCalculation: "WHEN_REQUIRED",
+      responseChecksumValidation: "WHEN_REQUIRED",
+    });
+  const Bucket = options.bucket;
+
+  const call = <T>(command: object, signal?: AbortSignal) =>
+    sdk.send(command, { abortSignal: signal }) as Promise<T>;
+
+  const withRetry = async <T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await operation();
+      } catch (error) {
+        if (attempt >= MAX_ATTEMPTS || signal?.aborted || !isTransient(error)) {
+          throw error;
+        }
+        await sleep(Math.random() * BASE_BACKOFF_MS * 2 ** attempt);
+      }
+    }
+  };
+
+  const abortUpload = (Key: string, UploadId: string) =>
+    call(new AbortMultipartUploadCommand({ Bucket, Key, UploadId })).catch(() => undefined);
+
+  /**
+   * Decides the outcome of a conditional write whose response was lost or failed. Only a HEAD
+   * showing this write's `write-id` proves success. A different `write-id` means another writer.
+   */
+  const reconcile = async (Key: string, writeId: string, size: number): Promise<void> => {
+    const head = await call<{ ContentLength?: number; Metadata?: Record<string, string> }>(
+      new HeadObjectCommand({ Bucket, Key }),
+    ).catch((error: unknown) => {
+      throw r2Error(
+        "ambiguous",
+        `Write to "${Key}" is ambiguous and HEAD failed: ${String(error)}`,
+      );
+    });
+    if (head.Metadata?.[WRITE_ID] === writeId && head.ContentLength === size) {
+      return;
+    }
+    if (head.Metadata?.[WRITE_ID] !== undefined && head.Metadata[WRITE_ID] !== writeId) {
+      throw new BackupStorageError("exists", `Storage key "${Key}" already exists.`);
+    }
+    throw r2Error(
+      "ambiguous",
+      `Write to "${Key}" is ambiguous: no object with this write id was found.`,
+    );
+  };
+
+  /** Maps a failed conditional write to its error, reconciling when the outcome is unknown. */
+  const settleConditional = async (
+    error: unknown,
+    state: { ambiguous: boolean },
+    Key: string,
+    writeId: string,
+    size: number,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    if (signal?.aborted) {
+      throw signal.reason;
+    }
+    if (state.ambiguous) {
+      return reconcile(Key, writeId, size);
+    }
+    if (statusOf(error) === 412) {
+      throw new BackupStorageError("exists", `Storage key "${Key}" already exists.`);
+    }
+    if (statusOf(error) === 409 || (error as SdkError).name === "ObjectLockedByBucketPolicy") {
+      throw r2Error("locked", `Storage key "${Key}" is protected by a bucket lock.`);
+    }
+    throw error;
+  };
+
+  const putSingle = async (
+    Key: string,
+    sourceFile: string,
+    size: number,
+    writeId: string,
+    signal?: AbortSignal,
+  ) => {
+    const state = { ambiguous: false };
+    try {
+      await withRetry(() => {
+        const Body = createReadStream(sourceFile);
+        return call(
+          new PutObjectCommand({
+            Bucket,
+            Key,
+            Body,
+            ContentLength: size,
+            Metadata: { [WRITE_ID]: writeId },
+            IfNoneMatch: "*",
+          }),
+          signal,
+        )
+          .catch((error: unknown) => {
+            if (isTransient(error)) {
+              state.ambiguous = true;
+            }
+            throw error;
+          })
+          .finally(() => Body.destroy());
+      }, signal);
+    } catch (error) {
+      await settleConditional(error, state, Key, writeId, size, signal);
+    }
+  };
+
+  const putMultipart = async (
+    Key: string,
+    sourceFile: string,
+    size: number,
+    writeId: string,
+    signal?: AbortSignal,
+  ) => {
+    const created = await withRetry(() =>
+      call<{ UploadId?: string }>(
+        new CreateMultipartUploadCommand({ Bucket, Key, Metadata: { [WRITE_ID]: writeId } }),
+        signal,
+      ),
+    );
+    const UploadId = created.UploadId;
+    if (UploadId === undefined) {
+      throw new Error(`R2 returned no upload id for "${Key}".`);
+    }
+    const partSize = Math.max(PART_SIZE, Math.ceil(size / MAX_PARTS));
+    const state = { ambiguous: false };
+    let parts: { ETag?: string; PartNumber: number }[];
+    try {
+      parts = [];
+      for (let start = 0, PartNumber = 1; start < size; start += partSize, PartNumber++) {
+        const end = Math.min(start + partSize, size) - 1;
+        const response = await withRetry(() => {
+          const Body = createReadStream(sourceFile, { start, end });
+          return call<{ ETag?: string }>(
+            new UploadPartCommand({
+              Bucket,
+              Key,
+              UploadId,
+              PartNumber,
+              Body,
+              ContentLength: end - start + 1,
+            }),
+            signal,
+          ).finally(() => Body.destroy());
+        }, signal);
+        parts.push({ ETag: response.ETag, PartNumber });
+      }
+      signal?.throwIfAborted();
+    } catch (error) {
+      await abortUpload(Key, UploadId);
+      throw signal?.aborted ? signal.reason : error;
+    }
+    try {
+      await withRetry(
+        () =>
+          call(
+            new CompleteMultipartUploadCommand({
+              Bucket,
+              Key,
+              UploadId,
+              MultipartUpload: { Parts: parts },
+              IfNoneMatch: "*",
+            }),
+            signal,
+          ).catch((error: unknown) => {
+            if (isTransient(error)) {
+              state.ambiguous = true;
+            }
+            throw error;
+          }),
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted || !state.ambiguous) {
+        await abortUpload(Key, UploadId);
+      }
+      await settleConditional(error, state, Key, writeId, size, signal);
+    }
+  };
+
+  return {
+    name: "cloudflare-r2",
+
+    async put(key, sourceFile, putOptions) {
+      assertSafeKey(key);
+      if (putOptions.overwrite !== false) {
+        throw new BackupStorageError("invalid-key", "R2 storage only supports overwrite: false.");
+      }
+      const signal = putOptions.signal;
+      signal?.throwIfAborted();
+      const { size } = await stat(sourceFile);
+      const writeId = randomUUID();
+      if (size <= SINGLE_PUT_LIMIT) {
+        await putSingle(key, sourceFile, size, writeId, signal);
+      } else {
+        await putMultipart(key, sourceFile, size, writeId, signal);
+      }
+      return { key, size };
+    },
+
+    async get(key, destinationFile, getOptions) {
+      assertSafeKey(key);
+      const signal = getOptions?.signal;
+      const response = await withRetry(
+        () =>
+          call<{ Body?: { transformToWebStream(): WebReadableStream }; ContentLength?: number }>(
+            new GetObjectCommand({ Bucket, Key: key }),
+            signal,
+          ),
+        signal,
+      ).catch((error: unknown) => {
+        if (isMissing(error)) {
+          throw new BackupStorageError("not-found", `Storage key "${key}" does not exist.`);
+        }
+        throw error;
+      });
+      if (response.Body === undefined || response.ContentLength === undefined) {
+        throw new Error(`R2 returned no body for "${key}".`);
+      }
+      await mkdir(dirname(destinationFile), { recursive: true });
+      const temp = join(dirname(destinationFile), `.tmp-${randomUUID()}`);
+      try {
+        await pipeline(
+          Readable.fromWeb(response.Body.transformToWebStream()),
+          createWriteStream(temp),
+        );
+        const written = (await stat(temp)).size;
+        if (written !== response.ContentLength) {
+          throw new Error(
+            `Downloaded ${written} bytes for "${key}", expected ${response.ContentLength}.`,
+          );
+        }
+        signal?.throwIfAborted();
+        await rename(temp, destinationFile);
+        return { key, size: written };
+      } finally {
+        await unlink(temp).catch(() => undefined);
+      }
+    },
+
+    async stat(key) {
+      assertSafeKey(key);
+      try {
+        const head = await withRetry(() =>
+          call<{ ContentLength?: number }>(new HeadObjectCommand({ Bucket, Key: key })),
+        );
+        if (head.ContentLength === undefined) {
+          throw new Error(`R2 returned no size for "${key}".`);
+        }
+        return { key, size: head.ContentLength };
+      } catch (error) {
+        if (isMissing(error)) {
+          return null;
+        }
+        throw error;
+      }
+    },
+
+    async *list(prefix) {
+      const base = prefix.replace(/\/+$/, "");
+      const Prefix = base === "" ? undefined : `${base}/`;
+      let ContinuationToken: string | undefined;
+      do {
+        const page = await withRetry(() =>
+          call<{
+            Contents?: { Key?: string; Size?: number }[];
+            NextContinuationToken?: string;
+          }>(new ListObjectsV2Command({ Bucket, Prefix, ContinuationToken })),
+        );
+        for (const item of page.Contents ?? []) {
+          if (item.Key !== undefined) {
+            yield { key: item.Key, size: item.Size ?? 0 } satisfies StoredObjectInfo;
+          }
+        }
+        ContinuationToken = page.NextContinuationToken;
+      } while (ContinuationToken !== undefined);
+    },
+
+    async delete(key) {
+      assertSafeKey(key);
+      await withRetry(() => call(new DeleteObjectCommand({ Bucket, Key: key })));
+    },
+  };
+};
