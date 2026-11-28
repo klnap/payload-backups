@@ -327,6 +327,8 @@ const applyChange = (
     case "commit":
       // Already published: a second writer must not apply the same commit again.
       if (prior?.status === "committed") return undefined;
+      // Publication requires this holder's reservation: a commit without one would publish unreserved bytes.
+      if (prior?.status !== "reserved") return undefined;
       snapshots[id] = {
         status: "committed",
         createdAt: prior?.createdAt ?? now,

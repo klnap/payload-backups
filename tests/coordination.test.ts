@@ -232,6 +232,12 @@ describe("coordination state", () => {
     const holder = await acquireLease({ ...ctx, storage: lossy }, "holder", 60_000);
     armed = true;
     await holder.record({
+      type: "reserve",
+      snapshotId: id,
+      bytes: 1,
+      reservedUntil: T0 + 3_600_000,
+    });
+    await holder.record({
       type: "commit",
       snapshotId: id,
       manifestSha256: "a".repeat(64),

@@ -287,7 +287,10 @@ const transition = async (
   throw new Error(`payload-backups: incident state contention for ${namespace}:${type}.`);
 };
 
-/** Reports that an incident is occurring now. Opens it, or reminds once a day while it stays open. */
+/**
+ * Reports that an incident is occurring now. Opens it, or reminds once a day while it stays open.
+ * Writes nothing to storage that fails the coordination gate: an unsafe adapter records no incident.
+ */
 export const reportIncident = (
   payload: Payload,
   storage: BackupStorageAdapter,
@@ -296,11 +299,13 @@ export const reportIncident = (
   detail: string,
   at: number = Date.now(),
 ): Promise<void> =>
-  serialize(namespace, () =>
-    safely(payload, namespace, type, () =>
-      transition(payload, storage, namespace, type, at, detail, true),
-    ),
-  );
+  storage.coordinationSafe !== true
+    ? Promise.resolve()
+    : serialize(namespace, () =>
+        safely(payload, namespace, type, () =>
+          transition(payload, storage, namespace, type, at, detail, true),
+        ),
+      );
 
 /** Reports that an incident has resolved. Sends one recovery email, and only if it was open. */
 export const resolveIncident = (
@@ -311,11 +316,13 @@ export const resolveIncident = (
   detail: string,
   at: number = Date.now(),
 ): Promise<void> =>
-  serialize(namespace, () =>
-    safely(payload, namespace, type, () =>
-      transition(payload, storage, namespace, type, at, detail, false),
-    ),
-  );
+  storage.coordinationSafe !== true
+    ? Promise.resolve()
+    : serialize(namespace, () =>
+        safely(payload, namespace, type, () =>
+          transition(payload, storage, namespace, type, at, detail, false),
+        ),
+      );
 
 /** Sends the backup-completed event when enabled. It is not an incident, so it is not deduplicated. */
 export const notifyBackupCompleted = (

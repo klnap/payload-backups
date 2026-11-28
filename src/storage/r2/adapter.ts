@@ -319,11 +319,15 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
         return { key, size };
       }
       const writeId = randomUUID();
-      if (size <= SINGLE_PUT_LIMIT) {
-        await putSingle(key, sourceFile, size, writeId, signal);
-      } else {
-        await putMultipart(key, sourceFile, size, writeId, signal);
+      // shortcut: multipart uploads are untracked by UploadId, so an aborted or killed upload can leave
+      // uncounted parts. Refuse until UploadId tracking exists (docs/coordination.md, open items).
+      if (size > SINGLE_PUT_LIMIT) {
+        throw r2Error(
+          "invalid-key",
+          `Object "${key}" exceeds a single PutObject; multipart is not supported.`,
+        );
       }
+      await putSingle(key, sourceFile, size, writeId, signal);
       return { key, size };
     },
 

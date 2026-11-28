@@ -211,22 +211,11 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
     expect(fake.calls.filter((name) => name === "PutObjectCommand")).toHaveLength(2);
   });
 
-  test("abort during multipart upload calls AbortMultipartUpload (fake SDK, abort path only)", async () => {
+  test("an object above a single PutObject is refused before any request (multipart is untracked)", async () => {
     const fake = makeFake();
-    // Sparse file: reports 4.5 GiB without writing it, so the multipart path runs.
     const big = join(dir, "big.bin");
     await writeFile(big, "");
     await truncate(big, 4_500 * MIB);
-    let partStarted!: () => void;
-    const firstPart = new Promise<void>((resolve) => {
-      partStarted = resolve;
-    });
-    fake.queue("UploadPartCommand", (_command, options) => {
-      partStarted();
-      return new Promise((_resolve, reject) => {
-        options?.abortSignal?.addEventListener("abort", () => reject(sdkError("AbortError")));
-      });
-    });
     const adapter = cloudflareR2BackupStorage({
       accountId: "a",
       bucket: "b",
@@ -234,13 +223,10 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       secretAccessKey: "s",
       client: fake.client,
     });
-    const controller = new AbortController();
-    const outcome = adapter.put(KEY, big, { overwrite: false, signal: controller.signal });
-    await firstPart;
-    controller.abort();
-    await expect(outcome).rejects.toThrow();
-    expect(fake.calls).toContain("AbortMultipartUploadCommand");
-    expect(fake.calls).not.toContain("CompleteMultipartUploadCommand");
+    await expect(adapter.put(KEY, big, { overwrite: false })).rejects.toMatchObject({
+      code: "invalid-key",
+    });
+    expect(fake.calls).toEqual([]);
     expect(fake.objects.has(KEY)).toBe(false);
   });
 });
