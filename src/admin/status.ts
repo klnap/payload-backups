@@ -164,7 +164,9 @@ export const backupStatus = async (req: PayloadRequest) => {
       autoRunConfigured: req.payload.config.jobs?.autoRun !== undefined,
     },
     activeRun: leaseHeld ?? null,
-    encryption: "not configured",
+    encryption: options.encryption
+      ? `enabled, ${options.encryption.recipients.length} recipient(s)`
+      : "not configured",
     access: {
       manage: await allowed(req, options.access.manage),
       download: true,
@@ -255,7 +257,7 @@ export const snapshotPage = async (
         verification: "unknown" as const,
         retention: removal.has(id) ? ["removal-candidate"] : [...(plan.reasons.get(id) ?? [])],
         pinned: record.pinned,
-        encryption: "not configured" as const,
+        encryption: record.manifest.encryption ? ("encrypted" as const) : ("unencrypted" as const),
         deletion: canManage ? { refusal: await refusalOf(ctx, id) } : null,
       };
     }),
