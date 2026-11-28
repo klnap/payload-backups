@@ -6,6 +6,7 @@ import { Forbidden, type Payload, type PayloadRequest } from "payload";
 import { type BackupManifest, sha256File } from "../core/manifest.js";
 import { postgresSourceFromPayloadAdapter, redactedTarget } from "../adapters/database/postgres.js";
 import {
+  checkDeletion,
   createSnapshot,
   deleteSnapshot,
   listSnapshots,
@@ -302,6 +303,16 @@ export const deleteBackup = async (
   const options = optionsOf(payload);
   await assertAllowed(args.req, options.access.manage);
   await deleteSnapshot(contextOf(options), args.id);
+};
+
+/** Runs the deletion refusals without deleting, after the access.manage check. */
+export const checkBackupDeletion = async (
+  payload: Payload,
+  args: { req: PayloadRequest; id: string },
+): Promise<void> => {
+  const options = optionsOf(payload);
+  await assertAllowed(args.req, options.access.manage);
+  await checkDeletion(contextOf(options), args.id);
 };
 
 /** Returns what retention would remove, after the access.download check. Nothing is deleted. */

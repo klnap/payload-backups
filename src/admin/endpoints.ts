@@ -5,6 +5,7 @@ import { SnapshotError } from "../core/snapshots.js";
 import { sendTestEmail } from "../notifications/send.js";
 import {
   deleteBackup,
+  checkBackupDeletion,
   openBackupArtifact,
   optionsOf,
   previewCleanup,
@@ -12,7 +13,7 @@ import {
   setBackupPinned,
   verifyBackup,
 } from "../plugin/operations.js";
-import { backupStatus, snapshotPage } from "./status.js";
+import { backupStatus, decodeCursor, snapshotPage } from "./status.js";
 
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), {
@@ -34,6 +35,10 @@ const withSnapshotErrors = (
       ) {
         return json({ error: "not-found" }, 404);
       }
+      if (error instanceof SnapshotError && error.code === "delete-incomplete") {
+        // The message names the snapshot and every leftover object key, so an operator can finish it.
+        return json({ error: error.message }, 500);
+      }
       if (
         error instanceof SnapshotError &&
         (error.code === "not-committed" ||
@@ -49,9 +54,9 @@ const withSnapshotErrors = (
 
 const snapshotId = (req: PayloadRequest): string => String(req.routeParams?.id ?? "");
 
-const pageOf = (req: PayloadRequest, name: string, fallback: number, max: number): number => {
-  const value = Number(req.searchParams.get(name) ?? fallback);
-  return Number.isInteger(value) && value >= 1 ? Math.min(value, max) : fallback;
+const limitOf = (req: PayloadRequest): number => {
+  const value = Number(req.searchParams.get("limit") ?? 10);
+  return Number.isInteger(value) && value >= 1 ? Math.min(value, 50) : 10;
 };
 
 /**
@@ -67,8 +72,12 @@ export const backupEndpoints = (): Endpoint[] => [
   {
     path: "/payload-backups/snapshots",
     method: "get",
-    handler: async (req) =>
-      json(await snapshotPage(req, pageOf(req, "page", 1, 10_000), pageOf(req, "limit", 10, 50))),
+    handler: async (req) => {
+      const raw = req.searchParams.get("cursor");
+      const cursor = raw === null ? null : decodeCursor(raw);
+      if (raw !== null && cursor === null) return json({ error: "invalid-cursor" }, 400);
+      return json(await snapshotPage(req, cursor, limitOf(req)));
+    },
   },
   {
     path: "/payload-backups/snapshots/:id/download",
@@ -100,6 +109,14 @@ export const backupEndpoints = (): Endpoint[] => [
     handler: withSnapshotErrors(async (req) => {
       await deleteBackup(req.payload, { req, id: snapshotId(req) });
       return json({ deleted: snapshotId(req) });
+    }),
+  },
+  {
+    path: "/payload-backups/snapshots/:id/delete-check",
+    method: "get",
+    handler: withSnapshotErrors(async (req) => {
+      await checkBackupDeletion(req.payload, { req, id: snapshotId(req) });
+      return json({ deletable: true });
     }),
   },
   {
