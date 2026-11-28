@@ -151,7 +151,7 @@ export const runBackup = async (
       return { status: "skipped", reason: "occurrence-in-progress" };
     }
     throw new Error(
-      "payload-backups: this occurrence was started by an earlier run that did not record completion. It is not retried automatically; inspect the namespace before re-running.",
+      "payload-backups: this occurrence was interrupted before it recorded completion. It is not retried automatically; inspect the namespace before re-running.",
     );
   }
   let manifest: Awaited<ReturnType<typeof createSnapshot>>;
