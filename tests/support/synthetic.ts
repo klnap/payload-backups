@@ -2,11 +2,13 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { BackupManifest } from "../../src/core/manifest.js";
 import { sha256File, sha256Text } from "../../src/core/manifest.js";
+import { withLease } from "../../src/core/coordination.js";
 import type { BackupStorageAdapter } from "../../src/core/storage.js";
 
 /**
- * Writes a structurally valid committed snapshot with an artifact of exactly `bytes` bytes.
- * Used for capacity and coordination tests where the artifact content does not matter.
+ * Writes a structurally valid, ledger-committed snapshot whose artifact is exactly `bytes` long.
+ * The commit and pin go through the real ledger, so every test using this helper exercises the
+ * same publication authority as production code. Artifact content is not a real dump.
  */
 export const writeSyntheticSnapshot = async (
   storage: BackupStorageAdapter,
@@ -32,24 +34,19 @@ export const writeSyntheticSnapshot = async (
   const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
   const manifestFile = join(workDir, `${id}.manifest.json`);
   await writeFile(manifestFile, manifestText);
-  const commitFile = join(workDir, `${id}.commit.json`);
-  await writeFile(
-    commitFile,
-    JSON.stringify({
-      formatVersion: 1,
-      snapshotId: id,
-      manifestSha256: sha256Text(manifestText),
-      committedAt: createdAt,
-    }),
-  );
   await storage.put(`${base}/database.dump`, artifactFile, { overwrite: false });
   await storage.put(`${base}/manifest.json`, manifestFile, { overwrite: false });
-  await storage.put(`${base}/commit.json`, commitFile, { overwrite: false });
-  if (input.pinned) {
-    const pinFile = join(workDir, `${id}.pin`);
-    await writeFile(pinFile, "");
-    await storage.put(`${namespace}/pins/${id}`, pinFile, { overwrite: false });
-  }
+  await withLease({ storage, namespace }, "synthetic-seeder", 60_000, async (lease) => {
+    await lease.record({
+      type: "commit",
+      snapshotId: id,
+      manifestSha256: sha256Text(manifestText),
+      bytes,
+    });
+    if (input.pinned) {
+      await lease.record({ type: "pin", snapshotId: id, pinned: true });
+    }
+  });
 };
 
 /** Deterministic snapshot ID for a UTC instant. Format matches the production ID grammar. */

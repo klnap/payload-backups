@@ -6,6 +6,13 @@
  * - `put` with `overwrite: false` must fail with `BackupStorageError("exists")` if the key exists.
  *   A successful `put` is visible atomically: readers see the complete object or nothing.
  * - `delete` is idempotent: deleting a missing key succeeds.
+ * - `put` must honor `signal` before the object becomes visible. Once the signal has aborted, the
+ *   object must never appear, even if the transfer finishes later. Adapters that cannot guarantee
+ *   this (for example, a multipart upload whose completion cannot be cancelled) are not safe for
+ *   this package and must document a bounded upload window instead.
+ * - An outcome that the client did not receive (timeout, lost response) is ambiguous. The caller
+ *   must not conclude that the write failed from a missing object. Publication is decided only by
+ *   the coordination ledger.
  * - `list` returns every key under the prefix, with no reliance on ordering.
  */
 
