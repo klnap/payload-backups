@@ -1,0 +1,241 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  libpqEnvironment,
+  postgresSourceFromPayloadAdapter,
+} from "../src/adapters/database/postgres.js";
+import {
+  createSnapshot,
+  listSnapshots,
+  pinSnapshot,
+  type SnapshotContext,
+  SnapshotError,
+  pruneSnapshots,
+  restoreSnapshot,
+  verifySnapshot,
+} from "../src/core/snapshots.js";
+import { createFilesystemStorage } from "../src/storage/filesystem.js";
+
+const run = promisify(execFile);
+const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
+
+const psql = (url: string, sql: string) =>
+  run("psql", ["--no-password", "-v", "ON_ERROR_STOP=1", "-tAX", "-c", sql], {
+    env: { ...process.env, ...libpqEnvironment(url) },
+  });
+
+const withDatabase = (url: string, name: string) => {
+  const parsed = new URL(url);
+  parsed.pathname = `/${name}`;
+  return parsed.toString();
+};
+
+/** Creates a disposable database, returns its URL, and registers cleanup. */
+const createDatabase = async (name: string): Promise<string> => {
+  await psql(ADMIN_URL!, `drop database if exists "${name}" with (force)`);
+  await psql(ADMIN_URL!, `create database "${name}"`);
+  return withDatabase(ADMIN_URL!, name);
+};
+
+/** A Payload-like schema: serial and uuid IDs, sequences, FKs, versions, JSON, a trigger, and a non-public schema. */
+const FIXTURE_SQL = `
+  create table users (id serial primary key, email text unique not null, roles jsonb not null default '[]');
+  create table posts (
+    id uuid primary key default gen_random_uuid(),
+    title text not null,
+    author_id integer references users(id),
+    _status text default 'draft',
+    updated_at timestamptz not null default now()
+  );
+  create index posts_author_idx on posts(author_id);
+  create table posts_locales (id serial primary key, _parent_id uuid references posts(id) on delete cascade, _locale text not null, title text);
+  create table _posts_v (id serial primary key, parent_id uuid references posts(id), version jsonb not null);
+  create table payload_jobs (id serial primary key, task_slug text not null, input jsonb);
+  create or replace function touch_updated() returns trigger language plpgsql as $$
+    begin new.updated_at = now(); return new; end $$;
+  create trigger posts_touch before update on posts for each row execute function touch_updated();
+  create schema app_private;
+  create table app_private.secrets (k text primary key, v text);
+  insert into users (email, roles) values ('a@example.test', '["admin"]'), ('b@example.test', '[]');
+  insert into posts (id, title, author_id) values ('00000000-0000-4000-8000-000000000001', 'Hello', 1);
+  insert into posts_locales (_parent_id, _locale, title) values ('00000000-0000-4000-8000-000000000001', 'pl', 'Witaj');
+  insert into _posts_v (parent_id, version) values ('00000000-0000-4000-8000-000000000001', '{"title":"v1"}');
+  insert into payload_jobs (task_slug, input) values ('schedulePublish', '{"doc":"x"}');
+  insert into app_private.secrets values ('k', 'v');
+`;
+
+const PG_AVAILABLE = Boolean(ADMIN_URL);
+const suite = PG_AVAILABLE ? describe : describe.skip;
+
+suite("PostgreSQL vertical slice (real database)", () => {
+  let workDir: string;
+  let storageRoot: string;
+
+  beforeAll(async () => {
+    workDir = await mkdtemp(join(tmpdir(), "pb-int-"));
+    storageRoot = join(workDir, "storage");
+  });
+
+  afterAll(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const ctxFor = (overrides: Partial<SnapshotContext> = {}): SnapshotContext => ({
+    storage: createFilesystemStorage(storageRoot),
+    namespace: "test/production",
+    ...overrides,
+  });
+
+  test("backup, list, verify, and restore into an empty database reproduce data and sequences", async () => {
+    const sourceUrl = await createDatabase("pb_src_roundtrip");
+    await psql(sourceUrl, FIXTURE_SQL);
+    const target = await createDatabase("pb_dst_roundtrip");
+
+    const manifest = await createSnapshot(
+      { ...ctxFor(), namespace: "rt/prod" },
+      { connectionString: sourceUrl },
+    );
+    expect(manifest.engine).toBe("postgres");
+    expect(manifest.artifact.size).toBeGreaterThan(0);
+
+    const ctx = ctxFor({ namespace: "rt/prod" });
+    const { completed, incomplete } = await listSnapshots(ctx);
+    expect(completed.map((r) => r.manifest.snapshotId)).toEqual([manifest.snapshotId]);
+    expect(incomplete).toEqual([]);
+
+    expect((await verifySnapshot(ctx, manifest.snapshotId)).artifact.sha256).toBe(
+      manifest.artifact.sha256,
+    );
+    await restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target });
+
+    const rows = await psql(
+      target,
+      "select (select count(*) from users) || '|' || (select count(*) from posts) || '|' || " +
+        "(select count(*) from posts_locales) || '|' || (select count(*) from _posts_v) || '|' || " +
+        "(select count(*) from payload_jobs) || '|' || (select count(*) from app_private.secrets) || '|' || " +
+        "(select title from posts_locales where _locale='pl') || '|' || " +
+        "(select count(*) from pg_trigger where tgname='posts_touch') || '|' || " +
+        "(select count(*) from pg_indexes where indexname='posts_author_idx')",
+    );
+    expect(rows.stdout.trim()).toBe("2|1|1|1|1|1|Witaj|1|1");
+
+    const sequence = await psql(target, "select nextval(pg_get_serial_sequence('users', 'id'))");
+    expect(Number(sequence.stdout.trim())).toBe(3);
+    const fk = await psql(
+      target,
+      "select count(*) from information_schema.table_constraints where constraint_type='FOREIGN KEY' and table_name='posts'",
+    );
+    expect(fk.stdout.trim()).toBe("1");
+  });
+
+  test("an uncommitted upload is not advertised as a snapshot", async () => {
+    const ctx = ctxFor({ namespace: "partial/prod" });
+    const partial = join(workDir, "partial.dump");
+    await writeFile(partial, "not really a dump");
+    await ctx.storage.put(
+      "partial/prod/snapshots/2026-01-01T00-00-00Z_deadbeef/database.dump",
+      partial,
+      {
+        overwrite: false,
+      },
+    );
+    const { completed, incomplete } = await listSnapshots(ctx);
+    expect(completed).toEqual([]);
+    expect(incomplete.map((i) => i.id)).toEqual(["2026-01-01T00-00-00Z_deadbeef"]);
+  });
+
+  test("a corrupted artifact fails verification and restore", async () => {
+    const sourceUrl = await createDatabase("pb_src_corrupt");
+    await psql(sourceUrl, FIXTURE_SQL);
+    const ctx = ctxFor({ namespace: "corrupt/prod" });
+    const manifest = await createSnapshot(ctx, { connectionString: sourceUrl });
+
+    const artifactPath = join(storageRoot, ...manifest.artifact.key.split("/"));
+    const bytes = await readFile(artifactPath);
+    bytes[Math.floor(bytes.length / 2)] ^= 0xff;
+    await writeFile(artifactPath, bytes);
+
+    await expect(verifySnapshot(ctx, manifest.snapshotId)).rejects.toMatchObject({
+      code: "artifact-mismatch",
+    });
+    const target = await createDatabase("pb_dst_corrupt");
+    await expect(
+      restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
+    ).rejects.toBeInstanceOf(SnapshotError);
+  });
+
+  test("restore refuses a target database that already has user tables", async () => {
+    const sourceUrl = await createDatabase("pb_src_nonempty");
+    await psql(sourceUrl, FIXTURE_SQL);
+    const ctx = ctxFor({ namespace: "nonempty/prod" });
+    const manifest = await createSnapshot(ctx, { connectionString: sourceUrl });
+    const target = await createDatabase("pb_dst_nonempty");
+    await psql(target, "create table existing (id int)");
+
+    await expect(
+      restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
+    ).rejects.toMatchObject({
+      name: "PostgresBackupError",
+      code: "target-not-empty",
+    });
+  });
+
+  test("retention prunes expired snapshots, keeps pinned ones, and never prunes the newest three", async () => {
+    const sourceUrl = await createDatabase("pb_src_retention");
+    await psql(sourceUrl, "create table t (id int)");
+    const ctx = ctxFor({
+      namespace: "retain/prod",
+      retention: { daily: 1, weekly: 0, monthly: 0 },
+    });
+    const first = (await createSnapshot(ctx, { connectionString: sourceUrl })).snapshotId;
+    await pinSnapshot(ctx, first);
+    const ids = [first];
+    for (let i = 0; i < 4; i++) {
+      ids.push((await createSnapshot(ctx, { connectionString: sourceUrl })).snapshotId);
+    }
+    // Same UTC day, daily:1, floor of 3. Survivors: the pinned oldest plus the three newest.
+    const survivors = (await listSnapshots(ctx)).completed.map((r) => r.manifest.snapshotId);
+    expect(survivors).toHaveLength(4);
+    expect(survivors).toContain(first);
+    expect(survivors).toEqual(expect.arrayContaining(ids.slice(-3)));
+    expect(survivors.filter((id) => id !== first)).toHaveLength(3);
+    expect(await pruneSnapshots(ctx)).toEqual([]);
+  });
+
+  test("capacity: an over-budget backup fails closed and leaves committed snapshots intact", async () => {
+    const sourceUrl = await createDatabase("pb_src_capacity");
+    await psql(sourceUrl, FIXTURE_SQL);
+    const storage = createFilesystemStorage(join(workDir, "cap-storage"));
+    const base = { storage, namespace: "cap/prod" };
+    const first = await createSnapshot(base, { connectionString: sourceUrl });
+    const used = (await listSnapshots(base)).completed[0]?.storedBytes ?? 0;
+
+    await expect(
+      createSnapshot({ ...base, maxBytes: used }, { connectionString: sourceUrl }),
+    ).rejects.toMatchObject({ code: "capacity-exceeded" });
+
+    const { completed } = await listSnapshots(base);
+    expect(completed.map((r) => r.manifest.snapshotId)).toEqual([first.snapshotId]);
+  });
+
+  test("source database connection string comes from the Payload adapter when present", () => {
+    expect(
+      postgresSourceFromPayloadAdapter({
+        poolOptions: { connectionString: "postgres://u:p@h/db" },
+      }),
+    ).toEqual({
+      connectionString: "postgres://u:p@h/db",
+    });
+    expect(postgresSourceFromPayloadAdapter({ poolOptions: {} })).toBeUndefined();
+  });
+});
+
+if (!PG_AVAILABLE) {
+  console.warn(
+    "PAYLOAD_BACKUPS_TEST_POSTGRES_URL is not set: PostgreSQL integration tests were NOT executed.",
+  );
+}

@@ -1,0 +1,68 @@
+/**
+ * Storage contract used by the backup core. Keys are slash-separated, relative, and contain no
+ * traversal segments. Adapters must reject any other key.
+ *
+ * Guarantees required from every adapter:
+ * - `put` with `overwrite: false` must fail with `BackupStorageError("exists")` if the key exists.
+ *   A successful `put` is visible atomically: readers see the complete object or nothing.
+ * - `delete` is idempotent: deleting a missing key succeeds.
+ * - `list` returns every key under the prefix, with no reliance on ordering.
+ */
+
+export type StoredObjectInfo = { key: string; size: number };
+
+export type BackupStorageAdapter = {
+  readonly name: string;
+  put(
+    key: string,
+    sourceFile: string,
+    options: { overwrite: false; signal?: AbortSignal },
+  ): Promise<StoredObjectInfo>;
+  get(
+    key: string,
+    destinationFile: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<StoredObjectInfo>;
+  stat(key: string): Promise<StoredObjectInfo | null>;
+  list(prefix: string): AsyncIterable<StoredObjectInfo>;
+  delete(key: string): Promise<void>;
+};
+
+export type BackupStorageErrorCode = "exists" | "not-found" | "invalid-key" | "invalid-namespace";
+
+export class BackupStorageError extends Error {
+  readonly code: BackupStorageErrorCode;
+
+  constructor(code: BackupStorageErrorCode, message: string) {
+    super(message);
+    this.name = "BackupStorageError";
+    this.code = code;
+  }
+}
+
+const KEY_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._=-]*$/;
+
+/** Throws unless `key` is a safe, relative, slash-separated object key. */
+export const assertSafeKey = (key: string): void => {
+  const segments = key.split("/");
+  if (key.length === 0 || key.length > 1024 || key.startsWith("/") || key.endsWith("/")) {
+    throw new BackupStorageError("invalid-key", `Invalid storage key "${key}".`);
+  }
+  for (const segment of segments) {
+    if (!KEY_SEGMENT.test(segment)) {
+      throw new BackupStorageError("invalid-key", `Invalid storage key segment in "${key}".`);
+    }
+  }
+};
+
+/** A namespace isolates installations sharing one bucket or directory. */
+const NAMESPACE_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}(\/[a-z0-9][a-z0-9-]{0,62})*$/;
+
+export const assertNamespace = (namespace: string): void => {
+  if (!NAMESPACE_PATTERN.test(namespace)) {
+    throw new BackupStorageError(
+      "invalid-namespace",
+      `Invalid namespace "${namespace}": use lowercase letters, digits and hyphens, separated by "/".`,
+    );
+  }
+};

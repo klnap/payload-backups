@@ -1,0 +1,130 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+
+/** Independent of the npm version. Bump only for incompatible changes to the stored format. */
+export const MANIFEST_FORMAT_VERSION = 1;
+
+export type BackupManifest = {
+  formatVersion: 1;
+  snapshotId: string;
+  namespace: string;
+  /** When the backup run created the snapshot. Not the database's recovery point. */
+  createdAt: string;
+  engine: "postgres";
+  /** Server version reported by the database at dump time, e.g. "18.6". */
+  serverVersion: string;
+  /** Native tool version that produced the artifact, e.g. "pg_dump 18.6". */
+  toolVersion: string;
+  format: "pg-custom";
+  /** pg_dump runs inside one repeatable-read transaction, so the archive is one consistent state. */
+  consistency: "transaction-snapshot";
+  artifact: { key: string; size: number; sha256: string };
+};
+
+/** Written last. A snapshot without a valid commit marker is not advertised. */
+export type SnapshotCommit = {
+  formatVersion: 1;
+  snapshotId: string;
+  manifestSha256: string;
+  committedAt: string;
+};
+
+export class ManifestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ManifestError";
+  }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const requireString = (record: Record<string, unknown>, field: string): string => {
+  const value = record[field];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new ManifestError(`Manifest field "${field}" must be a non-empty string.`);
+  }
+  return value;
+};
+
+/** Parses and validates a manifest. Unknown formats are rejected, never guessed. */
+export const parseManifest = (text: string): BackupManifest => {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new ManifestError("Manifest is not valid JSON.");
+  }
+  if (!isRecord(value)) {
+    throw new ManifestError("Manifest must be a JSON object.");
+  }
+  if (value.formatVersion !== MANIFEST_FORMAT_VERSION) {
+    throw new ManifestError(
+      `Unsupported manifest formatVersion ${String(value.formatVersion)}; this build reads ${MANIFEST_FORMAT_VERSION}.`,
+    );
+  }
+  if (
+    value.engine !== "postgres" ||
+    value.format !== "pg-custom" ||
+    value.consistency !== "transaction-snapshot"
+  ) {
+    throw new ManifestError(
+      "Manifest engine, format, or consistency is not supported by this build.",
+    );
+  }
+  const artifact = value.artifact;
+  if (
+    !isRecord(artifact) ||
+    typeof artifact.size !== "number" ||
+    !Number.isSafeInteger(artifact.size) ||
+    artifact.size < 0
+  ) {
+    throw new ManifestError("Manifest artifact.size must be a non-negative integer.");
+  }
+  const sha256 = requireString(artifact, "sha256");
+  if (!/^[a-f0-9]{64}$/.test(sha256)) {
+    throw new ManifestError("Manifest artifact.sha256 must be a lowercase hex SHA-256 digest.");
+  }
+  return {
+    formatVersion: 1,
+    snapshotId: requireString(value, "snapshotId"),
+    namespace: requireString(value, "namespace"),
+    createdAt: requireString(value, "createdAt"),
+    engine: "postgres",
+    serverVersion: requireString(value, "serverVersion"),
+    toolVersion: requireString(value, "toolVersion"),
+    format: "pg-custom",
+    consistency: "transaction-snapshot",
+    artifact: { key: requireString(artifact, "key"), size: artifact.size, sha256 },
+  };
+};
+
+export const parseCommit = (text: string): SnapshotCommit => {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new ManifestError("Commit marker is not valid JSON.");
+  }
+  if (!isRecord(value) || value.formatVersion !== MANIFEST_FORMAT_VERSION) {
+    throw new ManifestError("Commit marker has an unsupported format.");
+  }
+  return {
+    formatVersion: 1,
+    snapshotId: requireString(value, "snapshotId"),
+    manifestSha256: requireString(value, "manifestSha256"),
+    committedAt: requireString(value, "committedAt"),
+  };
+};
+
+/** Streams a file through SHA-256. Memory use is constant regardless of file size. */
+export const sha256File = (file: string): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(file);
+    stream.on("error", reject);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+
+export const sha256Text = (text: string): string => createHash("sha256").update(text).digest("hex");
