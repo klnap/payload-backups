@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -82,5 +82,24 @@ exit 0
         (e: unknown) => (e instanceof Error ? `${e.message}\n${e.stack ?? ""}` : String(e)),
       );
     expect(error).not.toContain(password);
+  });
+
+  test("a config directory orphaned by a killed run is swept; a recent one is kept", async () => {
+    const stale = await mkdtemp(join(tmpdir(), "payload-backups-mongo-"));
+    const old = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    await utimes(stale, old, old);
+    const recent = await mkdtemp(join(tmpdir(), "payload-backups-mongo-"));
+    try {
+      await mongoAdapter()
+        .dump({ connectionString: uri }, join(dir, "sweep.archive.gz"), {
+          acknowledgeImpact: "requires-quiesced-writes",
+        })
+        .catch(() => undefined);
+      await expect(stat(stale)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await stat(recent)).isDirectory()).toBe(true);
+    } finally {
+      await rm(stale, { recursive: true, force: true });
+      await rm(recent, { recursive: true, force: true });
+    }
   });
 });
