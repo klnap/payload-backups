@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./cloudflare-worker": {
+      "types": "./dist/cloudflare/worker.d.ts",
+      "import": "./dist/cloudflare/worker.js"
     }
   },
   "types": "./dist/index.d.ts",

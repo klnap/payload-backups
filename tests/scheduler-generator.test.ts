@@ -4,55 +4,38 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateCloudflareProject } from "../src/cloudflare/generator.js";
 
-const EXPECTED_FILES = [
-  "src/index.ts",
-  "wrangler.jsonc",
-  "package.json",
-  ".dev.vars.example",
-  ".gitignore",
-  "README.md",
-];
-
-let target: string;
+let root: string;
+let project: string;
 
 beforeEach(async () => {
-  target = await mkdtemp(join(tmpdir(), "payload-backups-cf-"));
+  root = await mkdtemp(join(tmpdir(), "payload-backups-cf-"));
+  await writeFile(join(root, "payload.config.ts"), "export default {};\n");
+  await generateCloudflareProject({ applicationRoot: root, name: "payload-backups-test" });
+  project = join(root, "workers/payload-backups");
 });
 
 afterEach(async () => {
-  await rm(target, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true });
 });
 
-describe("generateCloudflareProject", () => {
-  test("writes the project files and returns their absolute paths", async () => {
-    const written = await generateCloudflareProject({ targetDir: join(target, "backups") });
-    expect(written.map((path) => path.slice(join(target, "backups").length + 1)).sort()).toEqual(
-      [...EXPECTED_FILES].sort(),
+const read = (file: string) => readFile(join(project, file), "utf8");
+
+describe("generated Cloudflare project templates", () => {
+  test("the Worker entry imports only the dedicated package export", async () => {
+    expect(await read("src/index.ts")).toBe(
+      'export { BackupScheduler, default } from "@klnap/payload-backups/cloudflare-worker";\n',
     );
-    for (const path of written) {
-      expect(path.startsWith("/")).toBe(true);
-      expect((await readFile(path, "utf8")).length).toBeGreaterThan(0);
-    }
   });
 
-  test("the Worker entry re-exports the package worker and the Durable Object class", async () => {
-    await generateCloudflareProject({ targetDir: target });
-    const entry = await readFile(join(target, "src/index.ts"), "utf8");
-    expect(entry).toContain("BackupScheduler");
-    expect(entry).toContain("default");
-    expect(entry).toContain("@klnap/payload-backups/cloudflare-worker");
-  });
-
-  test("the wrangler config declares the SQLite Durable Object migration and the hourly reconcile cron", async () => {
-    await generateCloudflareProject({ targetDir: target });
-    const config = JSON.parse(
-      (await readFile(join(target, "wrangler.jsonc"), "utf8")).replace(/^\s*"\$schema".*$/m, ""),
-    ) as {
+  test("the wrangler config uses the requested name and declares the SQLite Durable Object migration and the hourly cron", async () => {
+    const config = JSON.parse((await read("wrangler.jsonc")).replace(/^\s*"\$schema".*$/m, "")) as {
+      name: string;
       main: string;
       durable_objects: { bindings: { name: string; class_name: string }[] };
       migrations: { tag: string; new_sqlite_classes: string[] }[];
       triggers: { crons: string[] };
     };
+    expect(config.name).toBe("payload-backups-test");
     expect(config.main).toBe("src/index.ts");
     expect(config.durable_objects.bindings).toEqual([
       { name: "BACKUP_SCHEDULER", class_name: "BackupScheduler" },
@@ -61,28 +44,54 @@ describe("generateCloudflareProject", () => {
     expect(config.triggers.crons).toEqual(["0 * * * *"]);
   });
 
-  test("refuses to overwrite existing files without the flag and writes nothing", async () => {
-    await writeFile(join(target, "README.md"), "keep me");
-    await expect(generateCloudflareProject({ targetDir: target })).rejects.toThrow(/overwrite/);
-    expect(await readFile(join(target, "README.md"), "utf8")).toBe("keep me");
-    await expect(readFile(join(target, "wrangler.jsonc"), "utf8")).rejects.toThrow();
+  test("package.json is private and pins the package and Wrangler versions exactly", async () => {
+    const pkg = JSON.parse(await read("package.json")) as {
+      name: string;
+      private: boolean;
+      main: string;
+      dependencies: Record<string, string>;
+      devDependencies: Record<string, string>;
+    };
+    expect(pkg.name).toBe("payload-backups-test");
+    expect(pkg.private).toBe(true);
+    expect(pkg.main).toBe("src/index.ts");
+    expect(pkg.dependencies["@klnap/payload-backups"]).toBe("0.1.0");
+    expect(pkg.devDependencies.wrangler).toBe("4.168.0");
   });
 
-  test("overwrites existing files when the overwrite flag is passed", async () => {
-    await writeFile(join(target, "README.md"), "old");
-    await generateCloudflareProject({ targetDir: target, overwrite: true });
-    expect(await readFile(join(target, "README.md"), "utf8")).toContain("Payload backup scheduler");
+  test(".dev.vars.example has the secret name and no value", async () => {
+    const devVars = await read(".dev.vars.example");
+    expect(devVars).toContain("\nBACKUP_SCHEDULER_SECRET=\n");
+    expect(devVars).not.toMatch(/BACKUP_SCHEDULER_SECRET=\S/);
   });
 
-  test("contains placeholders only: no secret values, no real hosts", async () => {
-    await generateCloudflareProject({ targetDir: target });
-    const devVars = await readFile(join(target, ".dev.vars.example"), "utf8");
-    expect(devVars).toContain("BACKUP_SCHEDULER_SECRET=replace-with-at-least-32-random-bytes");
-    for (const file of EXPECTED_FILES) {
-      const content = await readFile(join(target, file), "utf8");
-      expect(content, file).not.toMatch(/[0-9a-f]{32,}/i);
-      expect(content, file).not.toMatch(/BACKUP_SCHEDULER_SECRET=(?!replace-with)/);
+  test("contains no secret values and no 32-plus hex strings", async () => {
+    for (const file of [
+      "src/index.ts",
+      "wrangler.jsonc",
+      "package.json",
+      ".dev.vars.example",
+      ".gitignore",
+      "README.md",
+    ]) {
+      expect(await read(file), file).not.toMatch(/[0-9a-f]{32,}/i);
     }
-    expect(await readFile(join(target, ".gitignore"), "utf8")).toContain(".dev.vars");
+    expect(await read(".gitignore")).toContain(".dev.vars");
+    expect(await read(".gitignore")).toContain("node_modules/");
+  });
+
+  test("README lists the deploy steps and the remote first-deployment check", async () => {
+    const readme = await read("README.md");
+    for (const command of [
+      "bun install",
+      "bunx wrangler login",
+      "bunx wrangler whoami",
+      "bunx wrangler deployments list --name payload-backups-test",
+      "bunx wrangler secret put BACKUP_SCHEDULER_SECRET",
+      "bunx wrangler deploy",
+    ]) {
+      expect(readme).toContain(command);
+    }
+    expect(readme).toContain("atomic against concurrent deployments");
   });
 });

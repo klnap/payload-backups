@@ -8,7 +8,12 @@ import {
   type PostgresSource,
   redactedTarget,
 } from "../adapters/database/postgres.js";
-import { generateCloudflareProject } from "../cloudflare/generator.js";
+import { CloudflareError } from "../cloudflare/errors.js";
+import {
+  DEFAULT_DIRECTORY,
+  DEFAULT_WORKER_NAME,
+  generateCloudflareProject,
+} from "../cloudflare/generator.js";
 import { type BackupManifest, sha256File } from "../core/manifest.js";
 import {
   createSnapshot,
@@ -39,8 +44,9 @@ Commands:
   prune [--dry-run]           Apply the retention policy (or only show the plan)
   restore <id>                Restore into an empty target database (confirm by typing its name)
   doctor                      Read-only health checks
-  init cloudflare [--target-dir <dir>] [--overwrite]
-                              Generate the Cloudflare scheduler Worker project
+  init cloudflare [--name <name>] [--dir <dir>] [--overwrite]
+                              Generate the Cloudflare scheduler Worker project (default name
+                              payload-backups, default dir workers/payload-backups)
 
 Options:
   --storage-dir <path>      Filesystem storage root (env: PAYLOAD_BACKUPS_STORAGE_DIR)
@@ -70,7 +76,9 @@ const parsed = (() => {
         yes: { type: "boolean", short: "y", default: false },
         force: { type: "boolean", default: false },
         out: { type: "string" },
+        dir: { type: "string" },
         "target-dir": { type: "string" },
+        name: { type: "string" },
         overwrite: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
@@ -273,16 +281,38 @@ const commandDoctor = async (): Promise<number> => {
 const commandInit = async (): Promise<number> => {
   const kind = positional(1, "generator");
   if (kind !== "cloudflare") throw new UsageError(`Unknown generator "${kind}".`);
-  const targetDir = values["target-dir"] ?? "payload-backups-cloudflare";
+  const directory = values.dir ?? values["target-dir"] ?? DEFAULT_DIRECTORY;
   if (values.overwrite) {
     await confirmAction({
       yes: values.yes,
-      question: `Overwrite existing files in ${resolve(targetDir)}? Type y to confirm [y/N]: `,
+      question: `Update unchanged generated files in ${resolve(directory)}? Customized files are never changed. Type y to confirm [y/N]: `,
     });
   }
-  const written = await generateCloudflareProject({ targetDir, overwrite: values.overwrite });
-  emit({ written }, `Wrote ${written.length} file(s):\n${written.join("\n")}`);
-  return 0;
+  try {
+    const result = await generateCloudflareProject({
+      name: values.name ?? DEFAULT_WORKER_NAME,
+      directory,
+      overwrite: values.overwrite,
+    });
+    const { written, customized, unchanged } = result;
+    const notes =
+      customized.length > 0 ? `\nLeft customized files alone:\n${customized.join("\n")}` : "";
+    emit(
+      result,
+      unchanged
+        ? `Already initialized and unchanged: ${result.directory}`
+        : `Wrote ${written.length} file(s):\n${written.join("\n")}${notes}`,
+    );
+    return 0;
+  } catch (error) {
+    if (!(error instanceof CloudflareError)) throw error;
+    if (json) {
+      process.stderr.write(`${JSON.stringify({ error: error.message, code: error.code })}\n`);
+    } else {
+      process.stderr.write(`payload-backups: [${error.code}] ${error.message}\n`);
+    }
+    return error.exitStatus;
+  }
 };
 
 const main = async (): Promise<number> => {
