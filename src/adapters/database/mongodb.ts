@@ -1,10 +1,13 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { lstat, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { rename } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { createGunzip } from "node:zlib";
 import { MongoClient } from "mongodb";
 import type {
   BackupDatabaseAdapter,
@@ -16,6 +19,9 @@ const run = promisify(execFile);
 
 /** Dumps and restores can run long. Each native tool process has its own bounded timeout. */
 const PROCESS_TIMEOUT_MS = 60 * 60 * 1000;
+
+/** First four bytes of the decompressed mongodump archive (little-endian 0x8199e26d). */
+const ARCHIVE_MAGIC = Buffer.from([0x6d, 0xe2, 0x99, 0x81]);
 
 /** The only value that acknowledges the quiescing requirement. Callers must pass it to `dump`. */
 export const MONGO_QUIESCE_IMPACT = "requires-quiesced-writes";
@@ -47,6 +53,37 @@ const parseUri = (connectionString: string): { database: string } => {
   return { database: decodeURIComponent(match[2]) };
 };
 
+const CONFIG_DIR_PREFIX = "payload-backups-mongo-";
+
+/** A tool run lasts at most PROCESS_TIMEOUT_MS, so older config directories were orphaned by a kill. */
+const STALE_CONFIG_MS = 2 * PROCESS_TIMEOUT_MS;
+
+/**
+ * Removes config directories left by a killed process (SIGKILL skips `finally`). Only directories
+ * with this package's prefix, owned by the current uid, and older than STALE_CONFIG_MS are removed.
+ */
+const sweepStaleConfigDirs = async (): Promise<void> => {
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  const root = tmpdir();
+  for (const entry of await readdir(root).catch(() => [] as string[])) {
+    if (!entry.startsWith(CONFIG_DIR_PREFIX)) continue;
+    const path = join(root, entry);
+    const info = await lstat(path).catch(() => undefined);
+    if (!info?.isDirectory() || info.uid !== uid || Date.now() - info.mtimeMs < STALE_CONFIG_MS) {
+      continue;
+    }
+    await rm(path, { recursive: true, force: true }).catch(() => undefined);
+  }
+};
+
+/**
+ * The URI without its database path. A path would make the tools treat that database as a default
+ * and silently restore nothing, so the database is always passed as an explicit flag instead.
+ */
+const serverUri = (connectionString: string): string =>
+  connectionString.replace(/^(mongodb(?:\+srv)?:\/\/[^/]*)\/[^?]*/, "$1/");
+
 /**
  * Runs mongodump or mongorestore. The connection string never appears in argv: it is written to a
  * YAML file that the tool reads with --config (documented for MongoDB Database Tools, which lists uri
@@ -57,20 +94,21 @@ const tool = async (
   file: "mongodump" | "mongorestore",
   args: string[],
   connectionString: string,
-): Promise<string> => {
-  const dir = await mkdtemp(join(tmpdir(), "payload-backups-mongo-"));
+): Promise<{ stdout: string; stderr: string }> => {
+  await sweepStaleConfigDirs();
+  const dir = await mkdtemp(join(tmpdir(), CONFIG_DIR_PREFIX));
   try {
     const configFile = join(dir, "connection.yaml");
     // JSON string literals are valid YAML double-quoted scalars, so the value is escaped safely.
-    await writeFile(configFile, `uri: ${JSON.stringify(connectionString)}\n`, {
+    await writeFile(configFile, `uri: ${JSON.stringify(serverUri(connectionString))}\n`, {
       mode: 0o600,
       flag: "wx",
     });
-    const { stdout } = await run(file, ["--config", configFile, ...args], {
+    const { stdout, stderr } = await run(file, ["--config", configFile, ...args], {
       timeout: PROCESS_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
     });
-    return String(stdout);
+    return { stdout: String(stdout), stderr: String(stderr) };
   } catch (error) {
     const failure = error as { stderr?: unknown; message?: unknown };
     const stderr = typeof failure.stderr === "string" ? failure.stderr : "";
@@ -141,6 +179,7 @@ export const dumpMongo = async (
     );
     options.signal?.throwIfAborted();
     await verifyMongoArchive(temp);
+    await assertOnlySourceDatabase(temp, source.connectionString, database);
     const toolVersion = (await run("mongodump", ["--version"], { timeout: 10_000 })).stdout;
     const serverVersion = await withClient(source.connectionString, async (client) =>
       String((await client.db("admin").command({ buildInfo: 1 })).version),
@@ -159,14 +198,56 @@ export const dumpMongo = async (
   }
 };
 
-/** Reads the archive with mongorestore's dry run. NOT EXECUTED: no mongod or tools were available. */
+/**
+ * Offline check: the whole file must gunzip without error and start with the archive magic. A
+ * truncated or foreign file fails here. `mongorestore --dryRun` needs a server, so the namespace
+ * checks below run separately, with the connection string.
+ */
 export const verifyMongoArchive = async (file: string): Promise<void> => {
+  let magic: Buffer | undefined;
   try {
-    await run("mongorestore", ["--dryRun", `--archive=${resolve(file)}`, "--gzip"], {
-      timeout: PROCESS_TIMEOUT_MS,
+    await pipeline(createReadStream(resolve(file)), createGunzip(), async (source) => {
+      for await (const chunk of source) {
+        magic ??= Buffer.from(chunk as Buffer).subarray(0, 4);
+      }
     });
   } catch {
-    throw new MongoBackupError("archive-invalid", "mongorestore cannot read the archive.");
+    throw new MongoBackupError("archive-invalid", "MongoDB archive is not a readable gzip stream.");
+  }
+  if (!magic?.equals(ARCHIVE_MAGIC)) {
+    throw new MongoBackupError("archive-invalid", "File is not a mongodump archive.");
+  }
+};
+
+/**
+ * Lists the source databases named by the archive. `mongorestore --dryRun --verbose` prints one
+ * `archive prelude <db>.<collection>` line per namespace and writes nothing.
+ */
+const archiveDatabases = async (file: string, connectionString: string): Promise<Set<string>> => {
+  const { stderr } = await tool(
+    "mongorestore",
+    ["--dryRun", "--verbose", `--archive=${resolve(file)}`, "--gzip"],
+    connectionString,
+  );
+  const databases = new Set<string>();
+  for (const match of stderr.matchAll(/archive prelude ([^\s.]+)\./g)) {
+    databases.add(match[1] ?? "");
+  }
+  return databases;
+};
+
+/** The dump must contain only the database named in the URI, never another one on the server. */
+const assertOnlySourceDatabase = async (
+  file: string,
+  connectionString: string,
+  database: string,
+): Promise<void> => {
+  const databases = await archiveDatabases(file, connectionString);
+  if ([...databases].some((name) => name !== database)) {
+    throw new MongoBackupError(
+      "archive-invalid",
+      "mongodump archive contains a database other than the source database.",
+    );
   }
 };
 
@@ -179,7 +260,11 @@ export const isEmptyMongo = async (target: DatabaseSource): Promise<boolean> => 
   });
 };
 
-/** Restores the archive's namespaces. NOT EXECUTED; see dumpMongo for the topology caveats. */
+/**
+ * Restores the archive's single source database into the target database named by the target URI.
+ * Restoring into a non-empty target is refused, which also refuses the source database itself while
+ * it still holds data. `--db` alone does not remap namespaces, so `--nsFrom`/`--nsTo` rename them.
+ */
 export const restoreMongo = async (
   target: DatabaseSource,
   file: string,
@@ -193,10 +278,16 @@ export const restoreMongo = async (
     );
   }
   options.signal?.throwIfAborted();
+  const databases = await archiveDatabases(file, target.connectionString);
+  if (databases.size > 1) {
+    throw new MongoBackupError("archive-invalid", "MongoDB archive names more than one database.");
+  }
+  const [source] = [...databases];
+  if (!source) return;
   const { database } = parseUri(target.connectionString);
   await tool(
     "mongorestore",
-    [`--archive=${resolve(file)}`, "--gzip", "--db", database],
+    [`--archive=${resolve(file)}`, "--gzip", `--nsFrom=${source}.*`, `--nsTo=${database}.*`],
     target.connectionString,
   );
 };

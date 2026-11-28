@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { MONGO_QUIESCE_IMPACT, mongoAdapter } from "../src/adapters/database/mongodb.js";
 
-// Offline guards only. The dump, restore, and data comparison are NOT EXECUTED: no mongod or
-// MongoDB Database Tools were available in the test environment.
+// Offline guards only. The real dump, restore, and namespace checks run in db-mongodb-live.test.ts,
+// which is opt-in and needs a mongod and MongoDB Database Tools.
 const codeOf = async (promise: Promise<unknown>): Promise<string | undefined> => {
   try {
     await promise;
@@ -41,6 +41,15 @@ describe("MongoDB adapter guards (offline)", () => {
       await codeOf(adapter.dump(source, artifact, { acknowledgeImpact: "yes" } as never)),
     ).toBe("acknowledgement-required");
     expect(await Bun.file(artifact).exists()).toBe(false);
+  });
+
+  test("verifyArchive rejects files that are not a gzipped mongodump archive", async () => {
+    const plain = join(dir, "plain.gz");
+    await Bun.write(plain, "not gzip at all");
+    const foreign = join(dir, "foreign.gz");
+    await Bun.write(foreign, Bun.gzipSync(Buffer.from("hello world, not an archive")));
+    expect(await codeOf(adapter.verifyArchive(plain))).toBe("archive-invalid");
+    expect(await codeOf(adapter.verifyArchive(foreign))).toBe("archive-invalid");
   });
 
   test("a URI without a database name is refused, never widened to all databases", async () => {
