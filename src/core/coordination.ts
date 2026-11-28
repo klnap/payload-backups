@@ -186,6 +186,13 @@ export const readState = async (
   throw lastError;
 };
 
+/**
+ * Bound on one state write. It is kept below half the skew margin: a create that started before a
+ * holder's expiry is aborted before any successor can take over, and an aborted create must never
+ * become visible (storage contract).
+ */
+const WRITE_DEADLINE_MS = SKEW_MARGIN_MS / 2;
+
 const createVersion = async (
   storage: BackupStorageAdapter,
   namespace: string,
@@ -196,7 +203,10 @@ const createVersion = async (
   try {
     const file = join(dir, "state.json");
     await writeFile(file, `${JSON.stringify(state)}\n`);
-    await storage.put(stateKey(namespace, version), file, { overwrite: false });
+    await storage.put(stateKey(namespace, version), file, {
+      overwrite: false,
+      signal: AbortSignal.timeout(WRITE_DEADLINE_MS),
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -255,12 +265,15 @@ const transition = async (
   storage: BackupStorageAdapter,
   namespace: string,
   apply: (state: NamespaceState) => Promise<NamespaceState | undefined>,
+  beforeCreate?: () => void,
 ): Promise<NamespaceState | undefined> => {
   for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
     const { version, state } = await readState(storage, namespace);
     const draft = await apply(state);
     if (!draft) return undefined;
     const next: NamespaceState = { ...draft, changeId: randomBytes(16).toString("hex") };
+    // Checked as late as possible: a stall between this check and the create is bounded by WRITE_DEADLINE_MS.
+    beforeCreate?.();
     try {
       await createVersion(storage, namespace, version + 1, next);
     } catch (error) {
@@ -360,17 +373,30 @@ const makeLease = (
     }
   },
   record: async (change, guard) => {
-    await transition(ctx.storage, ctx.namespace, async (state) => {
-      // Fail closed past our own expiry, and refuse when a newer epoch or another token holds the lease.
-      if (nowMs(ctx) >= info.expiresAt || !holds(state, info)) {
+    const refuseIfExpired = () => {
+      if (nowMs(ctx) >= info.expiresAt) {
         throw new LeaseError(
           "lost",
-          `Lease ${info.epoch} for ${ctx.namespace} is expired or superseded; ${change.type} refused.`,
+          `Lease ${info.epoch} for ${ctx.namespace} expired before ${change.type}.`,
         );
       }
-      await guard?.(state);
-      return applyChange(state, change, nowMs(ctx));
-    });
+    };
+    await transition(
+      ctx.storage,
+      ctx.namespace,
+      async (state) => {
+        // Fail closed past our own expiry, and refuse when a newer epoch or another token holds the lease.
+        if (nowMs(ctx) >= info.expiresAt || !holds(state, info)) {
+          throw new LeaseError(
+            "lost",
+            `Lease ${info.epoch} for ${ctx.namespace} is expired or superseded; ${change.type} refused.`,
+          );
+        }
+        await guard?.(state);
+        return applyChange(state, change, nowMs(ctx));
+      },
+      refuseIfExpired,
+    );
   },
 });
 

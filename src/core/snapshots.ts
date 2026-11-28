@@ -450,7 +450,9 @@ export const createSnapshot = (
       await writeFile(manifestFile, manifestText);
 
       // Uploads abort at the window's end, so a late transfer cannot land after reservedUntil.
-      const uploadSignal = () => AbortSignal.timeout(Math.max(0, reservedUntil - clockMs(ctx)));
+      // Uploads stop at the reservation deadline and at the lease expiry, whichever comes first.
+      const uploadSignal = () =>
+        AbortSignal.timeout(Math.max(0, Math.min(reservedUntil, lease.expiresAt) - clockMs(ctx)));
       // A holder never starts an upload after its window closes, nor after losing the lease.
       const guard = async () => {
         await lease.assertHeld();

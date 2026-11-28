@@ -88,7 +88,10 @@ const tool = async (
       `${file} failed: ${message.split(connectionString).join("***")}${detail ? `\n${detail}` : ""}`,
     );
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    // Removal must not replace the tool error. If it fails, the config still holds the URI, so retry once.
+    await rm(dir, { recursive: true, force: true }).catch(() =>
+      rm(dir, { recursive: true, force: true }).catch(() => undefined),
+    );
   }
 };
 

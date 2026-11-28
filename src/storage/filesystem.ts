@@ -44,6 +44,11 @@ export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
           }
           throw error;
         });
+        // A link completed after the caller gave up must not leave the object visible.
+        if (options.signal?.aborted) {
+          await unlink(destination).catch(() => undefined);
+          options.signal.throwIfAborted();
+        }
       } finally {
         await unlink(temp).catch(() => undefined);
       }
