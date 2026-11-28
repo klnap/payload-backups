@@ -1,10 +1,15 @@
 #!/usr/bin/env node
+import { access, link, mkdtemp, rename, rm, stat } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  isEmptyPostgresDatabase,
   libpqEnvironment,
-  redactedTarget,
   type PostgresSource,
+  redactedTarget,
 } from "../adapters/database/postgres.js";
+import { generateCloudflareProject } from "../cloudflare/generator.js";
+import { type BackupManifest, sha256File } from "../core/manifest.js";
 import {
   createSnapshot,
   listSnapshots,
@@ -13,46 +18,44 @@ import {
   pruneSnapshots,
   restoreSnapshot,
   type SnapshotContext,
+  type SnapshotRecord,
   unpinSnapshot,
   verifySnapshot,
 } from "../core/snapshots.js";
 import { assertNamespace } from "../core/storage.js";
+import { runDoctor } from "../doctor/doctor.js";
 import { createFilesystemStorage } from "../storage/filesystem.js";
+import { confirmAction, isInteractive, UsageError } from "./prompt.js";
 
 const USAGE = `Usage: payload-backups <command> [options]
 
 Commands:
-  list                      List completed snapshots
-  create                    Create a snapshot of the source database
-  verify <id>               Verify a snapshot's integrity and archive readability
-  prune [--dry-run]         Apply the retention policy (or only show the plan)
-  pin <id> | unpin <id>     Protect or unprotect a snapshot
-  restore <id> --confirm-target <database>
-                            Restore into an empty target database
+  list                        List completed snapshots
+  create                      Create a snapshot of the source database
+  download <id> [--out <path>] [--force]
+                              Write a verified copy of a snapshot's artifact
+  verify <id>                 Verify a snapshot's integrity and archive readability
+  pin <id> | unpin <id>       Protect or unprotect a snapshot
+  prune [--dry-run]           Apply the retention policy (or only show the plan)
+  restore <id>                Restore into an empty target database (confirm by typing its name)
+  doctor                      Read-only health checks
+  init cloudflare [--target-dir <dir>] [--overwrite]
+                              Generate the Cloudflare scheduler Worker project
 
 Options:
   --storage-dir <path>      Filesystem storage root (env: PAYLOAD_BACKUPS_STORAGE_DIR)
   --namespace <ns>          Installation namespace (env: PAYLOAD_BACKUPS_NAMESPACE)
-  --max-bytes <n>           Optional storage budget in decimal bytes (create only)
-  --json                    Machine-readable output
+  --max-bytes <n>           Optional storage budget in decimal bytes (create, doctor)
+  --confirm-target <name>   Restore only: the target database name, for scripts
+  --yes, -y                 Skip the prompt. Never skips authorization or safety checks.
+  --json                    Machine-readable output on stdout; errors on stderr as JSON
 
 Environment:
-  PAYLOAD_BACKUPS_DATABASE_URL   Source database for create (restore uses PAYLOAD_BACKUPS_TARGET_URL)
+  PAYLOAD_BACKUPS_DATABASE_URL   Source database for create
   PAYLOAD_BACKUPS_TARGET_URL     Restore target. Must name an empty database.
 
-Exit codes: 0 success, 1 operation failed, 2 usage error.
+Exit codes: 0 success, 1 operation failed, 2 usage error or refused.
 `;
-
-class UsageError extends Error {}
-
-const fail = (message: string): never => {
-  throw new UsageError(message);
-};
-
-const requireEnv = (name: string): string => {
-  const value = process.env[name];
-  return value && value.length > 0 ? value : fail(`${name} is not set.`);
-};
 
 const parsed = (() => {
   try {
@@ -64,55 +67,241 @@ const parsed = (() => {
         "max-bytes": { type: "string" },
         "confirm-target": { type: "string" },
         "dry-run": { type: "boolean", default: false },
+        yes: { type: "boolean", short: "y", default: false },
+        force: { type: "boolean", default: false },
+        out: { type: "string" },
+        "target-dir": { type: "string" },
+        overwrite: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
     });
   } catch (error) {
     process.stderr.write(
-      `${error instanceof Error ? error.message : "Invalid arguments."}\n\n${USAGE}`,
+      `payload-backups: ${error instanceof Error ? error.message : "Invalid arguments."}\nRun payload-backups --help for usage.\n`,
     );
     process.exit(2);
   }
 })();
+const { values, positionals } = parsed;
+const json = values.json;
 
-const emit = (json: boolean, value: unknown, text: string) => {
+const say = (text: string) => {
+  if (!json) process.stdout.write(`${text}\n`);
+};
+
+const emit = (value: unknown, text: string) => {
   process.stdout.write(json ? `${JSON.stringify(value, null, 2)}\n` : `${text}\n`);
 };
 
+const requireEnv = (name: string): string => {
+  const value = process.env[name];
+  if (!value) throw new UsageError(`${name} is not set.`);
+  return value;
+};
+
 const contextFromOptions = (): SnapshotContext => {
-  const root =
-    parsed.values["storage-dir"] ??
-    process.env.PAYLOAD_BACKUPS_STORAGE_DIR ??
-    fail("--storage-dir is required.");
-  const namespace =
-    parsed.values.namespace ??
-    process.env.PAYLOAD_BACKUPS_NAMESPACE ??
-    fail("--namespace is required.");
+  const root = values["storage-dir"] ?? process.env.PAYLOAD_BACKUPS_STORAGE_DIR;
+  if (!root) throw new UsageError("--storage-dir is required.");
+  const namespace = values.namespace ?? process.env.PAYLOAD_BACKUPS_NAMESPACE;
+  if (!namespace) throw new UsageError("--namespace is required.");
   assertNamespace(namespace);
-  const maxBytesRaw = parsed.values["max-bytes"];
+  const maxBytesRaw = values["max-bytes"];
   const maxBytes = maxBytesRaw === undefined ? undefined : Number(maxBytesRaw);
   if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)) {
-    fail("--max-bytes must be a positive integer.");
+    throw new UsageError("--max-bytes must be a positive integer.");
   }
   return { storage: createFilesystemStorage(root), namespace, maxBytes };
 };
 
-const positional = (index: number, name: string): string =>
-  parsed.positionals[index] ?? fail(`Missing <${name}>.`);
+const positional = (index: number, name: string): string => {
+  const value = positionals[index];
+  if (value === undefined) throw new UsageError(`Missing <${name}>.`);
+  return value;
+};
+
+const exists = (path: string): Promise<boolean> =>
+  access(path).then(
+    () => true,
+    () => false,
+  );
+
+const completedById = async (ctx: SnapshotContext, id: string): Promise<SnapshotRecord> => {
+  const { completed } = await listSnapshots(ctx);
+  const record = completed.find((r) => r.manifest.snapshotId === id);
+  if (!record) throw new Error(`No committed snapshot ${id} in namespace ${ctx.namespace}.`);
+  return record;
+};
+
+/** Copies the artifact to a private temp file, checks it, then moves it into place. */
+const download = async (
+  ctx: SnapshotContext,
+  manifest: BackupManifest,
+  out: string,
+  force: boolean,
+): Promise<void> => {
+  const work = await mkdtemp(join(dirname(out), ".payload-backups-download-"));
+  try {
+    const file = join(work, "database.dump");
+    await ctx.storage.get(manifest.artifact.key, file);
+    const { size } = await stat(file);
+    if (size !== manifest.artifact.size || (await sha256File(file)) !== manifest.artifact.sha256) {
+      throw new Error(`Snapshot ${manifest.snapshotId} artifact does not match its manifest.`);
+    }
+    if (force) {
+      await rename(file, out);
+    } else {
+      // link fails when the path exists, so a file created during the download is never replaced.
+      await link(file, out).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "EEXIST") {
+          throw new UsageError(`${out} already exists. Pass --force to replace it.`);
+        }
+        throw error;
+      });
+    }
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+};
+
+const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
+  const id = positional(1, "id");
+  if (!values.yes && !isInteractive()) {
+    throw new UsageError(
+      "Restore needs confirmation: run in a terminal, or pass --yes and --confirm-target <database> in scripts. Nothing changed.",
+    );
+  }
+  const targetUrl = requireEnv("PAYLOAD_BACKUPS_TARGET_URL");
+  const target: PostgresSource = { connectionString: targetUrl };
+  const database = libpqEnvironment(targetUrl).PGDATABASE;
+  if (!database) throw new UsageError("PAYLOAD_BACKUPS_TARGET_URL must name a database.");
+  const confirmTarget = values["confirm-target"];
+  if (confirmTarget !== undefined && confirmTarget !== database) {
+    throw new UsageError(`--confirm-target does not match the target database. Nothing changed.`);
+  }
+  const manifest = await verifySnapshot(ctx, id);
+  const empty = await isEmptyPostgresDatabase(target);
+  const targetName = redactedTarget(targetUrl);
+  if (!empty) {
+    throw new UsageError(
+      `Target ${targetName} already has user tables. Restore needs an empty database. Nothing changed.`,
+    );
+  }
+  say(
+    [
+      `Source snapshot: ${manifest.snapshotId} (created ${manifest.createdAt}, ${manifest.artifact.size} bytes)`,
+      `Target: ${targetName}`,
+      "Verification: passed",
+      "Target is empty: yes",
+    ].join("\n"),
+  );
+  if (values.yes) {
+    if (confirmTarget !== database) {
+      throw new UsageError(
+        `--yes needs --confirm-target ${database} for restore. Nothing changed.`,
+      );
+    }
+  } else {
+    await confirmAction({
+      yes: false,
+      expected: database,
+      question: `Type the target database name "${database}" to restore into it: `,
+    });
+  }
+  await restoreSnapshot(ctx, id, target);
+  emit({ restored: id, target: targetName }, `Restored ${id} into ${targetName}.`);
+  return 0;
+};
+
+const commandPrune = async (ctx: SnapshotContext): Promise<number> => {
+  const plan = await planPrune(ctx);
+  const ids = plan.delete.map((r) => r.manifest.snapshotId);
+  const bytes = plan.delete.reduce((sum, r) => sum + r.storedBytes, 0);
+  if (values["dry-run"]) {
+    emit(
+      { delete: ids, reclaimableBytes: bytes },
+      ids.length
+        ? `Would delete ${ids.length} snapshot(s), reclaiming ${bytes} bytes:\n${ids.join("\n")}`
+        : "Nothing to prune.",
+    );
+    return 0;
+  }
+  if (ids.length === 0) {
+    emit({ deleted: [] }, "Nothing to prune.");
+    return 0;
+  }
+  say(`Plan: delete ${ids.length} snapshot(s), reclaiming ${bytes} bytes:\n${ids.join("\n")}`);
+  await confirmAction({
+    yes: values.yes,
+    question: "Delete these snapshots? Type y to confirm [y/N]: ",
+  });
+  const deleted = await pruneSnapshots(ctx);
+  emit(
+    { deleted },
+    deleted.length ? `Deleted ${deleted.length} snapshot(s).` : "Nothing to prune.",
+  );
+  return 0;
+};
+
+const commandDoctor = async (): Promise<number> => {
+  const root = values["storage-dir"] ?? process.env.PAYLOAD_BACKUPS_STORAGE_DIR;
+  if (!root) throw new UsageError("--storage-dir is required.");
+  const namespace = values.namespace ?? process.env.PAYLOAD_BACKUPS_NAMESPACE;
+  if (!namespace) throw new UsageError("--namespace is required.");
+  const maxBytes = values["max-bytes"] === undefined ? undefined : Number(values["max-bytes"]);
+  const checks = await runDoctor({
+    storageRoot: root,
+    namespace,
+    storage: createFilesystemStorage(root),
+    maxBytes,
+  });
+  const failed = checks.some((check) => check.status === "fail");
+  emit(
+    { healthy: !failed, checks },
+    checks
+      .map(
+        (check) =>
+          `[${check.status}] ${check.name}: ${check.message}${
+            check.remediation ? `\n       fix: ${check.remediation}` : ""
+          }`,
+      )
+      .join("\n"),
+  );
+  return failed ? 1 : 0;
+};
+
+const commandInit = async (): Promise<number> => {
+  const kind = positional(1, "generator");
+  if (kind !== "cloudflare") throw new UsageError(`Unknown generator "${kind}".`);
+  const targetDir = values["target-dir"] ?? "payload-backups-cloudflare";
+  if (values.overwrite) {
+    await confirmAction({
+      yes: values.yes,
+      question: `Overwrite existing files in ${resolve(targetDir)}? Type y to confirm [y/N]: `,
+    });
+  }
+  const written = await generateCloudflareProject({ targetDir, overwrite: values.overwrite });
+  emit({ written }, `Wrote ${written.length} file(s):\n${written.join("\n")}`);
+  return 0;
+};
 
 const main = async (): Promise<number> => {
-  if (parsed.values.help || parsed.positionals.length === 0) {
+  if (values.help) {
     process.stdout.write(USAGE);
-    return parsed.values.help ? 0 : 2;
+    return 0;
   }
-  const [command] = parsed.positionals;
-  const json = parsed.values.json;
-  const ctx = contextFromOptions();
-
+  if (positionals.length === 0) {
+    process.stdout.write(USAGE);
+    return 2;
+  }
+  const [command] = positionals;
   switch (command) {
+    case "doctor":
+      return commandDoctor();
+    case "init":
+      return commandInit();
     case "list": {
-      const { completed, incomplete } = await listSnapshots(ctx);
+      const { completed, incomplete } = await listSnapshots(contextFromOptions());
       const rows = completed.map((r) => ({
         id: r.manifest.snapshotId,
         createdAt: r.manifest.createdAt,
@@ -120,7 +309,6 @@ const main = async (): Promise<number> => {
         pinned: r.pinned,
       }));
       emit(
-        json,
         { snapshots: rows, incomplete: incomplete.map((i) => i.id) },
         rows.length === 0
           ? "No completed snapshots."
@@ -134,11 +322,11 @@ const main = async (): Promise<number> => {
       return 0;
     }
     case "create": {
-      const url = requireEnv("PAYLOAD_BACKUPS_DATABASE_URL");
-      const source: PostgresSource = { connectionString: url };
-      const manifest = await createSnapshot(ctx, source);
+      const source: PostgresSource = {
+        connectionString: requireEnv("PAYLOAD_BACKUPS_DATABASE_URL"),
+      };
+      const manifest = await createSnapshot(contextFromOptions(), source);
       emit(
-        json,
         {
           id: manifest.snapshotId,
           bytes: manifest.artifact.size,
@@ -148,64 +336,57 @@ const main = async (): Promise<number> => {
       );
       return 0;
     }
-    case "verify": {
-      const manifest = await verifySnapshot(ctx, positional(1, "id"));
-      emit(json, { id: manifest.snapshotId, verified: true }, `Verified ${manifest.snapshotId}.`);
-      return 0;
-    }
-    case "prune": {
-      if (parsed.values["dry-run"]) {
-        const plan = await planPrune(ctx);
-        const bytes = plan.delete.reduce((sum, r) => sum + r.storedBytes, 0);
-        emit(
-          json,
-          { delete: plan.delete.map((r) => r.manifest.snapshotId), reclaimableBytes: bytes },
-          plan.delete.length
-            ? `Would delete ${plan.delete.length} snapshot(s), reclaiming ${bytes} bytes:\n${plan.delete.map((r) => r.manifest.snapshotId).join("\n")}`
-            : "Nothing to prune.",
-        );
-        return 0;
-      }
-      const removed = await pruneSnapshots(ctx);
-      emit(
-        json,
-        { deleted: removed },
-        removed.length ? `Deleted ${removed.length} snapshot(s).` : "Nothing to prune.",
-      );
-      return 0;
-    }
-    case "pin": {
-      await pinSnapshot(ctx, positional(1, "id"));
-      emit(json, { pinned: parsed.positionals[1] }, `Pinned ${parsed.positionals[1]}.`);
-      return 0;
-    }
-    case "unpin": {
-      await unpinSnapshot(ctx, positional(1, "id"));
-      emit(json, { unpinned: parsed.positionals[1] }, `Unpinned ${parsed.positionals[1]}.`);
-      return 0;
-    }
-    case "restore": {
+    case "download": {
       const id = positional(1, "id");
-      const targetUrl = requireEnv("PAYLOAD_BACKUPS_TARGET_URL");
-      const target = { connectionString: targetUrl };
-      const database = libpqEnvironment(targetUrl).PGDATABASE;
-      const confirm = parsed.values["confirm-target"];
-      if (!database || confirm !== database) {
-        fail(
-          `Refusing to restore: pass --confirm-target ${database ?? "<database>"} to confirm the target database.`,
+      const ctx = contextFromOptions();
+      const record = await completedById(ctx, id);
+      const out = resolve(values.out ?? `${id}.dump`);
+      if (!values.force && (await exists(out))) {
+        throw new UsageError(
+          `${out} already exists. Pass --force to replace it, or --out for another path.`,
         );
       }
-      const manifest = await restoreSnapshot(ctx, id, target);
-      emit(
-        json,
-        { restored: manifest.snapshotId, target: redactedTarget(targetUrl) },
-        `Restored ${manifest.snapshotId} into ${redactedTarget(targetUrl)}.`,
-      );
+      await download(ctx, record.manifest, out, values.force);
+      emit({ id, path: out, bytes: record.manifest.artifact.size }, `Downloaded ${id} to ${out}.`);
       return 0;
     }
+    case "verify": {
+      const manifest = await verifySnapshot(contextFromOptions(), positional(1, "id"));
+      emit({ id: manifest.snapshotId, verified: true }, `Verified ${manifest.snapshotId}.`);
+      return 0;
+    }
+    case "prune":
+      return commandPrune(contextFromOptions());
+    case "pin":
+    case "unpin": {
+      const id = positional(1, "id");
+      const ctx = contextFromOptions();
+      if (command === "pin") await pinSnapshot(ctx, id);
+      else await unpinSnapshot(ctx, id);
+      const key = command === "pin" ? "pinned" : "unpinned";
+      emit({ [key]: id }, `${command === "pin" ? "Pinned" : "Unpinned"} ${id}.`);
+      return 0;
+    }
+    case "restore":
+      return commandRestore(contextFromOptions());
     default:
-      return fail(`Unknown command "${command}".`);
+      throw new UsageError(`Unknown command "${command}".`);
   }
+};
+
+const report = (error: unknown): number => {
+  const usage = error instanceof UsageError;
+  const message = error instanceof Error ? error.message : String(error);
+  if (json) {
+    process.stderr.write(`${JSON.stringify({ error: message })}\n`);
+  } else {
+    process.stderr.write(
+      usage
+        ? `${message}\nRun payload-backups --help for usage.\n`
+        : `payload-backups: ${message}\n`,
+    );
+  }
+  return usage ? 2 : 1;
 };
 
 main().then(
@@ -213,13 +394,6 @@ main().then(
     process.exitCode = code;
   },
   (error: unknown) => {
-    if (error instanceof UsageError) {
-      process.stderr.write(`${error.message}\n\n${USAGE}`);
-      process.exitCode = 2;
-      return;
-    }
-    const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`payload-backups: ${message}\n`);
-    process.exitCode = 1;
+    process.exitCode = report(error);
   },
 );
