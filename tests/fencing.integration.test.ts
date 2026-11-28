@@ -254,19 +254,19 @@ suite("review regressions: upload window and state read faults (real PostgreSQL)
       coordinationSafe: true,
       put: async (key, file, options) => {
         if (key.endsWith("/manifest.json")) manifestSeen = true;
-        else if (manifestSeen && key.includes("/state/") && !injected) armed = true;
+        else if (manifestSeen && key.includes("/coordination/") && !injected) armed = true;
         return base.put(key, file, options);
       },
-      get: base.get,
-      stat: base.stat,
-      delete: base.delete,
-      list: (prefix) => {
-        if (armed && !injected) {
+      get: async (key, file, options) => {
+        if (armed && !injected && key.includes("/coordination/")) {
           injected = true;
           throw new Error("transient read failure");
         }
-        return base.list(prefix);
+        return base.get(key, file, options);
       },
+      stat: base.stat,
+      delete: base.delete,
+      list: base.list,
     };
     const ctx: SnapshotContext = { storage: flaky, namespace: ns };
     await expect(createSnapshot(ctx, { connectionString: source })).resolves.toMatchObject({});
@@ -326,7 +326,7 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
       put: async (key, file, options) => {
         if (key.endsWith("/manifest.json")) manifestSeen = true;
         const applied = await base.put(key, file, options);
-        if (manifestSeen && key.includes("/state/") && !lost) {
+        if (manifestSeen && key.includes("/coordination/") && !lost) {
           lost = true;
           throw new Error("response lost after the commit was applied");
         }

@@ -12,28 +12,33 @@
  *   this package and must document a bounded upload window instead.
  * - An outcome that the client did not receive (timeout, lost response) is ambiguous. The caller
  *   must not conclude that the write failed from a missing object. Publication is decided only by
- *   the newest coordination state version, read back after the ambiguous write.
+ *   the authoritative coordination object, read back after the ambiguous write (see docs/coordination.md).
  * - A create (`overwrite: false`) whose request was abandoned must not become visible later. Otherwise
  *   a read-back that concluded "not applied" could be contradicted after the fact. Adapters that cannot
  *   guarantee this must say so in their documentation and must not be used for coordination state.
  * - `list` returns every key under the prefix, with no reliance on ordering.
  */
 
-export type StoredObjectInfo = { key: string; size: number };
+export type StoredObjectInfo = { key: string; size: number; etag?: string };
+
+/**
+ * `overwrite: false` creates the key only if absent. `ifMatch` replaces the object only if its current
+ * ETag equals `ifMatch`; a mismatch fails with `BackupStorageError("changed")`.
+ */
+export type PutOptions =
+  | { overwrite: false; signal?: AbortSignal }
+  | { ifMatch: string; signal?: AbortSignal };
 
 export type BackupStorageAdapter = {
   readonly name: string;
   /**
-   * True only when the adapter's conditional creates are atomic AND an abandoned or timed-out create can
-   * never become visible after the caller has concluded it did not apply. Coordination state mutations
-   * require this; an adapter that does not declare it fails closed for those mutations. Reads are allowed.
+   * True only when the adapter's conditional writes are atomic against committed state, `get` returns an
+   * ETag that changes on every write, and a request the caller abandoned is either rejected or resolved
+   * by the protocol's read-back, never by the caller's timeout. Coordination state mutations require this.
+   * An adapter that does not declare it fails closed for those mutations. Reads are allowed.
    */
   readonly coordinationSafe?: boolean;
-  put(
-    key: string,
-    sourceFile: string,
-    options: { overwrite: false; signal?: AbortSignal },
-  ): Promise<StoredObjectInfo>;
+  put(key: string, sourceFile: string, options: PutOptions): Promise<StoredObjectInfo>;
   get(
     key: string,
     destinationFile: string,
@@ -50,7 +55,9 @@ export type BackupStorageErrorCode =
   | "invalid-key"
   | "invalid-namespace"
   | "locked"
-  | "ambiguous";
+  | "ambiguous"
+  | "changed"
+  | "busy";
 
 export class BackupStorageError extends Error {
   readonly code: BackupStorageErrorCode;

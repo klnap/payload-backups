@@ -213,7 +213,7 @@ const reservedCharge = (state: NamespaceState, physical: Physical, now: number):
 
 /**
  * Admission guard for a reservation. Runs against the freshest state inside the write, so the check
- * and the reservation are one state version. Refuses when physical bytes plus open reservations plus
+ * and the reservation are one authoritative state. Refuses when physical bytes plus open reservations plus
  * the new reservation exceed the budget.
  */
 export const admitReservation =
@@ -314,7 +314,7 @@ const objectKeysOf = async (ctx: SnapshotContext, id: string): Promise<string[]>
 };
 
 /**
- * Deletion refusals, checked on one state version. A snapshot already being deleted is allowed, so a
+ * Deletion refusals, checked on one authoritative state. A snapshot already being deleted is allowed, so a
  * later call finishes its removal. Only the pin refusal can be overridden.
  */
 const assertDeletable = (state: NamespaceState, id: string, allowPinned: boolean): void => {
@@ -345,7 +345,7 @@ const assertDeletable = (state: NamespaceState, id: string, allowPinned: boolean
 };
 
 /**
- * Logs the delete first. Only a state version with status `deleting` authorizes removing objects, and
+ * Logs the delete first. Only a state with status `deleting` authorizes removing objects, and
  * physical removal can be resumed by any later holder if this one stops midway. The entry is purged
  * only after its objects are gone.
  */
@@ -477,7 +477,7 @@ const reserveCapacity = async (
  * Creates one snapshot under the namespace lease.
  *
  * Order: dump, reservation with admission, guarded uploads, commit, retention, reserve.
- * Publication is the committed state version alone. Uploads happen before it, so a holder that loses
+ * Publication is the committed state alone. Uploads happen before it, so a holder that loses
  * its lease during upload leaves only orphaned bytes, which stay reserved until the upload window closes.
  */
 export const createSnapshot = (

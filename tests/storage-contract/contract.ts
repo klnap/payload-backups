@@ -61,7 +61,7 @@ export const runStorageContract = (
       const info = await adapter.put(key, small, { overwrite: false });
       expect(info).toEqual({ key, size: 14 });
       const dest = join(work, "small.out");
-      expect(await adapter.get(key, dest)).toEqual({ key, size: 14 });
+      expect(await adapter.get(key, dest)).toMatchObject({ key, size: 14 });
       expect(await readFile(dest, "utf8")).toBe("hello contract");
     });
 

@@ -82,6 +82,9 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
       region: "auto",
       endpoint: `https://${options.accountId}.r2.cloudflarestorage.com`,
       forcePathStyle: true,
+      // The adapter retries transient failures itself and records them as ambiguous. SDK retries would
+      // hide a committed write behind a later 412, so they are off.
+      maxAttempts: 1,
       credentials: { accessKeyId: options.accessKeyId, secretAccessKey: options.secretAccessKey },
       // R2 rejects some default SDK checksum headers; send checksums only when required.
       requestChecksumCalculation: "WHEN_REQUIRED",
@@ -265,20 +268,56 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
     }
   };
 
+  /**
+   * Replaces the object only while its ETag is `ifMatch`. One request, no adapter retry: a 412 is a
+   * definitive refusal, and any other failure is an outcome the caller must resolve from the object.
+   */
+  const putConditional = async (
+    Key: string,
+    sourceFile: string,
+    size: number,
+    ifMatch: string,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    if (size > SINGLE_PUT_LIMIT) {
+      throw r2Error(
+        "invalid-key",
+        `Conditional replacement of "${Key}" exceeds a single PutObject.`,
+      );
+    }
+    const Body = createReadStream(sourceFile);
+    try {
+      await call(
+        new PutObjectCommand({ Bucket, Key, Body, ContentLength: size, IfMatch: ifMatch }),
+        signal,
+      );
+    } catch (error) {
+      if (statusOf(error) === 412) {
+        throw r2Error("changed", `Storage key "${Key}" changed since it was read.`);
+      }
+      if (statusOf(error) === 409 || (error as SdkError).name === "ObjectLockedByBucketPolicy") {
+        throw r2Error("locked", `Storage key "${Key}" is protected by a bucket lock.`);
+      }
+      throw error;
+    } finally {
+      Body.destroy();
+    }
+  };
+
   return {
     name: "cloudflare-r2",
-    // Not declared: R2 documents atomic conditional writes, but an interrupted write may still commit later,
-    // and the coordination protocol does not yet tolerate that. Mutations fail closed until it does.
+    // Declared only when the coordination protocol's live-R2 contract holds (see docs/coordination.md).
     coordinationSafe: false,
 
     async put(key, sourceFile, putOptions) {
       assertSafeKey(key);
-      if (putOptions.overwrite !== false) {
-        throw new BackupStorageError("invalid-key", "R2 storage only supports overwrite: false.");
-      }
       const signal = putOptions.signal;
       signal?.throwIfAborted();
       const { size } = await stat(sourceFile);
+      if ("ifMatch" in putOptions) {
+        await putConditional(key, sourceFile, size, putOptions.ifMatch, signal);
+        return { key, size };
+      }
       const writeId = randomUUID();
       if (size <= SINGLE_PUT_LIMIT) {
         await putSingle(key, sourceFile, size, writeId, signal);
@@ -293,10 +332,11 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
       const signal = getOptions?.signal;
       const response = await withRetry(
         () =>
-          call<{ Body?: { transformToWebStream(): WebReadableStream }; ContentLength?: number }>(
-            new GetObjectCommand({ Bucket, Key: key }),
-            signal,
-          ),
+          call<{
+            Body?: { transformToWebStream(): WebReadableStream };
+            ContentLength?: number;
+            ETag?: string;
+          }>(new GetObjectCommand({ Bucket, Key: key }), signal),
         signal,
       ).catch((error: unknown) => {
         if (isMissing(error)) {
@@ -322,7 +362,7 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
         }
         signal?.throwIfAborted();
         await rename(temp, destinationFile);
-        return { key, size: written };
+        return { key, size: written, etag: response.ETag };
       } finally {
         await unlink(temp).catch(() => undefined);
       }

@@ -2,44 +2,48 @@ import { randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertNamespace, type BackupStorageAdapter } from "./storage.js";
+import { assertNamespace, type BackupStorageAdapter, BackupStorageError } from "./storage.js";
 
 /**
- * Coordination state: the single authority for namespace state.
+ * Coordination state: one authoritative object, `<ns>/coordination/state.json`.
  *
- * Model. The authoritative state is a bounded JSON object per version, `<ns>/state/<version>.json`.
- * Version V+1 is written only by creating that object with a no-overwrite put, so at most one
- * writer can create it. That create is a compare-and-swap on the version number. A writer reads the
- * highest version, computes the next state, and creates V+1. If V+1 exists, another writer won: the
- * writer re-reads and recomputes. Nothing is ever overwritten.
+ * Writes. A change reads the object and its ETag, computes the next state, and replaces the object with
+ * If-Match on that ETag. The first state is created with no-overwrite. Every write carries a fresh random
+ * `changeId`, so identical content never repeats an ETag (no ABA). The object is never deleted, so no
+ * version number is ever reused and nothing can be resurrected.
  *
- * Authority. Every write re-checks the lease (epoch and token) against the freshest version it reads,
- * inside the same create loop. A superseded holder either fails its create or is rejected on the
- * re-check, so it cannot publish or delete, even if its storage writes succeed.
+ * Ambiguity. A write whose outcome the caller did not receive (error, timeout, abort, lost response) may
+ * still commit later, because it only needs the object to still carry its base ETag. The caller therefore
+ * resolves it from the authoritative object, not from a timer:
+ * - if the object's history (its `changeId` and the `recent` ids before it) contains the write's id, the
+ *   write was applied;
+ * - if the history reaches the write's base and the next id is not the write's, another change took the
+ *   base's place, so the write is not applied and can never apply (its ETag no longer exists);
+ * - if the base is still the head, the write could still commit. The resolver first replaces the base
+ *   with a no-op state (fence), which makes the write impossible for good, then reads again;
+ * - if the history no longer reaches the base, the outcome is `unknown` and the caller must not assume
+ *   either result.
  *
- * Reads. A read lists the state prefix, takes the highest version, and fetches it. Cost depends on
- * the retained versions and the size of one state object, never on the number of past writes.
+ * Authority. Every change re-checks the lease (epoch and token) against the object it is about to replace.
+ * A superseded holder's write fails its ETag condition or is refused on that check. Fencing therefore does
+ * not depend on any clock.
  *
- * Retention. After a successful create at V, versions up to V-9 are deleted. Readers use only the
- * highest version and writers create only above it, so a deleted version is never needed again.
+ * Reads. One GET of the object. Its size is proportional to live snapshots and open reservations, not to
+ * history: committed-and-deleted snapshots are removed from it.
  *
- * Timing assumption: lease expiry uses the clocks of the runners. Clock skew shorter than
- * `SKEW_MARGIN_MS` is required. A holder that is delayed beyond its reservation deadline must stop
- * uploading (enforced by `reservedUntil`). Its in-flight bytes are then counted by listing, and only
- * while they are physically present.
+ * Time. Clocks only bound liveness: a lease can be taken over after its expiry plus `SKEW_MARGIN_MS`, and a
+ * holder refuses to start a write after its own expiry. A wrong clock can delay or refuse work; it cannot
+ * let a superseded holder change the state.
  */
 
 export class LeaseError extends Error {
-  /** "unknown": a state version may have been written, but the outcome could not be read. */
+  /** "unknown": the write may or may not have been applied and the state could not decide it. */
   readonly code: "busy" | "lost" | "unknown" | "unsafe-storage";
-  /** The state version the failed write was trying to create, when known. */
-  readonly version: number | undefined;
 
-  constructor(code: LeaseError["code"], message: string, version?: number) {
+  constructor(code: LeaseError["code"], message: string) {
     super(message);
     this.name = "LeaseError";
     this.code = code;
-    this.version = version;
   }
 }
 
@@ -64,10 +68,10 @@ export type SnapshotState =
   | { status: "deleting"; createdAt: number; bytes: number; pinned: boolean };
 
 export type NamespaceState = {
-  /** Random per write. Lets an ambiguous create be confirmed by reading the version back. */
+  /** Random per write. Identifies this write in the object and in later writes' `recent` history. */
   changeId: string;
-  /** changeId of the version this one was computed from. Links versions into one chain. */
-  prevChangeId: string;
+  /** changeIds of the states before this one, newest first. "" stands for "no object yet". */
+  recent: string[];
   epoch: number;
   lease: LeaseRecord | undefined;
   snapshots: Record<string, SnapshotState>;
@@ -99,29 +103,33 @@ export type Lease = {
   /** Throws `LeaseError("lost")` unless this lease is the active epoch right now. */
   assertHeld: () => Promise<void>;
   /**
-   * Applies a change under this lease as the next state version. Throws `LeaseError("lost")` if the
-   * lease was superseded or expired, and `LeaseError("unknown")` if the outcome cannot be confirmed.
+   * Applies a change under this lease. Throws `LeaseError("lost")` if the lease was superseded or expired,
+   * and `LeaseError("unknown")` if the outcome cannot be decided from the authoritative state.
    */
   record: (change: StateChange, guard?: StateGuard) => Promise<void>;
 };
 
 const MAX_WRITE_ATTEMPTS = 64;
 const READ_ATTEMPTS = 3;
-/** Versions kept behind the highest one: V-8..V. */
-const RETAINED_VERSIONS = 9;
+const RESOLVE_ATTEMPTS = 8;
+/** changeIds kept behind the head. A write is resolved exactly while its base is within this history. */
+const RECENT_CHANGES = 16;
 /**
  * Extra margin a taker must wait beyond the previous expiry. It covers bounded clock skew between
- * runners. A taker whose clock runs ahead by more than this margin can still break fencing.
+ * runners. It bounds liveness only: fencing does not depend on it.
  */
 export const SKEW_MARGIN_MS = 60_000;
+/** Bound on one state write. A longer write is abandoned and resolved from the object, not assumed to fail. */
+const WRITE_DEADLINE_MS = SKEW_MARGIN_MS / 2;
+const STATE_KEY_SUFFIX = "coordination/state.json";
+
 const nowMs = (ctx: LeaseContext) => (ctx.now ?? (() => new Date()))().getTime();
-const stateKey = (ns: string, version: number) =>
-  `${ns}/state/${String(version).padStart(12, "0")}.json`;
-const versionPattern = (ns: string) => new RegExp(`^${ns}/state/(\\d{12})\\.json$`);
+const stateKey = (ns: string) => `${ns}/${STATE_KEY_SUFFIX}`;
+const newChangeId = () => randomBytes(16).toString("hex");
 
 const emptyState = (): NamespaceState => ({
   changeId: "",
-  prevChangeId: "",
+  recent: [],
   epoch: 0,
   lease: undefined,
   snapshots: {},
@@ -131,7 +139,8 @@ const parseState = (text: string): NamespaceState => {
   const value = JSON.parse(text) as Partial<NamespaceState>;
   if (
     typeof value.changeId !== "string" ||
-    typeof value.prevChangeId !== "string" ||
+    !Array.isArray(value.recent) ||
+    !value.recent.every((id) => typeof id === "string") ||
     !Number.isSafeInteger(value.epoch) ||
     typeof value.snapshots !== "object" ||
     value.snapshots === null
@@ -141,48 +150,23 @@ const parseState = (text: string): NamespaceState => {
   return value as NamespaceState;
 };
 
-const loadVersion = async (
-  storage: BackupStorageAdapter,
-  namespace: string,
-  version: number,
-): Promise<NamespaceState> => {
-  const dir = await mkdtemp(join(tmpdir(), "pb-state-"));
-  try {
-    const file = join(dir, "state.json");
-    await storage.get(stateKey(namespace, version), file);
-    return parseState(await readFile(file, "utf8"));
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-};
+/** The authoritative object and its ETag. `etag` is undefined while no object exists. */
+export type Head = { etag: string | undefined; state: NamespaceState };
 
-const readLatest = async (
-  storage: BackupStorageAdapter,
-  namespace: string,
-): Promise<{ version: number; state: NamespaceState }> => {
-  const pattern = versionPattern(namespace);
-  let latest = 0;
-  for await (const object of storage.list(`${namespace}/state/`)) {
-    const match = pattern.exec(object.key);
-    if (match) latest = Math.max(latest, Number(match[1]));
-  }
-  if (latest === 0) return { version: 0, state: emptyState() };
-  return { version: latest, state: await loadVersion(storage, namespace, latest) };
-};
+/** changeIds from the head back to the oldest kept state. Absence is the sentinel "". */
+const historyOf = (head: Head): string[] =>
+  head.etag === undefined ? [""] : [head.state.changeId, ...head.state.recent];
 
-/**
- * Reads the highest state version. A version pruned between the listing and the fetch is a normal
- * race, so the read is retried; a read that keeps failing is thrown, never assumed to be empty.
- */
+/** One GET of the authoritative object, retried on transient failure. An absent object reads as empty. */
 export const readState = async (
   storage: BackupStorageAdapter,
   namespace: string,
-): Promise<{ version: number; state: NamespaceState }> => {
+): Promise<Head> => {
   assertNamespace(namespace);
   let lastError: unknown;
   for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
     try {
-      return await readLatest(storage, namespace);
+      return await readObject(storage, namespace);
     } catch (error) {
       lastError = error;
     }
@@ -190,139 +174,117 @@ export const readState = async (
   throw lastError;
 };
 
-/**
- * Bound on one state write. It is kept below half the skew margin: a create that started before a
- * holder's expiry is aborted before any successor can take over, and an aborted create must never
- * become visible (storage contract).
- */
-const WRITE_DEADLINE_MS = SKEW_MARGIN_MS / 2;
-
-const createVersion = async (
-  storage: BackupStorageAdapter,
-  namespace: string,
-  version: number,
-  state: NamespaceState,
-): Promise<void> => {
+const readObject = async (storage: BackupStorageAdapter, namespace: string): Promise<Head> => {
   const dir = await mkdtemp(join(tmpdir(), "pb-state-"));
   try {
     const file = join(dir, "state.json");
-    await writeFile(file, `${JSON.stringify(state)}\n`);
-    await storage.put(stateKey(namespace, version), file, {
-      overwrite: false,
-      signal: AbortSignal.timeout(WRITE_DEADLINE_MS),
-    });
+    let info: { etag?: string };
+    try {
+      info = await storage.get(stateKey(namespace), file);
+    } catch (error) {
+      if (error instanceof BackupStorageError && error.code === "not-found") {
+        return { etag: undefined, state: emptyState() };
+      }
+      throw error;
+    }
+    if (info.etag === undefined) {
+      throw new Error(`Storage adapter "${storage.name}" returned no ETag for coordination state.`);
+    }
+    return { etag: info.etag, state: parseState(await readFile(file, "utf8")) };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 };
 
-/** Best effort: a failed prune leaves extra versions, never a wrong state, so its errors are ignored. */
-const pruneVersions = async (
+/** Creates the object when `etag` is undefined, otherwise replaces it only while its ETag still matches. */
+const writeState = async (
   storage: BackupStorageAdapter,
   namespace: string,
-  latest: number,
+  state: NamespaceState,
+  etag: string | undefined,
 ): Promise<void> => {
+  const dir = await mkdtemp(join(tmpdir(), "pb-state-"));
   try {
-    const pattern = versionPattern(namespace);
-    for await (const object of storage.list(`${namespace}/state/`)) {
-      const match = pattern.exec(object.key);
-      if (match && Number(match[1]) <= latest - RETAINED_VERSIONS) {
-        await storage.delete(object.key);
-      }
-    }
-  } catch {
-    // Retried by the next successful write.
-  }
-};
-
-/**
- * Decides whether an ambiguous create (error after the request may have been sent) was applied.
- * Only the stored version carrying this write's change ID counts. An unreadable outcome is never
- * assumed to be a failure or a success.
- */
-/**
- * Throws `LeaseError("lost")` unless version `version` (written with `changeId`) is part of the current
- * chain. Part of the chain means: it is the head, or the next version exists and links back to it.
- * A next version that does not link back, or a missing next version while the head is ahead, means the
- * write was superseded (for example, a stale create after pruning) and must not be reported as applied.
- */
-const requireLinked = async (
-  storage: BackupStorageAdapter,
-  namespace: string,
-  version: number,
-  changeId: string,
-): Promise<void> => {
-  const head = await readState(storage, namespace);
-  if (head.version === version) return;
-  const next = await storage.stat(stateKey(namespace, version + 1));
-  if (next) {
-    const successor = await loadVersion(storage, namespace, version + 1);
-    if (successor.prevChangeId === changeId) return;
-  }
-  throw new LeaseError(
-    "lost",
-    `State version ${version} of ${namespace} is not part of the current chain: a successor does not link to it.`,
-  );
-};
-
-const confirmVersion = async (
-  storage: BackupStorageAdapter,
-  namespace: string,
-  version: number,
-  changeId: string,
-): Promise<boolean> => {
-  try {
-    const latest = await readState(storage, namespace);
-    if (latest.version < version) return false;
-    const written =
-      latest.version === version ? latest.state : await loadVersion(storage, namespace, version);
-    return written.changeId === changeId;
-  } catch (error) {
-    throw new LeaseError(
-      "unknown",
-      `State version ${version} of ${namespace} may have been written, but its outcome could not be read: ${String(error)}`,
-      version,
+    const file = join(dir, "state.json");
+    await writeFile(file, `${JSON.stringify(state)}\n`);
+    const signal = AbortSignal.timeout(WRITE_DEADLINE_MS);
+    await storage.put(
+      stateKey(namespace),
+      file,
+      etag === undefined ? { overwrite: false, signal } : { ifMatch: etag, signal },
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 };
 
+/** A definite refusal: the object was not written. Any other failure may still have written it. */
+const isRefused = (error: unknown): boolean =>
+  error instanceof BackupStorageError &&
+  (error.code === "exists" || error.code === "changed" || error.code === "locked");
+
+const fenced = (state: NamespaceState): NamespaceState => ({
+  ...state,
+  changeId: newChangeId(),
+  recent: [state.changeId, ...state.recent].slice(0, RECENT_CHANGES),
+});
+
 /**
- * Applies `apply` to the freshest state and creates the next version. Returns the written state, or
- * undefined when `apply` makes no change. A lost create race re-reads and recomputes.
+ * Decides an ambiguous write from the authoritative object. Returns true when the write is applied and
+ * false when it is not, and it can never apply afterwards: its base ETag is no longer the object's.
+ */
+const resolveWrite = async (
+  storage: BackupStorageAdapter,
+  namespace: string,
+  changeId: string,
+  base: Head,
+): Promise<boolean> => {
+  const baseChange = base.etag === undefined ? "" : base.state.changeId;
+  const unknown = (reason: string) =>
+    new LeaseError("unknown", `Outcome of a write to ${namespace} is unknown: ${reason}`);
+  for (let attempt = 0; attempt < RESOLVE_ATTEMPTS; attempt++) {
+    const head = await readState(storage, namespace).catch((error: unknown) => {
+      throw unknown(String(error));
+    });
+    const history = historyOf(head);
+    if (history.includes(changeId)) return true;
+    const at = history.indexOf(baseChange);
+    if (at < 0) throw unknown("the history no longer reaches the base state");
+    if (at > 0) return false;
+    // The base is still the head: the write could still commit. A fence replaces the base for good.
+    await writeState(storage, namespace, fenced(head.state), head.etag).catch(() => undefined);
+  }
+  throw unknown("the base state kept being the head while fencing");
+};
+
+/**
+ * Applies `apply` to the freshest state and replaces the object with the result. Returns the written
+ * state, or undefined when `apply` makes no change. A refused write re-reads and recomputes.
  */
 const transition = async (
   storage: BackupStorageAdapter,
   namespace: string,
   apply: (state: NamespaceState) => Promise<NamespaceState | undefined>,
-  beforeCreate?: () => void,
+  beforeWrite?: () => void,
 ): Promise<NamespaceState | undefined> => {
   for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
-    const { version, state } = await readState(storage, namespace);
-    const draft = await apply(state);
+    const head = await readState(storage, namespace);
+    const draft = await apply(head.state);
     if (!draft) return undefined;
     const next: NamespaceState = {
       ...draft,
-      changeId: randomBytes(16).toString("hex"),
-      prevChangeId: state.changeId,
+      changeId: newChangeId(),
+      recent: historyOf(head).slice(0, RECENT_CHANGES),
     };
-    // Checked as late as possible: a stall between this check and the create is bounded by WRITE_DEADLINE_MS.
-    beforeCreate?.();
+    // Checked as late as possible: a stall between this check and the write is bounded by WRITE_DEADLINE_MS.
+    beforeWrite?.();
     try {
-      await createVersion(storage, namespace, version + 1, next);
+      await writeState(storage, namespace, next, head.etag);
+      return next;
     } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "exists") continue;
-      if (await confirmVersion(storage, namespace, version + 1, next.changeId)) {
-        await requireLinked(storage, namespace, version + 1, next.changeId);
-        await pruneVersions(storage, namespace, version + 1);
-        return next;
-      }
-      throw error;
+      if (isRefused(error)) continue;
+      if (await resolveWrite(storage, namespace, next.changeId, head)) return next;
     }
-    // A create can succeed after a stalled writer's successors already pruned its version number. The
-    // chain check rejects such a version: it must be linked to by the next version, or be the head.
-    await requireLinked(storage, namespace, version + 1, next.changeId);
-    await pruneVersions(storage, namespace, version + 1);
-    return next;
   }
   throw new LeaseError("busy", `State contention for ${namespace}: write did not succeed.`);
 };
@@ -447,8 +409,8 @@ export const acquireLease = async (
   ttlMs: number,
 ): Promise<Lease> => {
   if (ctx.storage.coordinationSafe !== true) {
-    // Fail closed before any write: the adapter does not guarantee that a late or abandoned create
-    // cannot become visible after takeover. Read-only operations are not affected.
+    // Fail closed before any write: the adapter does not guarantee that an abandoned write cannot land
+    // after the caller has concluded it did not apply. Read-only operations are not affected.
     throw new LeaseError(
       "unsafe-storage",
       `Storage adapter "${ctx.storage.name}" does not guarantee coordination safety, so backup mutations are refused. Use an adapter whose conditional writes are verified for this protocol.`,
