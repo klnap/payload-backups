@@ -1,5 +1,6 @@
 import type { Config, PayloadRequest } from "payload";
 import { libpqEnvironment } from "../adapters/database/postgres.js";
+import { parseRecipients } from "../encryption/age.js";
 import { type BackupStorageAdapter, assertNamespace } from "../core/storage.js";
 
 export const BACKUP_TASK_SLUG = "payload-backups-run";
@@ -22,6 +23,12 @@ export type BackupsPluginOptions = {
   database?: { connectionString: string };
   /** Five-field cron in UTC. Requires `jobs.autoRun` in the Payload config. */
   schedule?: { cron: string };
+  /**
+   * Encrypts each artifact with age before upload. Public keys only: the backup runner never needs a
+   * private key. Include a recovery recipient whose identity is kept outside the application.
+   * Omitted means unencrypted artifacts, as before. See docs/encryption.md.
+   */
+  encryption?: { recipients: string[] };
   access?: {
     /** Required to queue a manual backup. Missing means denied. */
     manage?: BackupAccessFunction;
@@ -35,6 +42,7 @@ export type ResolvedBackupsOptions = {
   namespace: string;
   database?: { connectionString: string };
   schedule?: { cron: string };
+  encryption?: { recipients: string[] };
   access: { manage?: BackupAccessFunction; download?: BackupAccessFunction };
 };
 
@@ -135,6 +143,9 @@ export const resolveBackupsOptions = (
     namespace: options.namespace,
     database: options.database,
     schedule: options.schedule,
+    encryption: options.encryption && {
+      recipients: parseRecipients(options.encryption.recipients),
+    },
     access: options.access ?? {},
   };
 };

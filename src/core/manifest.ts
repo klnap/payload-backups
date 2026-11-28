@@ -18,7 +18,17 @@ export type BackupManifest = {
   format: "pg-custom";
   /** pg_dump runs inside one repeatable-read transaction, so the archive is one consistent state. */
   consistency: "transaction-snapshot";
+  /** Set when the artifact is encrypted. `artifact.size` and `sha256` then describe the ciphertext. */
   artifact: { key: string; size: number; sha256: string };
+  encryption?: ManifestEncryption;
+};
+
+/** Public metadata only. Old manifests without this field stay valid; no format bump is needed. */
+export type ManifestEncryption = {
+  format: "age-v1";
+  recipientCount: number;
+  /** SHA-256 hex of each recipient public key, in configured order. */
+  recipientFingerprints: string[];
 };
 
 /** Written last. A snapshot without a valid commit marker is not advertised. */
@@ -85,6 +95,7 @@ export const parseManifest = (text: string): BackupManifest => {
   if (!/^[a-f0-9]{64}$/.test(sha256)) {
     throw new ManifestError("Manifest artifact.sha256 must be a lowercase hex SHA-256 digest.");
   }
+  const encryption = value.encryption === undefined ? undefined : parseEncryption(value.encryption);
   return {
     formatVersion: 1,
     snapshotId: requireString(value, "snapshotId"),
@@ -96,6 +107,28 @@ export const parseManifest = (text: string): BackupManifest => {
     format: "pg-custom",
     consistency: "transaction-snapshot",
     artifact: { key: requireString(artifact, "key"), size: artifact.size, sha256 },
+    ...(encryption && { encryption }),
+  };
+};
+
+const parseEncryption = (value: unknown): ManifestEncryption => {
+  const fingerprints = isRecord(value) ? value.recipientFingerprints : undefined;
+  if (
+    !isRecord(value) ||
+    value.format !== "age-v1" ||
+    !Array.isArray(fingerprints) ||
+    fingerprints.length === 0 ||
+    value.recipientCount !== fingerprints.length ||
+    !fingerprints.every((item) => typeof item === "string" && /^[a-f0-9]{64}$/.test(item))
+  ) {
+    throw new ManifestError(
+      "Manifest encryption metadata is invalid or not supported by this build.",
+    );
+  }
+  return {
+    format: "age-v1",
+    recipientCount: fingerprints.length,
+    recipientFingerprints: fingerprints as string[],
   };
 };
 
