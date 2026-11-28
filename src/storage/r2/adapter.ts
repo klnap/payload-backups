@@ -267,6 +267,9 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
 
   return {
     name: "cloudflare-r2",
+    // Not declared: R2 documents atomic conditional writes, but an interrupted write may still commit later,
+    // and the coordination protocol does not yet tolerate that. Mutations fail closed until it does.
+    coordinationSafe: false,
 
     async put(key, sourceFile, putOptions) {
       assertSafeKey(key);

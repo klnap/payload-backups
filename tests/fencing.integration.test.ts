@@ -46,6 +46,7 @@ const injectTakeover = (
   let injected = false;
   const storage: BackupStorageAdapter = {
     name: `takeover-before-${stage}`,
+    coordinationSafe: true,
     put: async (key, file, options) => {
       if (key.endsWith(stage) && !injected) {
         injected = true;
@@ -174,6 +175,8 @@ suite("fencing under injected takeover (real PostgreSQL)", () => {
     const failing: BackupStorageAdapter = {
       ...base,
       name: "fail-artifact",
+      // Test double for the filesystem semantics: creates are link-based and an aborted create is removed.
+      coordinationSafe: true,
       put: async (key, file, options) => {
         if (key.endsWith("/database.dump")) throw new Error("simulated network failure");
         return base.put(key, file, options);
@@ -221,6 +224,8 @@ suite("review regressions: upload window and state read faults (real PostgreSQL)
     const slow: BackupStorageAdapter = {
       ...base,
       name: "slow-artifact",
+      // Test double for the filesystem semantics: creates are link-based and an aborted create is removed.
+      coordinationSafe: true,
       put: async (key, file, options) => {
         if (key.endsWith("/database.dump")) {
           await new Promise((resolve) => setTimeout(resolve, 800)); // transfer outlives the 200 ms window
@@ -245,6 +250,8 @@ suite("review regressions: upload window and state read faults (real PostgreSQL)
     let injected = false;
     const flaky: BackupStorageAdapter = {
       name: "flaky-list",
+      // Test double for the filesystem semantics: creates are link-based and an aborted create is removed.
+      coordinationSafe: true,
       put: async (key, file, options) => {
         if (key.endsWith("/manifest.json")) manifestSeen = true;
         else if (manifestSeen && key.includes("/state/") && !injected) armed = true;
@@ -314,6 +321,8 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
     let lost = false;
     const flaky: BackupStorageAdapter = {
       name: "lost-response-on-commit",
+      // Test double for the filesystem semantics: creates are link-based and an aborted create is removed.
+      coordinationSafe: true,
       put: async (key, file, options) => {
         if (key.endsWith("/manifest.json")) manifestSeen = true;
         const applied = await base.put(key, file, options);
@@ -342,6 +351,8 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
     const ambiguous: BackupStorageAdapter = {
       ...base,
       name: "fail-artifact",
+      // Test double for the filesystem semantics: creates are link-based and an aborted create is removed.
+      coordinationSafe: true,
       put: async (key, file, options) => {
         if (key.endsWith("/database.dump")) throw new Error("timeout");
         return base.put(key, file, options);
@@ -373,6 +384,8 @@ suite("round 2 regressions: ambiguous uploads and budget windows (real PostgreSQ
     const landThenFail: BackupStorageAdapter = {
       ...base,
       name: "land-then-timeout",
+      // Test double for the filesystem semantics: creates are link-based and an aborted create is removed.
+      coordinationSafe: true,
       put: async (key, file, options) => {
         if (key.endsWith("/database.dump")) {
           await base.put(key, file, options); // bytes land

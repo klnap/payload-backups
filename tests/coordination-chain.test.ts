@@ -30,6 +30,8 @@ describe("a stalled write that lands into a pruned version slot is rejected", ()
     const suspending: BackupStorageAdapter = {
       ...base,
       name: "suspend-before-create",
+      // Test double for the filesystem semantics: creates are link-based and an aborted create is removed.
+      coordinationSafe: true,
       put: async (key, file, options) => {
         if (armed && key.includes("/state/")) {
           armed = false;

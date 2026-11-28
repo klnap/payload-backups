@@ -31,7 +31,7 @@ import { assertNamespace, type BackupStorageAdapter } from "./storage.js";
 
 export class LeaseError extends Error {
   /** "unknown": a state version may have been written, but the outcome could not be read. */
-  readonly code: "busy" | "lost" | "unknown";
+  readonly code: "busy" | "lost" | "unknown" | "unsafe-storage";
   /** The state version the failed write was trying to create, when known. */
   readonly version: number | undefined;
 
@@ -446,6 +446,14 @@ export const acquireLease = async (
   owner: string,
   ttlMs: number,
 ): Promise<Lease> => {
+  if (ctx.storage.coordinationSafe !== true) {
+    // Fail closed before any write: the adapter does not guarantee that a late or abandoned create
+    // cannot become visible after takeover. Read-only operations are not affected.
+    throw new LeaseError(
+      "unsafe-storage",
+      `Storage adapter "${ctx.storage.name}" does not guarantee coordination safety, so backup mutations are refused. Use an adapter whose conditional writes are verified for this protocol.`,
+    );
+  }
   assertNamespace(ctx.namespace);
   if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
     throw new RangeError("Lease TTL must be a positive integer number of milliseconds.");

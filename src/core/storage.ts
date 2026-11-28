@@ -23,6 +23,12 @@ export type StoredObjectInfo = { key: string; size: number };
 
 export type BackupStorageAdapter = {
   readonly name: string;
+  /**
+   * True only when the adapter's conditional creates are atomic AND an abandoned or timed-out create can
+   * never become visible after the caller has concluded it did not apply. Coordination state mutations
+   * require this; an adapter that does not declare it fails closed for those mutations. Reads are allowed.
+   */
+  readonly coordinationSafe?: boolean;
   put(
     key: string,
     sourceFile: string,

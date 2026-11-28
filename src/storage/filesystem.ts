@@ -24,6 +24,8 @@ export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
 
   return {
     name: "filesystem",
+    // Create is link-based and an aborted create is removed before the caller returns (see put below).
+    coordinationSafe: true,
 
     async put(key, sourceFile, options) {
       if (options.overwrite !== false) {
