@@ -16,12 +16,15 @@ import {
 } from "../cloudflare/generator.js";
 import { type BackupManifest, sha256File } from "../core/manifest.js";
 import {
+  checkDeletion,
   createSnapshot,
+  deleteSnapshot,
   listSnapshots,
   pinSnapshot,
   planPrune,
   pruneSnapshots,
   restoreSnapshot,
+  SnapshotError,
   type SnapshotContext,
   type SnapshotRecord,
   unpinSnapshot,
@@ -41,6 +44,8 @@ Commands:
                               Write a verified copy of a snapshot's artifact
   verify <id>                 Verify a snapshot's integrity and archive readability
   pin <id> | unpin <id>       Protect or unprotect a snapshot
+  delete <id>                 Irreversibly delete a committed snapshot (refused when pinned or
+                              among the 3 newest completed snapshots)
   prune [--dry-run]           Apply the retention policy (or only show the plan)
   restore <id>                Restore into an empty target database (confirm by typing its name)
   doctor                      Read-only health checks
@@ -251,6 +256,45 @@ const commandPrune = async (ctx: SnapshotContext): Promise<number> => {
   return 0;
 };
 
+/** Refusals are usage errors (exit 2). Failures such as incomplete deletes keep exit 1. */
+const refusedAsUsage = async <T>(work: () => Promise<T>): Promise<T> => {
+  try {
+    return await work();
+  } catch (error) {
+    if (error instanceof SnapshotError && error.code !== "delete-incomplete") {
+      throw new UsageError(error.message);
+    }
+    throw error;
+  }
+};
+
+/** Refusals come before the prompt, so nothing is confirmed that the core would refuse. */
+const commandDelete = async (ctx: SnapshotContext): Promise<number> => {
+  const id = positional(1, "id");
+  await refusedAsUsage(() => checkDeletion(ctx, id));
+  const { completed } = await listSnapshots(ctx);
+  const record = completed.find((r) => r.manifest.snapshotId === id);
+  say(
+    record
+      ? [
+          `Snapshot: ${id}`,
+          `Namespace: ${ctx.namespace}`,
+          `Created: ${record.manifest.createdAt}`,
+          `Size: ${record.storedBytes} bytes`,
+          `Pinned: ${record.pinned ? "yes" : "no"}`,
+          "This action is irreversible.",
+        ].join("\n")
+      : `Snapshot ${id} is partly deleted. Finishing the delete removes its leftover objects.`,
+  );
+  await confirmAction({
+    yes: values.yes,
+    question: `Delete snapshot ${id}? This cannot be undone. Type y to confirm [y/N]: `,
+  });
+  await refusedAsUsage(() => deleteSnapshot(ctx, id));
+  emit({ deleted: id }, `Deleted ${id}.`);
+  return 0;
+};
+
 const commandDoctor = async (): Promise<number> => {
   const root = values["storage-dir"] ?? process.env.PAYLOAD_BACKUPS_STORAGE_DIR;
   if (!root) throw new UsageError("--storage-dir is required.");
@@ -397,6 +441,8 @@ const main = async (): Promise<number> => {
       emit({ [key]: id }, `${command === "pin" ? "Pinned" : "Unpinned"} ${id}.`);
       return 0;
     }
+    case "delete":
+      return commandDelete(contextFromOptions());
     case "restore":
       return commandRestore(contextFromOptions());
     default:

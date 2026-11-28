@@ -1,6 +1,6 @@
 import type { GlobalConfig } from "payload";
 import type { BackupAccessFunction } from "../plugin/options.js";
-import { type IncidentState, INCIDENT_TYPES, type IncidentType } from "./state.js";
+import { INCIDENT_TYPES, type IncidentType } from "./state.js";
 
 export const BACKUP_SETTINGS_SLUG = "backup-settings";
 
@@ -20,10 +20,8 @@ export const eventFieldName = (event: NotificationEvent): string =>
 const MAX_RECIPIENTS = 20;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-/** Server-owned dedup state. Kept in the global so incidents survive process restarts. */
+/** Server-owned rate-limit state. Incident dedup lives in namespace storage, not in this global. */
 export type DedupState = {
-  /** Keyed by `<namespace>:<incident type>`. */
-  incidents: Record<string, IncidentState>;
   /** Keyed by namespace: instant of the last test email. */
   testEmailAt: Record<string, number>;
 };
@@ -43,7 +41,7 @@ const DEFAULT_EVENTS: Record<NotificationEvent, boolean> = {
   "backup-completed": false,
 };
 
-const EMPTY_DEDUP: DedupState = { incidents: {}, testEmailAt: {} };
+const EMPTY_DEDUP: DedupState = { testEmailAt: {} };
 
 const invalid = (message: string): never => {
   throw new Error(`payload-backups: backup-settings ${message}`);
@@ -82,7 +80,6 @@ export const parseBackupSettings = (input: unknown): BackupSettings => {
     recipients: (recipients as { email: string }[]).map((row) => row.email),
     events,
     dedup: {
-      incidents: isRecord(dedup.incidents) ? { ...dedup.incidents } : { ...EMPTY_DEDUP.incidents },
       testEmailAt: isRecord(dedup.testEmailAt)
         ? { ...dedup.testEmailAt }
         : { ...EMPTY_DEDUP.testEmailAt },

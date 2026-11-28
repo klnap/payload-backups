@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type Config, Forbidden, getPayload, type Payload, type PayloadRequest } from "payload";
@@ -11,6 +14,7 @@ import {
 } from "../src/notifications/send.js";
 import { BACKUP_SETTINGS_SLUG, backupSettingsGlobal } from "../src/notifications/settings.js";
 import { REMINDER_INTERVAL_MS } from "../src/notifications/state.js";
+import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { buildTestConfig } from "./payload/app/config.js";
 
 const run = promisify(execFile);
@@ -34,8 +38,9 @@ const settingsPlugin = (config: Config): Config => ({
 
 suite("backup notifications through the Payload email path", () => {
   const suffix = randomBytes(4).toString("hex");
-  const databaseName = `f_notify_${suffix}`;
+  const databaseName = `c_notify_${suffix}`;
   let payload: Payload;
+  const storage = createFilesystemStorage(mkdtempSync(join(tmpdir(), "pb-notify-")));
   let sent: SentEmail[];
   let failNext: boolean;
   const adminReq = { user: { roles: ["admin"], collection: "users" } } as unknown as PayloadRequest;
@@ -100,26 +105,33 @@ suite("backup notifications through the Payload email path", () => {
   });
 
   test("open, reminder, and recovery reach the Payload email path with the expected arguments", async () => {
-    await reportIncident(payload, NAMESPACE, "backup-failed", "pg_dump failed", T0);
+    await reportIncident(payload, storage, NAMESPACE, "backup-failed", "pg_dump failed", T0);
     expect(sent).toHaveLength(1);
     expect(sent[0]!.to).toEqual([RECIPIENT]);
     expect(sent[0]!.subject).toBe(`[payload-backups] Backup failed (${NAMESPACE})`);
     expect(sent[0]!.text).toContain("pg_dump failed");
     expect(sent[0]!.html).toContain("Backup failed");
 
-    await reportIncident(payload, NAMESPACE, "backup-failed", "again", T0 + HOUR);
+    await reportIncident(payload, storage, NAMESPACE, "backup-failed", "again", T0 + HOUR);
     expect(sent).toHaveLength(1);
 
-    await reportIncident(payload, NAMESPACE, "backup-failed", "again", T0 + REMINDER_INTERVAL_MS);
+    await reportIncident(
+      payload,
+      storage,
+      NAMESPACE,
+      "backup-failed",
+      "again",
+      T0 + REMINDER_INTERVAL_MS,
+    );
     expect(sent).toHaveLength(2);
     expect(sent[1]!.subject).toContain("still open");
 
-    await resolveIncident(payload, NAMESPACE, "backup-failed", "fixed", T0 + 30 * HOUR);
+    await resolveIncident(payload, storage, NAMESPACE, "backup-failed", "fixed", T0 + 30 * HOUR);
     expect(sent).toHaveLength(3);
     expect(sent[2]!.subject).toBe(
       `[payload-backups] Backup service recovered: Backup failed (${NAMESPACE})`,
     );
-    await resolveIncident(payload, NAMESPACE, "backup-failed", "fixed", T0 + 31 * HOUR);
+    await resolveIncident(payload, storage, NAMESPACE, "backup-failed", "fixed", T0 + 31 * HOUR);
     expect(sent).toHaveLength(3);
   });
 
@@ -127,14 +139,26 @@ suite("backup notifications through the Payload email path", () => {
     failNext = true;
     try {
       await expect(
-        reportIncident(payload, NAMESPACE, "cleanup-failed", "lease busy", T0),
+        reportIncident(payload, storage, NAMESPACE, "cleanup-failed", "lease busy", T0),
       ).resolves.toBeUndefined();
     } finally {
       failNext = false;
     }
-    // The opening state was saved before the failed send, so the next failure does not resend it.
-    await reportIncident(payload, NAMESPACE, "cleanup-failed", "lease busy", T0 + HOUR);
-    expect(sent.filter((m) => m.subject.includes("Backup cleanup failed"))).toHaveLength(0);
+    // The failed send left its action pending, so the next observation delivers it once. Later
+    // observations of the same open incident send nothing.
+    const cleanupOpens = () => sent.filter((m) => m.subject.includes("Backup cleanup failed"));
+    expect(cleanupOpens()).toHaveLength(0);
+    await reportIncident(payload, storage, NAMESPACE, "cleanup-failed", "lease busy", T0 + HOUR);
+    expect(cleanupOpens()).toHaveLength(1);
+    await reportIncident(
+      payload,
+      storage,
+      NAMESPACE,
+      "cleanup-failed",
+      "lease busy",
+      T0 + 2 * HOUR,
+    );
+    expect(cleanupOpens()).toHaveLength(1);
   });
 
   test("backup-completed is off by default and sends when enabled", async () => {

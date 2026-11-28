@@ -10,6 +10,7 @@ import { backupEndpoints } from "../src/admin/endpoints.js";
 import { backupStatus, snapshotPage } from "../src/admin/status.js";
 import { backups } from "../src/plugin/backups.js";
 import {
+  deleteBackup,
   openBackupArtifact,
   previewCleanup,
   queueBackup,
@@ -17,6 +18,7 @@ import {
   verifyBackup,
 } from "../src/plugin/operations.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
+import { snapshotIdAt, writeSyntheticSnapshot } from "./support/synthetic.js";
 import { sendTestEmail } from "../src/notifications/send.js";
 import { buildTestConfig } from "./payload/app/config.js";
 
@@ -33,7 +35,7 @@ const isAdmin = ({ req }: { req: PayloadRequest }) =>
 
 suite("admin endpoints enforce access in every operation", () => {
   const suffix = randomBytes(4).toString("hex");
-  const databaseName = `g_admin_${suffix}`;
+  const databaseName = `c_admin_${suffix}`;
   let payload: Payload;
   let workDir: string;
   const reqFor = (roles: string[]) =>
@@ -87,7 +89,7 @@ suite("admin endpoints enforce access in every operation", () => {
     const paths = backupEndpoints().map((endpoint) => `${endpoint.method} ${endpoint.path}`);
     expect(paths).toContain("get /payload-backups/status");
     expect(paths).toContain("get /payload-backups/snapshots/:id/download");
-    expect(paths.some((path) => path.includes("delete"))).toBe(false);
+    expect(paths).toContain("post /payload-backups/snapshots/:id/delete");
     expect(paths.some((path) => path.includes("restore"))).toBe(false);
   });
 
@@ -101,6 +103,7 @@ suite("admin endpoints enforce access in every operation", () => {
       Forbidden,
     );
     await expect(verifyBackup(payload, { req: editor, id })).rejects.toBeInstanceOf(Forbidden);
+    await expect(deleteBackup(payload, { req: editor, id })).rejects.toBeInstanceOf(Forbidden);
     await expect(queueBackup(payload, { req: editor })).rejects.toBeInstanceOf(Forbidden);
     await expect(
       setBackupPinned(payload, { req: editor, id, pinned: true }),
@@ -123,5 +126,24 @@ suite("admin endpoints enforce access in every operation", () => {
     expect(status.usage.maxBytes).toBeNull();
     expect(status.encryption).toBe("not configured");
     expect(status.access).toEqual({ manage: true, download: true });
+  });
+
+  test("the delete endpoint denies an editor, and refuses a floor snapshot for an admin with 409", async () => {
+    const endpoint = backupEndpoints().find(
+      (item) => item.path === "/payload-backups/snapshots/:id/delete",
+    );
+    const id = snapshotIdAt("2026-11-28T02:00:00Z");
+    const withId = (roles: string[]) => ({ ...reqFor(roles), routeParams: { id } }) as never;
+    await expect(endpoint!.handler(withId(["editor"]))).rejects.toBeInstanceOf(Forbidden);
+
+    await writeSyntheticSnapshot(createFilesystemStorage(join(workDir, "storage")), workDir, {
+      namespace: "test/admin",
+      id,
+      createdAt: "2026-11-28T02:00:00.000Z",
+      bytes: 100,
+    });
+    const refused = await endpoint!.handler(withId(["admin"]));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: "retention-floor" });
   });
 });
