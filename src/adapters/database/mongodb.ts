@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { rename, rm } from "node:fs/promises";
-import { resolve } from "node:path";
+import { rename } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { MongoClient } from "mongodb";
 import type {
@@ -46,17 +48,25 @@ const parseUri = (connectionString: string): { database: string } => {
 };
 
 /**
- * Runs mongodump or mongorestore. The URI is passed as `--uri`, which makes credentials visible in
- * the process list. shortcut: no verified credential-free mechanism for MongoDB Database Tools
- * (env or config file) is available offline, so verify one before shipping. Upgrade when verified.
+ * Runs mongodump or mongorestore. The connection string never appears in argv: it is written to a
+ * YAML file that the tool reads with --config (documented for MongoDB Database Tools, which lists uri
+ * and password among the sensitive values it accepts there). The file lives in a directory created
+ * with mode 0700, the file itself is created with mode 0600, and both are removed in every outcome.
  */
 const tool = async (
   file: "mongodump" | "mongorestore",
   args: string[],
   connectionString: string,
 ): Promise<string> => {
+  const dir = await mkdtemp(join(tmpdir(), "payload-backups-mongo-"));
   try {
-    const { stdout } = await run(file, ["--uri", connectionString, ...args], {
+    const configFile = join(dir, "connection.yaml");
+    // JSON string literals are valid YAML double-quoted scalars, so the value is escaped safely.
+    await writeFile(configFile, `uri: ${JSON.stringify(connectionString)}\n`, {
+      mode: 0o600,
+      flag: "wx",
+    });
+    const { stdout } = await run(file, ["--config", configFile, ...args], {
       timeout: PROCESS_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
     });
@@ -77,6 +87,8 @@ const tool = async (
       "tool-failed",
       `${file} failed: ${message.split(connectionString).join("***")}${detail ? `\n${detail}` : ""}`,
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 };
 
