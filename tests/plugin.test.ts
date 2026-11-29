@@ -94,6 +94,9 @@ describe("backups() plugin config", () => {
     );
     expect(() => libpqEnvironment("postgres://u:p@h:5432/d?port=9999")).toThrow(/parameter "port"/);
     expect(libpqEnvironment("postgres://u:p@h:5432/d?sslmode=require").PGSSLMODE).toBe("require");
+    expect(
+      libpqEnvironment("postgres://u:p@h:5432/d?sslmode=require&channel_binding=require"),
+    ).toMatchObject({ PGSSLMODE: "require", PGCHANNELBINDING: "require" });
   });
 
   test("refuses a host task with the same slug", () => {
