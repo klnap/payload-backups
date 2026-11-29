@@ -143,9 +143,14 @@ jobs:
           const integrity = `sha256-${createHash("sha256").update(bytes).digest("base64")}`;
           if (integrity !== release.tarball.integrity) throw new Error("Packed tarball integrity does not match Changesets publish plan.");
           const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).trim().split("\n");
-          const allowed = new Set(["package/package.json", "package/README.md", "package/CHANGELOG.md", "package/LICENSE", "package/dist/index.js", "package/dist/index.js.map", "package/dist/index.d.ts"]);
-          if (files.some((file) => !allowed.has(file))) throw new Error(`Unexpected tarball file: ${files.find((file) => !allowed.has(file))}`);
+          const allowed = new Set(["package/package.json", "package/README.md", "package/CHANGELOG.md", "package/LICENSE"]);
+          if (files.some((file) => !allowed.has(file) && !file.startsWith("package/dist/"))) throw new Error(`Unexpected tarball file: ${files.find((file) => !allowed.has(file) && !file.startsWith("package/dist/"))}`);
+          for (const file of ["package/dist/index.js", "package/dist/index.d.ts", "package/dist/cloudflare/worker.js", "package/dist/admin/view.js", "package/dist/cli/index.js"]) {
+            if (!files.includes(file)) throw new Error(`Missing tarball file: ${file}`);
+          }
+          if (files.some((file) => /package\/dist\/adapters\/database\/(d1|mongodb|sqlite)\./.test(file))) throw new Error("Deferred database adapter found in tarball.");
           const pkg = JSON.parse(execFileSync("tar", ["-xOf", tarball, "package/package.json"], { encoding: "utf8" }));
+          if (Object.keys(pkg.exports ?? {}).sort().join() !== [".", "./admin", "./cloudflare-worker"].sort().join()) throw new Error("Unexpected public exports.");
           if (pkg.name !== release.name || pkg.version !== release.version) throw new Error("Tarball identity does not match the Changesets release plan.");
           if (pkg.repository?.url !== `git+${process.env.EXPECTED_REPOSITORY}`) throw new Error("Tarball repository does not match the source repository.");
           if (pkg.private === true || pkg.publishConfig?.access !== "public" || pkg.publishConfig?.registry !== "https://registry.npmjs.org/") throw new Error("Tarball publishing metadata is unsafe.");

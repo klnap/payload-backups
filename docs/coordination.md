@@ -219,10 +219,10 @@ stays at one, and the 16-entry `recent` history is fixed in size.
 
 ## Open items
 
-- **Multipart uploads (blocks `coordinationSafe`).** Live disposable-bucket tests observed all 100 just-created uploads
-  in `ListMultipartUploads`. This is an observation, not a provider guarantee. The bucket-lock 409 follow-up calls
-  returned 500/409 while the lock rule was active; the 200 retry outcome and TCP loss during in-flight completion
-  remain open. Acceptance criteria are in [R2](r2.md).
+- **Multipart uploads.** Live disposable-bucket tests observed all 100 just-created uploads in `ListMultipartUploads`.
+  This is an observation, not a provider guarantee. Empty listings never release absent-artifact reservations. Bucket-lock
+  409 follow-up calls returned 500/409, but unresolved reservations remain charged. The documented 200 retry path has
+  deterministic coverage; bounded live attempts are recorded in [R2](r2.md).
 - **Absent reservations (operator intervention).** Every reservation whose artifact is absent stays charged, including
   one whose create never landed. No elapsed-time or lifecycle rule releases it, and no command clears it. Each failed
   multipart upload with an absent artifact therefore keeps its bytes charged until safely resolved. This may consume

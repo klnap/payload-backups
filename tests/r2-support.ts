@@ -455,8 +455,8 @@ export const sdkClient = (model: FileR2Model, hooks: SdkHooks = {}) => {
 };
 
 /**
- * The real R2 adapter over the model, with test-only upload limits. Its coordinationSafe flag is still false (the
- * adapter declares it); the protocol tests use `protocolStorage` to exercise the protocol against it.
+ * The real R2 adapter over the model, with test-only upload limits. Protocol tests exercise coordination through
+ * `protocolStorage`, which marks this in-memory model safe for the isolated namespace.
  */
 export const r2Adapter = (model: FileR2Model, hooks: SdkHooks = {}) => {
   const client = sdkClient(model, hooks);

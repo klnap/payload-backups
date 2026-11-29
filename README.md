@@ -1,20 +1,20 @@
 # @klnap/payload-backups
 
-Database backups for Payload CMS. Status: private and unpublished (version `0.1.0`). The package
-stays private until a release is authorized.
+Database backups for Payload CMS. Initial release is prepared but unpublished (version `0.1.0`).
 
 ## Status
 
 Implemented on `main`:
 
-- Backups of the PostgreSQL, SQLite and libSQL, Cloudflare D1 and MongoDB databases, with immutable
-  snapshots and verified manifests. See [docs/database-compatibility.md](docs/database-compatibility.md).
+- Backups of PostgreSQL databases, including Neon, with immutable snapshots and verified manifests. See
+  [docs/database-compatibility.md](docs/database-compatibility.md).
 - Grandfather-father-son retention with pins and an optional capacity budget. See
   [Retention](#retention).
 - Optional age encryption of artifacts through `backups({ encryption })`. See
   [docs/encryption.md](docs/encryption.md).
-- Storage on the filesystem and on Cloudflare R2.
-- Native Payload Jobs scheduling, and a Cloudflare Worker scheduler with a signed dispatch route.
+- Storage on Cloudflare R2, with custom storage adapters supported by the adapter contract.
+- Native Payload Jobs scheduling and a Cloudflare Worker scheduler with a signed dispatch route; custom
+  schedulers use the same adapter contract.
   See [docs/cloudflare-deployment.md](docs/cloudflare-deployment.md).
 - Coordination of snapshot mutations under a namespace lease. See
   [docs/coordination.md](docs/coordination.md).
@@ -23,13 +23,10 @@ Implemented on `main`:
 - The `payload-backups` CLI: `list`, `create`, `download`, `verify`, `pin`, `unpin`, `prune`,
   `cleanup`, `delete`, `restore`, `doctor` and `init cloudflare`. See [docs/cli.md](docs/cli.md).
 
-Open items:
-
-- R2 coordination is fail-closed for backup mutations until the corrected protocol is verified.
-  Backup mutations on R2 are refused until then.
-- Live provider verification is pending. See [docs/requirements-evidence.md](docs/requirements-evidence.md)
-  for what was executed.
-- Performance measurements are local only. See [docs/performance.md](docs/performance.md).
+Initial first-party support: PostgreSQL (including Neon) and Cloudflare R2. Payload Jobs and Cloudflare Workers
+are supported schedulers. MongoDB, SQLite, libSQL/Turso and D1 are deferred. The plugin uses PostgreSQL dump and
+restore for its first-party database path; `BackupDatabaseAdapter`, `BackupStorageAdapter` and
+`BackupSchedulerAdapter` remain public extension contracts.
 
 ## Retention
 

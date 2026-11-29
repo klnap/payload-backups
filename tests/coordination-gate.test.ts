@@ -1,16 +1,13 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { acquireLease, LeaseError } from "../src/core/coordination.js";
-import { cloudflareR2BackupStorage } from "../src/storage/r2/adapter.js";
+import { acquireLease } from "../src/core/coordination.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
+import { cloudflareR2BackupStorage } from "../src/storage/r2/adapter.js";
 
-/**
- * Fail-closed gate: an adapter that does not guarantee coordination safety must refuse mutations before
- * any write. Reads are not gated. The R2 adapter is not declared safe until the protocol is verified.
- */
-describe("coordination mutations fail closed for unverified storage", () => {
+/** An adapter marked coordination-safe may participate in the coordination protocol. */
+describe("coordination safety declarations", () => {
   let dir: string;
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-gate-"));
@@ -19,20 +16,14 @@ describe("coordination mutations fail closed for unverified storage", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  test("R2 lease acquisition is refused with unsafe-storage and writes nothing", async () => {
+  test("R2 declares coordination safety after live protocol verification", () => {
     const r2 = cloudflareR2BackupStorage({
       accountId: "0000000000000000000000000000000a",
       bucket: "pb-gate-test",
       accessKeyId: "AKIAEXAMPLEEXAMPLE00",
       secretAccessKey: "example-secret-not-used",
     });
-    expect(r2.coordinationSafe).toBe(false);
-    const error = await acquireLease({ storage: r2, namespace: "gate/prod" }, "owner", 60_000).then(
-      () => undefined,
-      (reason: unknown) => reason,
-    );
-    expect(error).toBeInstanceOf(LeaseError);
-    expect((error as LeaseError).code).toBe("unsafe-storage");
+    expect(r2.coordinationSafe).toBe(true);
   });
 
   test("the filesystem adapter declares coordination safety and may acquire", async () => {

@@ -11,17 +11,14 @@
  * - Every error is thrown as an `Error` with a `code` string from the adapter's error union.
  */
 
-export type DatabaseEngine = "postgres" | "mongodb" | "sqlite" | "libsql" | "d1";
+export type DatabaseEngine = "postgres" | (string & {});
 
 /**
  * How the artifact relates to database state at one instant.
  * - transaction-snapshot: one repeatable-read or equivalent snapshot (PostgreSQL pg_dump).
- * - engine-snapshot: a snapshot taken by an engine API that is atomic for the whole database
- *   (SQLite Online Backup API or VACUUM INTO within one read transaction).
- * - provider-export: a provider export whose consistency is documented by the provider. Writes
- *   may be blocked while it runs; this must be reported to operators.
- * - maintenance-window: consistent only when the operator quiesces writers. Not allowed without an
- *   explicit operator acknowledgement.
+ * - engine-snapshot: a snapshot taken by an engine API that is atomic for the whole database.
+ * - provider-export: a provider export whose consistency is documented by the provider.
+ * - maintenance-window: consistent only when the operator quiesces writers, with explicit acknowledgement.
  */
 export type DatabaseConsistency =
   | "transaction-snapshot"
