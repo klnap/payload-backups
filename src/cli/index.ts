@@ -282,7 +282,7 @@ const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
   const targetName = redactedTarget(targetUrl);
   if (!empty) {
     throw new UsageError(
-      `Target ${targetName} already has user tables. Restore needs an empty database. Nothing changed.`,
+      `Target ${targetName} already contains user objects. Restore needs a fresh database. Nothing changed.`,
     );
   }
   say(

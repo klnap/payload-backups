@@ -2,14 +2,13 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { postgresBackupDatabase } from "../adapters/database/postgres.js";
 import {
-  dumpPostgres,
-  listPostgresArchive,
-  type PostgresSource,
-  postgresServerVersion,
-  postgresToolVersion,
-  restorePostgres,
-} from "../adapters/database/postgres.js";
+  isDatabaseConsistency,
+  isDatabaseEngine,
+  type BackupDatabaseAdapter,
+  type DatabaseSource,
+} from "./database.js";
 import {
   decryptFile,
   EncryptionError,
@@ -69,7 +68,10 @@ export class SnapshotError extends Error {
     | "upload-in-progress"
     | "identity-required"
     | "identity-mismatch"
-    | "decrypt-failed";
+    | "decrypt-failed"
+    | "database-engine-mismatch"
+    | "database-adapter-error"
+    | "restore-target-not-empty";
 
   constructor(code: SnapshotError["code"], message: string) {
     super(message);
@@ -81,6 +83,8 @@ export class SnapshotError extends Error {
 export type SnapshotContext = {
   storage: BackupStorageAdapter;
   namespace: string;
+  /** Defaults to the first-party PostgreSQL adapter. */
+  databaseAdapter?: BackupDatabaseAdapter;
   /** Explicit storage budget in decimal bytes. Omitted means no budget. */
   maxBytes?: number;
   retention?: RetentionPolicy;
@@ -135,6 +139,18 @@ const clockMs = (ctx: SnapshotContext) => (ctx.now ?? (() => new Date()))().getT
 const ownerId = () => `payload-backups:${process.pid}:${randomUUID()}`;
 const leaseTtl = (ctx: SnapshotContext) => ctx.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
 const uploadDeadline = (ctx: SnapshotContext) => ctx.uploadDeadlineMs ?? DEFAULT_UPLOAD_DEADLINE_MS;
+const databaseAdapterOf = (ctx: SnapshotContext): BackupDatabaseAdapter =>
+  ctx.databaseAdapter ?? postgresBackupDatabase;
+
+const assertManifestEngine = (ctx: SnapshotContext, manifest: BackupManifest): void => {
+  const adapter = databaseAdapterOf(ctx);
+  if (manifest.engine !== adapter.engine) {
+    throw new SnapshotError(
+      "database-engine-mismatch",
+      `Snapshot ${manifest.snapshotId} uses the ${manifest.engine} adapter, but this installation is configured for ${adapter.engine}.`,
+    );
+  }
+};
 
 const assertSnapshotId = (id: string) => {
   if (!SNAPSHOT_ID.test(id)) {
@@ -786,7 +802,7 @@ const warnAfterCommit = (ctx: SnapshotContext, step: string, error: unknown): vo
  */
 export const createSnapshot = (
   ctx: SnapshotContext,
-  source: PostgresSource,
+  source: DatabaseSource,
 ): Promise<BackupManifest> =>
   withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) =>
     withWorkDir(async (dir) => {
@@ -794,7 +810,27 @@ export const createSnapshot = (
       const id = newSnapshotId(now);
       const recipients = ctx.encryption && parseRecipients(ctx.encryption.recipients);
       const dumpFile = join(dir, "database.dump");
-      await dumpPostgres(source, dumpFile);
+      const database = databaseAdapterOf(ctx);
+      const dump = await database.dump(source, dumpFile);
+      if (
+        !isDatabaseEngine(database.engine) ||
+        dump.engine !== database.engine ||
+        !isDatabaseConsistency(dump.consistency) ||
+        typeof dump.format !== "string" ||
+        dump.format.length === 0 ||
+        dump.format.length > 128 ||
+        typeof dump.serverVersion !== "string" ||
+        dump.serverVersion.length === 0 ||
+        typeof dump.toolVersion !== "string" ||
+        dump.toolVersion.length === 0
+      ) {
+        throw new SnapshotError(
+          "database-adapter-error",
+          "The configured database adapter returned invalid dump metadata.",
+        );
+      }
+      await lease.assertHeld();
+      await database.verifyArchive(dumpFile);
       await lease.assertHeld();
       let artifactFile = dumpFile;
       let encryption: ManifestEncryption | undefined;
@@ -818,11 +854,11 @@ export const createSnapshot = (
         snapshotId: id,
         namespace: ctx.namespace,
         createdAt: now.toISOString(),
-        engine: "postgres",
-        serverVersion: await postgresServerVersion(source),
-        toolVersion: await postgresToolVersion(),
-        format: "pg-custom",
-        consistency: "transaction-snapshot",
+        engine: dump.engine,
+        serverVersion: dump.serverVersion,
+        toolVersion: dump.toolVersion,
+        format: dump.format,
+        consistency: dump.consistency,
         artifact: { key: artifactKey(ctx, id), size, sha256 },
         ...(encryption && { encryption }),
       };
@@ -888,9 +924,10 @@ const verifyArtifact = async (
  */
 export const verifySnapshot = async (ctx: SnapshotContext, id: string): Promise<BackupManifest> => {
   const { manifest } = await loadCommitted(ctx, id);
+  assertManifestEngine(ctx, manifest);
   return withWorkDir(async (dir) => {
     const file = await verifyArtifact(ctx, manifest, dir);
-    if (!manifest.encryption) await listPostgresArchive(file);
+    if (!manifest.encryption) await databaseAdapterOf(ctx).verifyArchive(file);
     return manifest;
   });
 };
@@ -933,16 +970,18 @@ const decryptArtifact = async (
 export const restoreSnapshot = async (
   ctx: SnapshotContext,
   id: string,
-  target: PostgresSource,
+  target: DatabaseSource,
   options: RestoreOptions = {},
 ): Promise<BackupManifest> => {
   const { manifest } = await loadCommitted(ctx, id);
+  assertManifestEngine(ctx, manifest);
   if (manifest.encryption && !options.identity) {
     throw new SnapshotError(
       "identity-required",
       `Snapshot ${id} is encrypted. Pass an identity (--identity or --identity-env) to restore it.`,
     );
   }
+  const database = databaseAdapterOf(ctx);
   return withWorkDir(async (dir) => {
     let file = await verifyArtifact(ctx, manifest, dir);
     if (manifest.encryption && options.identity) {
@@ -951,8 +990,16 @@ export const restoreSnapshot = async (
       await decryptArtifact(id, file, plain, options.identity);
       file = plain;
     }
-    await listPostgresArchive(file);
-    await restorePostgres(target, file);
+    await database.verifyArchive(file);
+    // The adapter must still enforce emptiness at the point it restores, since a target can
+    // change between this check and the restore operation.
+    if (!(await database.isEmpty(target))) {
+      throw new SnapshotError(
+        "restore-target-not-empty",
+        `Restore target is not empty. Use a fresh ${database.engine} database.`,
+      );
+    }
+    await database.restore(target, file);
     return manifest;
   });
 };

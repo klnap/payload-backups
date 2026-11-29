@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
+import {
+  isDatabaseConsistency,
+  isDatabaseEngine,
+  type DatabaseConsistency,
+  type DatabaseEngine,
+} from "./database.js";
 
 /** Independent of the npm version. Bump only for incompatible changes to the stored format. */
 export const MANIFEST_FORMAT_VERSION = 1;
@@ -10,14 +16,14 @@ export type BackupManifest = {
   namespace: string;
   /** When the backup run created the snapshot. Not the database's recovery point. */
   createdAt: string;
-  engine: "postgres";
+  engine: DatabaseEngine;
   /** Server version reported by the database at dump time, e.g. "18.6". */
   serverVersion: string;
   /** Native tool version that produced the artifact, e.g. "pg_dump 18.6". */
   toolVersion: string;
-  format: "pg-custom";
-  /** pg_dump runs inside one repeatable-read transaction, so the archive is one consistent state. */
-  consistency: "transaction-snapshot";
+  format: string;
+  /** How the database adapter relates the artifact to database state. */
+  consistency: DatabaseConsistency;
   /** Set when the artifact is encrypted. `artifact.size` and `sha256` then describe the ciphertext. */
   artifact: { key: string; size: number; sha256: string };
   encryption?: ManifestEncryption;
@@ -74,9 +80,11 @@ export const parseManifest = (text: string): BackupManifest => {
     );
   }
   if (
-    value.engine !== "postgres" ||
-    value.format !== "pg-custom" ||
-    value.consistency !== "transaction-snapshot"
+    !isDatabaseEngine(value.engine) ||
+    typeof value.format !== "string" ||
+    value.format.length === 0 ||
+    value.format.length > 128 ||
+    !isDatabaseConsistency(value.consistency)
   ) {
     throw new ManifestError(
       "Manifest engine, format, or consistency is not supported by this build.",
@@ -101,11 +109,11 @@ export const parseManifest = (text: string): BackupManifest => {
     snapshotId: requireString(value, "snapshotId"),
     namespace: requireString(value, "namespace"),
     createdAt: requireString(value, "createdAt"),
-    engine: "postgres",
+    engine: value.engine,
     serverVersion: requireString(value, "serverVersion"),
     toolVersion: requireString(value, "toolVersion"),
-    format: "pg-custom",
-    consistency: "transaction-snapshot",
+    format: value.format,
+    consistency: value.consistency,
     artifact: { key: requireString(artifact, "key"), size: artifact.size, sha256 },
     ...(encryption && { encryption }),
   };

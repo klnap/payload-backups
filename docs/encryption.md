@@ -80,6 +80,13 @@ Protected: the content of database dumps in object storage or on a filesystem. S
 or directory without a recipient identity cannot read the data. age authenticates every 64 KiB chunk, so a
 modified artifact fails to decrypt.
 
+Chunk authentication detects ciphertext modification; it does not identify the backup producer. Anyone who
+knows a public recipient can create a valid age-encrypted artifact. The stored SHA-256 and commit state bind an
+artifact to its manifest and detect accidental corruption or mix-ups, but they are not a digital signature. A
+principal able to replace both the artifact and authoritative coordination state can replace a backup. Treat
+artifacts as trusted restore input only when the storage and coordination credentials are controlled by trusted
+operators.
+
 Not protected:
 
 - Provider-side encryption at rest is a separate guarantee. Encryption here does not depend on it and does
@@ -94,6 +101,9 @@ Not protected:
   (mode 0700, file mode 0600) until encryption or restore finishes. It is removed in every outcome. After
   SIGKILL, the next backup or restore sweeps work directories that have not changed for six hours. Avoiding
   the plaintext file would need the adapter to stream `pg_dump` into `age`, which this design does not do.
+- A PostgreSQL custom archive is executable database input during restore. Restore only artifacts from a
+  trusted backup source, into an explicitly selected disposable or replacement database, using the documented
+  empty-target safeguards.
 
 ## Key loss
 

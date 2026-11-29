@@ -10,6 +10,44 @@ export const SIGNATURE_HEADER = "x-backup-signature";
 export const TIMESTAMP_HEADER = "x-backup-timestamp";
 export const SIGNATURE_WINDOW_SECONDS = 300;
 export const MIN_SECRET_BYTES = 32;
+/** Dispatch and schedule-sync messages contain only a small occurrence or cron configuration. */
+export const MAX_SCHEDULER_REQUEST_BYTES = 16 * 1024;
+
+export class SchedulerRequestBodyTooLargeError extends Error {
+  constructor() {
+    super("Scheduler request body exceeds the configured size limit.");
+    this.name = "SchedulerRequestBodyTooLargeError";
+  }
+}
+
+/** Reads a bounded UTF-8 request body without first buffering an untrusted body of arbitrary size. */
+export const readSchedulerRequestBody = async (request: Request): Promise<string> => {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_SCHEDULER_REQUEST_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new SchedulerRequestBodyTooLargeError();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+};
 
 export type VerifyResult = "ok" | "unsigned" | "stale" | "mismatch";
 

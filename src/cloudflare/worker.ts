@@ -8,20 +8,25 @@
  * not import Node-only modules or the Payload backup lifecycle.
  */
 
-import { BackupStorageError, assertNamespace } from "../core/storage.js";
+import { assertNamespace, BackupStorageError } from "../core/storage.js";
 import { CronError, parseCron } from "../scheduler/cron.js";
 import type { OccurrenceDispatch } from "../scheduler/protocol.js";
-import { signRequest, verifyRequest } from "../scheduler/signing.js";
 import {
-  type DispatchResult,
-  type SchedulerState,
+  readSchedulerRequestBody,
+  SchedulerRequestBodyTooLargeError,
+  signRequest,
+  verifyRequest,
+} from "../scheduler/signing.js";
+import {
   alarmRepair,
+  type DispatchResult,
   healthOf,
   initialState,
   onDispatchResult,
   onWake,
   plannedAlarm,
   registerSchedule,
+  type SchedulerState,
 } from "./machine.js";
 
 type DurableObjectStorageLike = {
@@ -77,7 +82,14 @@ export class BackupScheduler {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/sync" && request.method === "POST") {
-      return this.sync(await request.text());
+      try {
+        return this.sync(await readSchedulerRequestBody(request));
+      } catch (error) {
+        if (error instanceof SchedulerRequestBodyTooLargeError) {
+          return json({ error: "payload-too-large" }, 413);
+        }
+        throw error;
+      }
     }
     if (url.pathname === "/health" && request.method === "GET") {
       return json(healthOf(await this.load(), await this.ctx.storage.getAlarm()));
@@ -191,7 +203,15 @@ export default {
       return json({ error: "not-found" }, 404);
     }
 
-    const body = await request.text();
+    let body: string;
+    try {
+      body = await readSchedulerRequestBody(request);
+    } catch (error) {
+      if (error instanceof SchedulerRequestBodyTooLargeError) {
+        return json({ error: "payload-too-large" }, 413);
+      }
+      throw error;
+    }
     const verdict = await verifyRequest({
       secret,
       method: request.method,

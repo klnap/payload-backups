@@ -158,7 +158,7 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
     expect(rows.stdout.trim()).toBe("alpha");
   });
 
-  test("restore refuses a target that already has user tables", async () => {
+  test("restore refuses a target that already has user objects", async () => {
     const id = JSON.parse((await cli(["list"])).stdout).snapshots[0].id as string;
     const result = await cli(
       ["restore", id, "--yes", "--confirm-target", "c_cli_dst"],
@@ -166,7 +166,7 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
       false,
     );
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain("already has user tables");
+    expect(result.stderr).toContain("already contains user objects");
   });
 
   test("doctor is healthy for a populated namespace and reports native tools", async () => {

@@ -185,7 +185,7 @@ export const backupStatus = async (req: PayloadRequest) => {
       : null,
     lastAttempt: attempt ?? null,
     nextRun: scheduler.nextRunAt ?? null,
-    storage: { provider: options.storage.name, engine: "postgres" as const },
+    storage: { provider: options.storage.name, engine: options.databaseAdapter.engine },
     usage: {
       usedBytes: listing?.listing.totalBytes ?? null,
       maxBytes: null,

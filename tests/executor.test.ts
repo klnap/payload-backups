@@ -16,6 +16,7 @@ import { generateGitHubActionsWorkflow } from "../src/github/generator.js";
 import { executeBackup } from "../src/plugin/operations.js";
 import { resolveBackupsOptions } from "../src/plugin/options.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
+import { postgresBackupDatabase } from "../src/adapters/database/postgres.js";
 
 const originalFetch = globalThis.fetch;
 const token = "ghp-this-test-token-must-not-appear-in-errors";
@@ -295,6 +296,7 @@ describe("executor contract and occurrence idempotency", () => {
       const options = {
         storage,
         namespace: "test/remote",
+        databaseAdapter: postgresBackupDatabase,
         executor: remote,
         access: {},
         occurrenceKey: "manual:shared",

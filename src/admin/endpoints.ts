@@ -45,7 +45,8 @@ const withSnapshotErrors = (
         error instanceof SnapshotError &&
         (error.code === "not-committed" ||
           error.code === "pinned" ||
-          error.code === "retention-floor")
+          error.code === "retention-floor" ||
+          error.code === "database-engine-mismatch")
       ) {
         return json({ error: error.code }, 409);
       }
@@ -96,6 +97,7 @@ export const backupEndpoints = (): Endpoint[] => [
           "content-type": "application/octet-stream",
           "content-length": String(artifact.size),
           "content-disposition": `attachment; filename="${snapshotId(req)}.dump"`,
+          "cache-control": "private, no-store",
         },
       });
     }),

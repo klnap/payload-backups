@@ -26,6 +26,19 @@ export type DatabaseConsistency =
   | "provider-export"
   | "maintenance-window";
 
+const DATABASE_CONSISTENCIES: readonly DatabaseConsistency[] = [
+  "transaction-snapshot",
+  "engine-snapshot",
+  "provider-export",
+  "maintenance-window",
+];
+
+export const isDatabaseEngine = (value: unknown): value is DatabaseEngine =>
+  typeof value === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(value);
+
+export const isDatabaseConsistency = (value: unknown): value is DatabaseConsistency =>
+  typeof value === "string" && DATABASE_CONSISTENCIES.includes(value as DatabaseConsistency);
+
 export type DatabaseSource = {
   /** Connection string or local file path, depending on the engine. Never persisted or logged. */
   connectionString: string;
@@ -43,7 +56,7 @@ export type DatabaseDumpResult = {
 
 export interface BackupDatabaseAdapter {
   readonly engine: DatabaseEngine;
-  /** Default consistency for this adapter. A specific dump may only report the same or a weaker one. */
+  /** Expected/default consistency. Each dump reports the consistency of its specific artifact. */
   readonly consistency: DatabaseConsistency;
   dump(
     source: DatabaseSource,
