@@ -15,6 +15,8 @@ import {
   generateCloudflareProject,
 } from "../cloudflare/generator.js";
 import { type BackupManifest, sha256File } from "../core/manifest.js";
+import { runBackupOccurrence } from "../core/occurrence.js";
+import { applyReconcile, hasWork, needsOperator, planReconcile } from "../core/reconcile.js";
 import {
   checkDeletion,
   cleanupIncomplete,
@@ -26,18 +28,23 @@ import {
   planPrune,
   pruneSnapshots,
   restoreSnapshot,
-  SnapshotError,
   type SnapshotContext,
+  SnapshotError,
   type SnapshotRecord,
   unpinSnapshot,
   verifySnapshot,
 } from "../core/snapshots.js";
-import { applyReconcile, hasWork, needsOperator, planReconcile } from "../core/reconcile.js";
 import { assertNamespace } from "../core/storage.js";
 import { runDoctor } from "../doctor/doctor.js";
+import { parseRecipients } from "../encryption/age.js";
+import {
+  type GenerateGitHubActionsWorkflowResult,
+  generateGitHubActionsWorkflow,
+} from "../github/generator.js";
 import { createFilesystemStorage } from "../storage/filesystem.js";
-import { describeActions, renderReconcile } from "./reconcile-report.js";
+import { cloudflareR2BackupStorage } from "../storage/r2/adapter.js";
 import { confirmAction, isInteractive, UsageError } from "./prompt.js";
+import { describeActions, renderReconcile } from "./reconcile-report.js";
 
 const USAGE = `Usage: payload-backups <command> [options]
 
@@ -59,11 +66,16 @@ Commands:
   init cloudflare [--name <name>] [--dir <dir>] [--overwrite]
                               Generate the Cloudflare scheduler Worker project (default name
                               payload-backups, default dir workers/payload-backups)
+  init github-actions [--root <repo>] [--dir <app-path>] [--name <file>] [--path <workflow-path>]
+                              Generate a non-destructive GitHub Actions workflow
 
 Options:
   --storage-dir <path>      Filesystem storage root (env: PAYLOAD_BACKUPS_STORAGE_DIR)
   --namespace <ns>          Installation namespace (env: PAYLOAD_BACKUPS_NAMESPACE)
   --max-bytes <n>           Optional storage budget in decimal bytes (create, doctor)
+  --occurrence-key <key>    Stable execution ID (create; retries of this request reuse it)
+  --root <path>             Git repository root for init github-actions
+  --path <path>             Workflow path under .github/workflows/
   --confirm-target <name>   Restore only: the target database name, for scripts
   --identity <file>         Restore only: age identity file for an encrypted snapshot
   --identity-env <name>     Restore only: environment variable holding the age identity
@@ -73,6 +85,10 @@ Options:
 Environment:
   PAYLOAD_BACKUPS_DATABASE_URL   Source database for create
   PAYLOAD_BACKUPS_TARGET_URL     Restore target. Must name an empty database.
+  PAYLOAD_BACKUPS_R2_ACCOUNT_ID, PAYLOAD_BACKUPS_R2_BUCKET
+  PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID, PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY
+  PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS  Optional whitespace-separated age recipients
+  PAYLOAD_BACKUPS_MAX_BYTES              Optional capacity budget in decimal bytes
 
 Exit codes: 0 success, 1 operation failed, 2 usage error or refused.
 `;
@@ -85,6 +101,7 @@ const parsed = (() => {
         "storage-dir": { type: "string" },
         namespace: { type: "string" },
         "max-bytes": { type: "string" },
+        "occurrence-key": { type: "string" },
         "confirm-target": { type: "string" },
         identity: { type: "string" },
         "identity-env": { type: "string" },
@@ -94,6 +111,8 @@ const parsed = (() => {
         out: { type: "string" },
         dir: { type: "string" },
         "target-dir": { type: "string" },
+        root: { type: "string" },
+        path: { type: "string" },
         name: { type: "string" },
         overwrite: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
@@ -126,16 +145,51 @@ const requireEnv = (name: string): string => {
 
 const contextFromOptions = (): SnapshotContext => {
   const root = values["storage-dir"] ?? process.env.PAYLOAD_BACKUPS_STORAGE_DIR;
-  if (!root) throw new UsageError("--storage-dir is required.");
+  const r2 = {
+    accountId: process.env.PAYLOAD_BACKUPS_R2_ACCOUNT_ID,
+    bucket: process.env.PAYLOAD_BACKUPS_R2_BUCKET,
+    accessKeyId: process.env.PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID,
+    secretAccessKey: process.env.PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY,
+  };
+  const r2Configured = Object.values(r2).some(Boolean);
+  if (root && r2Configured) {
+    throw new UsageError(
+      "Choose --storage-dir or configure all PAYLOAD_BACKUPS_R2_* values, not both.",
+    );
+  }
+  if (!root && !r2Configured) {
+    throw new UsageError(
+      "--storage-dir is required unless all four PAYLOAD_BACKUPS_R2_* values are set.",
+    );
+  }
+  if (r2Configured && Object.values(r2).some((value) => !value)) {
+    throw new UsageError("All four PAYLOAD_BACKUPS_R2_* values must be set.");
+  }
   const namespace = values.namespace ?? process.env.PAYLOAD_BACKUPS_NAMESPACE;
   if (!namespace) throw new UsageError("--namespace is required.");
   assertNamespace(namespace);
-  const maxBytesRaw = values["max-bytes"];
+  const configuredMaxBytes = process.env.PAYLOAD_BACKUPS_MAX_BYTES;
+  const maxBytesRaw =
+    values["max-bytes"] ?? (configuredMaxBytes === "" ? undefined : configuredMaxBytes);
   const maxBytes = maxBytesRaw === undefined ? undefined : Number(maxBytesRaw);
   if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)) {
     throw new UsageError("--max-bytes must be a positive integer.");
   }
-  return { storage: createFilesystemStorage(root), namespace, maxBytes };
+  const recipients =
+    process.env.PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS?.split(/\s+/).filter(Boolean);
+  return {
+    storage: r2Configured
+      ? cloudflareR2BackupStorage({
+          accountId: r2.accountId!,
+          bucket: r2.bucket!,
+          accessKeyId: r2.accessKeyId!,
+          secretAccessKey: r2.secretAccessKey!,
+        })
+      : createFilesystemStorage(root!),
+    namespace,
+    maxBytes,
+    ...(recipients?.length && { encryption: { recipients: parseRecipients(recipients) } }),
+  };
 };
 
 const positional = (index: number, name: string): string => {
@@ -419,6 +473,28 @@ const commandDoctor = async (): Promise<number> => {
 
 const commandInit = async (): Promise<number> => {
   const kind = positional(1, "generator");
+  if (kind === "github-actions") {
+    let result: GenerateGitHubActionsWorkflowResult;
+    try {
+      result = await generateGitHubActionsWorkflow({
+        repositoryRoot: values.root,
+        applicationDirectory: values.dir ?? values["target-dir"],
+        workflowName: values.name,
+        workflowPath: values.path,
+      });
+    } catch (error) {
+      throw new UsageError(
+        `GitHub Actions workflow was not written: ${error instanceof Error ? error.message : "invalid configuration"}`,
+      );
+    }
+    emit(
+      result,
+      result.unchanged
+        ? `Already initialized and unchanged: ${result.path}`
+        : `Wrote ${result.path}`,
+    );
+    return 0;
+  }
   if (kind !== "cloudflare") throw new UsageError(`Unknown generator "${kind}".`);
   const directory = values.dir ?? values["target-dir"] ?? DEFAULT_DIRECTORY;
   if (values.overwrite) {
@@ -494,14 +570,38 @@ const main = async (): Promise<number> => {
       const source: PostgresSource = {
         connectionString: requireEnv("PAYLOAD_BACKUPS_DATABASE_URL"),
       };
-      const manifest = await createSnapshot(contextFromOptions(), source);
+      const context = contextFromOptions();
+      const occurrenceKey = values["occurrence-key"];
+      let warnings: string[] = [];
+      let manifest: BackupManifest;
+      if (occurrenceKey !== undefined) {
+        if (occurrenceKey.length === 0) {
+          throw new UsageError("--occurrence-key must not be empty.");
+        }
+        const result = await runBackupOccurrence({
+          storage: context.storage,
+          namespace: context.namespace,
+          occurrenceKey,
+          run: (onWarning) => createSnapshot({ ...context, onWarning }, source),
+        });
+        if (result.status === "skipped") {
+          emit({ status: result.status, reason: result.reason }, `Skipped: ${result.reason}.`);
+          return 0;
+        }
+        warnings = result.warnings;
+        manifest = (await completedById(context, result.snapshotId)).manifest;
+      } else {
+        manifest = await createSnapshot(context, source);
+      }
       emit(
         {
           id: manifest.snapshotId,
           bytes: manifest.artifact.size,
           sha256: manifest.artifact.sha256,
+          ...(warnings.length > 0 && { warnings }),
+          ...(occurrenceKey && { occurrenceKey }),
         },
-        `Created ${manifest.snapshotId} (${manifest.artifact.size} bytes).`,
+        `Created ${manifest.snapshotId} (${manifest.artifact.size} bytes).${warnings.length > 0 ? `\nWarnings:\n${warnings.map((warning) => `- ${warning}`).join("\n")}` : ""}`,
       );
       return 0;
     }

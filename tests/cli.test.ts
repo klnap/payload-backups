@@ -118,6 +118,14 @@ describe("CLI exit codes and usage", () => {
     expect(JSON.parse(result.stderr)).toEqual({ error: 'Unknown command "explode".' });
   });
 
+  test("an empty optional capacity environment value is treated as unset", async () => {
+    const result = await cli(["list", "--json", "--storage-dir", dir, "--namespace", "a/b"], {
+      PAYLOAD_BACKUPS_MAX_BYTES: "",
+    });
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout).snapshots).toEqual([]);
+  });
+
   test("restore without a terminal or --yes is refused before touching any database", async () => {
     const result = await cli(
       ["restore", "2026-11-28T02-00-00Z_abcdef12", "--storage-dir", dir, "--namespace", "a/b"],

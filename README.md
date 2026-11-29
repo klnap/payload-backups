@@ -1,32 +1,95 @@
 # @klnap/payload-backups
 
-Database backups for Payload CMS. Initial release is prepared but unpublished (version `0.1.0`).
+Back up PostgreSQL databases from Payload CMS to Cloudflare R2, with verified snapshots and guarded restore. Initial release `0.1.0` is prepared but unpublished.
+
+## Quick start
+
+Add `backups()` to the `plugins` array in your existing Payload configuration:
+
+```ts
+import { backups, cloudflareR2BackupStorage } from "@klnap/payload-backups";
+
+plugins: [
+  backups({
+    storage: cloudflareR2BackupStorage({
+      accountId: process.env.CLOUDFLARE_ACCOUNT_ID!,
+      bucket: process.env.PAYLOAD_BACKUPS_R2_BUCKET!,
+      accessKeyId: process.env.PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID!,
+      secretAccessKey: process.env.PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY!,
+    }),
+    namespace: "acme/production",
+  }),
+],
+```
 
 ## Status
 
-Implemented on `main`:
+The package provides:
 
 - Backups of PostgreSQL databases, including Neon, with immutable snapshots and verified manifests. See
-  [docs/database-compatibility.md](docs/database-compatibility.md).
+  [database compatibility](https://github.com/klnap/payload-backups/blob/main/docs/database-compatibility.md).
 - Grandfather-father-son retention with pins and an optional capacity budget. See
   [Retention](#retention).
 - Optional age encryption of artifacts through `backups({ encryption })`. See
-  [docs/encryption.md](docs/encryption.md).
+  [the encryption guide](https://github.com/klnap/payload-backups/blob/main/docs/encryption.md).
 - Storage on Cloudflare R2, with custom storage adapters supported by the adapter contract.
-- Native Payload Jobs scheduling and a Cloudflare Worker scheduler with a signed dispatch route; custom
-  schedulers use the same adapter contract.
-  See [docs/cloudflare-deployment.md](docs/cloudflare-deployment.md).
+- Local execution by default, or independent GitHub Actions execution for Vercel-hosted Payload.
+  Custom executors use the same execution adapter contract. See
+  [the GitHub Actions guide](https://github.com/klnap/payload-backups/blob/main/docs/github-actions.md).
+- Native Payload Jobs and Cloudflare Worker scheduling, with GitHub Actions as an independent
+  schedule source. See [the Cloudflare deployment guide](https://github.com/klnap/payload-backups/blob/main/docs/cloudflare-deployment.md) and
+  [the GitHub Actions guide](https://github.com/klnap/payload-backups/blob/main/docs/github-actions.md).
 - Coordination of snapshot mutations under a namespace lease. See
-  [docs/coordination.md](docs/coordination.md).
-- Admin view for status, snapshot history and snapshot delete. See [docs/admin.md](docs/admin.md).
-- Notifications through Payload's email adapter. See [docs/notifications.md](docs/notifications.md).
+  [the coordination guide](https://github.com/klnap/payload-backups/blob/main/docs/coordination.md).
+- Admin view for status, snapshot history and snapshot delete. See [the Admin guide](https://github.com/klnap/payload-backups/blob/main/docs/admin.md).
+- Notifications through Payload's email adapter. See [the notifications guide](https://github.com/klnap/payload-backups/blob/main/docs/notifications.md).
 - The `payload-backups` CLI: `list`, `create`, `download`, `verify`, `pin`, `unpin`, `prune`,
-  `cleanup`, `delete`, `restore`, `doctor` and `init cloudflare`. See [docs/cli.md](docs/cli.md).
+  `cleanup`, `delete`, `restore`, `reconcile`, `doctor`, `init cloudflare` and `init github-actions`. See
+  [the CLI guide](https://github.com/klnap/payload-backups/blob/main/docs/cli.md).
 
 Initial first-party support: PostgreSQL (including Neon) and Cloudflare R2. Payload Jobs and Cloudflare Workers
 are supported schedulers. MongoDB, SQLite, libSQL/Turso and D1 are deferred. The plugin uses PostgreSQL dump and
 restore for its first-party database path; `BackupDatabaseAdapter`, `BackupStorageAdapter` and
 `BackupSchedulerAdapter` remain public extension contracts.
+
+Database, storage, scheduler and executor adapter contracts remain public extension points. The
+CLI also generates a GitHub Actions workflow for applications that need independent execution.
+
+## Installation
+
+Install the package in a Payload application with Bun or npm:
+
+```sh
+bun add @klnap/payload-backups
+npm install @klnap/payload-backups
+```
+
+## Executor configuration
+
+The local executor is the default and keeps backups inside the Payload process. To run the backup
+on a GitHub-hosted Linux runner, configure a server-side GitHub Actions executor:
+
+```ts
+import { backups, githubActionsBackupExecutor } from "@klnap/payload-backups";
+
+backups({
+  storage,
+  namespace: "acme/production",
+  executor: githubActionsBackupExecutor({
+    owner: "acme",
+    repository: "cms",
+    workflow: "payload-backups.yml",
+    ref: "main",
+    token: process.env.PAYLOAD_BACKUPS_GITHUB_TOKEN!,
+  }),
+  scheduleSource: "github-actions",
+});
+```
+
+When GitHub owns the schedule, omit Payload's schedule and Cloudflare's scheduler options. The
+Admin dispatch reports asynchronous GitHub run state; API acceptance is not a completed backup.
+Configure the workflow and protected runner secrets with
+[the GitHub Actions guide](https://github.com/klnap/payload-backups/blob/main/docs/github-actions.md).
 
 ## Retention
 

@@ -95,7 +95,8 @@ first deployment:
      adopt or overwrite a Worker you did not create; choose another name.
    - If the command fails, read the error. Do not assume the name is free.
 5. Set the shared secret: `bunx wrangler secret put BACKUP_SCHEDULER_SECRET`. Use at least 32
-   random bytes and the same value as `backups({ scheduler: { secret } })` in the Payload config.
+   random bytes and the same value as `backups({ scheduler: { secret }, scheduleSource: "cloudflare-worker" })`
+   in the Payload config. Do not also set Payload's `schedule`.
 6. Set `BACKUP_DISPATCH_URL` in `wrangler.jsonc` to the Payload dispatch endpoint (see below).
 7. Deploy: `bunx wrangler deploy`. If it fails, stop with `WORKER_DEPLOYMENT_FAILED` and read the
    Wrangler output.
@@ -130,6 +131,10 @@ Each scheduled occurrence has one key. Its markers live under `<namespace>/occur
 | Failure after the claim                                  | Failed marker written; the job fails; a re-run throws.             |
 | Successful retry after a failed attempt                  | Throws `not retried automatically`; it never reports success.      |
 | Process killed after the claim, claim older than 6 hours | Throws `interrupted before it recorded completion`; never skipped. |
+
+Register the Worker schedule through `cloudflareBackupScheduler(...).syncSchedule({ cron, namespace })`.
+Do not configure a Payload cron at the same time. If GitHub Actions owns the schedule, use
+`scheduleSource: "github-actions"` with the GitHub executor and do not configure this Worker scheduler.
 
 A failed or interrupted occurrence is not retried automatically. The dispatch endpoint answers `200`
 for a repeat of any occurrence it already queued, so the Worker stops. Later occurrences and manual

@@ -104,8 +104,8 @@ suite("encrypted snapshots against a real PostgreSQL database", () => {
     );
 
   beforeAll(async () => {
-    scratch = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "payload-backups-enc-pg-"));
     savedTmp = process.env.TMPDIR;
+    scratch = await mkdtemp(join(savedTmp ?? tmpdir(), "payload-backups-enc-pg-"));
     // Every work directory of this suite lands here, so leftovers can be counted.
     process.env.TMPDIR = scratch;
     root = join(scratch, "storage");
@@ -127,7 +127,8 @@ suite("encrypted snapshots against a real PostgreSQL database", () => {
   afterAll(async () => {
     await psql(ADMIN_URL!, `drop database if exists ${sourceName} with (force)`);
     await psql(ADMIN_URL!, `drop database if exists ${targetName} with (force)`);
-    process.env.TMPDIR = savedTmp;
+    if (savedTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmp;
     await rm(scratch, { recursive: true, force: true });
   });
 

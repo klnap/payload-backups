@@ -1,4 +1,11 @@
 import type { Config, Endpoint, Plugin, TaskConfig } from "payload";
+import { BACKUPS_NAV_LINK, BACKUPS_VIEW, BACKUPS_VIEW_KEY } from "../admin/constants.js";
+import { backupEndpoints } from "../admin/endpoints.js";
+import { BACKUP_SETTINGS_SLUG, backupSettingsGlobal } from "../notifications/settings.js";
+import { handleBackupDispatch } from "../scheduler/dispatch.js";
+import { DISPATCH_PATH } from "../scheduler/protocol.js";
+import { assertSecret } from "../scheduler/signing.js";
+import { acceptDispatch, CUSTOM_KEY, executeBackup } from "./operations.js";
 import {
   BACKUP_QUEUE,
   BACKUP_TASK_SLUG,
@@ -6,13 +13,6 @@ import {
   type ResolvedBackupsOptions,
   resolveBackupsOptions,
 } from "./options.js";
-import { backupEndpoints } from "../admin/endpoints.js";
-import { BACKUPS_NAV_LINK, BACKUPS_VIEW, BACKUPS_VIEW_KEY } from "../admin/constants.js";
-import { backupSettingsGlobal, BACKUP_SETTINGS_SLUG } from "../notifications/settings.js";
-import { acceptDispatch, CUSTOM_KEY, runBackupReported } from "./operations.js";
-import { handleBackupDispatch } from "../scheduler/dispatch.js";
-import { DISPATCH_PATH } from "../scheduler/protocol.js";
-import { assertSecret } from "../scheduler/signing.js";
 
 /**
  * Signed dispatch from the Cloudflare Worker. Payload mounts endpoints under `/api`, so the endpoint
@@ -50,12 +50,14 @@ export const backups = (options: BackupsPluginOptions): Plugin => {
       label: "Payload backup",
       handler: async ({ input, job, req }) => {
         const occurrenceKey = (input as { occurrenceKey?: unknown }).occurrenceKey;
+        const trigger = (input as { trigger?: unknown }).trigger;
         if (typeof occurrenceKey !== "string" || occurrenceKey.length === 0) {
           throw new Error(`payload-backups: job ${job.id} has no occurrenceKey in its input.`);
         }
-        const result = await runBackupReported(req.payload, {
+        const result = await executeBackup(req.payload, {
           ...resolved,
           occurrenceKey,
+          trigger: trigger === "manual" ? "manual" : "schedule",
         });
         return { output: result };
       },

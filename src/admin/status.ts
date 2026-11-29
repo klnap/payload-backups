@@ -1,5 +1,6 @@
 import type { Payload, PayloadRequest } from "payload";
 import { namespaceLeaseHeld } from "../core/coordination.js";
+import type { BackupExecutionRequest, BackupExecutionResult } from "../core/executor.js";
 import { DEFAULT_RETENTION_POLICY } from "../core/retention.js";
 import {
   checkDeletion,
@@ -9,16 +10,24 @@ import {
   type SnapshotRecord,
 } from "../core/snapshots.js";
 import { SNAPSHOT_MAX_AGE_MS } from "../doctor/doctor.js";
-import { payloadBackupScheduler } from "../scheduler/payload.js";
 import { reportIncident, resolveIncident } from "../notifications/send.js";
-import { assertAllowed, optionsOf } from "../plugin/operations.js";
+import {
+  assertAllowed,
+  latestRemoteExecutionStatus,
+  optionsOf,
+  readRemoteExecutionStatus,
+} from "../plugin/operations.js";
 import { BACKUP_TASK_SLUG, type ResolvedBackupsOptions } from "../plugin/options.js";
+import { payloadBackupScheduler } from "../scheduler/payload.js";
 
 export type BackupHealth = "healthy" | "degraded" | "failing" | "unknown";
 
 type LastAttempt = {
-  status: "queued" | "processing" | "completed" | "failed";
+  status: "queued" | "processing" | "accepted" | "running" | "completed" | "failed" | "unknown";
   at: string;
+  requestId?: string;
+  runId?: string;
+  runUrl?: string;
 };
 
 type JobRow = {
@@ -26,6 +35,7 @@ type JobRow = {
   completedAt?: string | null;
   hasError?: boolean | null;
   processing?: boolean | null;
+  input?: unknown;
 };
 
 /** Last queued or scheduled attempt, read from the Payload jobs collection. */
@@ -46,7 +56,9 @@ const lastAttemptOf = async (payload: Payload): Promise<LastAttempt | undefined>
       : job.processing
         ? "processing"
         : "queued";
-  return { status, at: job.createdAt };
+  const input = job.input as { occurrenceKey?: unknown } | undefined;
+  const requestId = typeof input?.occurrenceKey === "string" ? input.occurrenceKey : undefined;
+  return { status, at: job.createdAt, ...(requestId && { requestId }) };
 };
 
 const ageSeconds = (iso: string, now: number): number =>
@@ -72,7 +84,38 @@ export const backupStatus = async (req: PayloadRequest) => {
   }
   const completed = listing?.listing.completed ?? [];
   const latest: SnapshotRecord | undefined = completed[0];
-  const attempt = await lastAttemptOf(req.payload);
+  const jobAttempt = await lastAttemptOf(req.payload);
+  let attempt: LastAttempt | undefined = jobAttempt;
+  if (options.executor.mode === "remote" && jobAttempt?.requestId) {
+    const request: BackupExecutionRequest = {
+      requestId: jobAttempt.requestId,
+      trigger: jobAttempt.requestId.startsWith("schedule:") ? "schedule" : "manual",
+    };
+    try {
+      const remote: BackupExecutionResult = await readRemoteExecutionStatus(options, request);
+      attempt = {
+        status: remote.state,
+        at: jobAttempt.at,
+        requestId: jobAttempt.requestId,
+        ...(remote.runId && { runId: remote.runId }),
+        ...(remote.runUrl && { runUrl: remote.runUrl }),
+      };
+    } catch {
+      attempt = { status: "unknown", at: jobAttempt.at, requestId: jobAttempt.requestId };
+    }
+  }
+  if (options.executor.mode === "remote") {
+    const latest = await latestRemoteExecutionStatus(options).catch(() => undefined);
+    if (latest && (!attempt || Date.parse(latest.at) > Date.parse(attempt.at))) {
+      attempt = {
+        status: latest.execution.state,
+        at: latest.at,
+        requestId: latest.execution.requestId,
+        ...(latest.execution.runId && { runId: latest.execution.runId }),
+        ...(latest.execution.runUrl && { runUrl: latest.execution.runUrl }),
+      };
+    }
+  }
   const adapter = payloadBackupScheduler();
   const scheduler = await adapter.health();
   const leaseHeld = await namespaceLeaseHeld(ctx).catch(() => undefined);
@@ -155,13 +198,16 @@ export const backupStatus = async (req: PayloadRequest) => {
       retainedSnapshots: listing ? completed.length - listing.delete.length : null,
     },
     scheduler: {
-      name: adapter.name,
+      name: options.scheduleSource ?? adapter.name,
       status: scheduler.status,
       lastDispatchAt: scheduler.lastDispatchAt ?? null,
       lastError: scheduler.lastError ?? null,
     },
     runner: {
       autoRunConfigured: req.payload.config.jobs?.autoRun !== undefined,
+      executor: options.executor.name,
+      executionMode: options.executor.mode,
+      scheduleSource: options.scheduleSource ?? "none",
     },
     activeRun: leaseHeld ?? null,
     encryption: options.encryption

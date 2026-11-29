@@ -3,6 +3,11 @@
 Notifications are sent through Payload's email adapter (`payload.sendEmail`). This page states what
 the package guarantees about delivery and deduplication, and what it does not.
 
+Backups run by a remote executor do not call back into Payload. The GitHub runner does not send
+completion email, and an unavailable Payload application cannot deliver a notification. Existing
+Payload email notifications continue for backups executed by the local Payload lifecycle. Admin
+status and the committed R2 snapshot remain the remote execution record.
+
 ## Guarantees
 
 - **Delivery is at-least-once, not exactly-once.** An incident email may be sent more than once. The
