@@ -1,10 +1,10 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, expect, test } from "bun:test";
 import { generateIdentity, type TestIdentity } from "./support/age-keys.js";
 import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
@@ -255,7 +255,7 @@ const createDatabase = async (name: string) => {
 const dropDatabase = (name: string) =>
   psql(ADMIN_URL!, `drop database if exists "${name}" with (force)`);
 
-/** True when the database has no user tables. */
+/** True when the database has no user relations. */
 const isEmpty = async (url: string) =>
   (
     await psql(

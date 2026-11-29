@@ -136,6 +136,7 @@ export const githubActionsBackupExecutor = (
   const adapter = {
     name: "github-actions",
     mode: "remote" as const,
+    databaseEngines: ["postgres"] as const,
     async execute(execution: BackupExecutionRequest): Promise<BackupExecutionResult> {
       safeRequest(execution);
       const response = await request(

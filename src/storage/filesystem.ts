@@ -1,12 +1,24 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, type Dirent } from "node:fs";
-import { copyFile, link, mkdir, readdir, rename, rm, rmdir, stat, unlink } from "node:fs/promises";
-import { dirname, join, posix } from "node:path";
 import {
+  copyFile,
+  link,
+  lstat,
+  mkdir,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+  stat,
+  unlink,
+} from "node:fs/promises";
+import { dirname, join, posix, resolve } from "node:path";
+import {
+  assertSafeKey,
   type BackupStorageAdapter,
   BackupStorageError,
   type StoredObjectInfo,
-  assertSafeKey,
 } from "../core/storage.js";
 
 const tempName = (dir: string) => join(dir, `.tmp-${randomBytes(8).toString("hex")}`);
@@ -31,9 +43,62 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * by hand; it is never broken automatically, so no late write can slip past a stale lock.
  */
 export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
-  const pathOf = (key: string) => {
+  const configuredRoot = resolve(root);
+
+  const rootOf = async (create: boolean): Promise<string | undefined> => {
+    if (create) await mkdir(configuredRoot, { recursive: true });
+    try {
+      const path = await realpath(configuredRoot);
+      const info = await stat(path);
+      if (!info.isDirectory()) throw new Error("Storage root must be a directory.");
+      return path;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  };
+
+  /** Resolves key parents one segment at a time and refuses symlinks below the configured root. */
+  const directoryOf = async (segments: string[], create: boolean): Promise<string | undefined> => {
+    let current = await rootOf(create);
+    if (!current) return undefined;
+    for (const segment of segments) {
+      const next = join(current, segment);
+      if (create)
+        await mkdir(next).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "EEXIST") throw error;
+        });
+      let info: Awaited<ReturnType<typeof lstat>>;
+      try {
+        info = await lstat(next);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" && !create) return undefined;
+        throw error;
+      }
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        throw new BackupStorageError("invalid-key", "Storage key traverses a non-directory path.");
+      }
+      current = next;
+    }
+    return current;
+  };
+
+  const pathOf = async (key: string, createParents = false): Promise<string | undefined> => {
     assertSafeKey(key);
-    return join(root, ...key.split("/"));
+    const segments = key.split("/");
+    const parent = await directoryOf(segments.slice(0, -1), createParents);
+    if (!parent) return undefined;
+    const leaf = segments.at(-1);
+    if (!leaf) throw new BackupStorageError("invalid-key", "Storage key has no file name.");
+    const path = join(parent, leaf);
+    const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (info?.isSymbolicLink()) {
+      throw new BackupStorageError("invalid-key", "Storage key points to a symbolic link.");
+    }
+    return path;
   };
 
   /** Replaces `destination` with `temp` only while its current ETag is `expected`. */
@@ -79,7 +144,8 @@ export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
     coordinationSafe: true,
 
     async put(key, sourceFile, options) {
-      const destination = pathOf(key);
+      const destination = await pathOf(key, true);
+      if (!destination) throw new Error("Storage root could not be created.");
       await mkdir(dirname(destination), { recursive: true });
       const temp = tempName(dirname(destination));
       try {
@@ -107,7 +173,9 @@ export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
     },
 
     async get(key, destinationFile, options) {
-      const source = pathOf(key);
+      const source = await pathOf(key);
+      if (!source)
+        throw new BackupStorageError("not-found", `Storage key "${key}" does not exist.`);
       const info = await stat(source).catch(() => {
         throw new BackupStorageError("not-found", `Storage key "${key}" does not exist.`);
       });
@@ -131,7 +199,9 @@ export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
 
     async stat(key) {
       try {
-        const info = await stat(pathOf(key));
+        const path = await pathOf(key);
+        if (!path) return null;
+        const info = await stat(path);
         return info.isFile() ? { key, size: info.size } : null;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") {
@@ -143,7 +213,17 @@ export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
 
     async *list(prefix) {
       const base = prefix.replace(/\/+$/, "");
-      const start = base === "" ? root : pathOf(base);
+      let start: string;
+      if (base === "") {
+        const directory = await rootOf(false);
+        if (!directory) return;
+        start = directory;
+      } else {
+        assertSafeKey(base);
+        const directory = await directoryOf(base.split("/"), false);
+        if (!directory) return;
+        start = directory;
+      }
       const walk = async function* (
         dir: string,
         keyPrefix: string,
@@ -173,7 +253,8 @@ export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
     },
 
     async delete(key) {
-      await rm(pathOf(key), { force: true });
+      const path = await pathOf(key);
+      if (path) await rm(path, { force: true });
     },
   };
 };

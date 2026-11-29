@@ -5,7 +5,11 @@
  */
 
 import { type OccurrenceDispatch, occurrenceKey } from "./protocol.js";
-import { verifyRequest } from "./signing.js";
+import {
+  readSchedulerRequestBody,
+  SchedulerRequestBodyTooLargeError,
+  verifyRequest,
+} from "./signing.js";
 
 export type AcceptOccurrence = (
   occurrence: OccurrenceDispatch,
@@ -23,7 +27,15 @@ export const handleBackupDispatch = async (
     return json({ error: "method-not-allowed" }, 405);
   }
 
-  const body = await request.text();
+  let body: string;
+  try {
+    body = await readSchedulerRequestBody(request);
+  } catch (error) {
+    if (error instanceof SchedulerRequestBodyTooLargeError) {
+      return json({ error: "payload-too-large" }, 413);
+    }
+    throw error;
+  }
   const url = new URL(request.url);
   const verdict = await verifyRequest({
     secret: options.secret,

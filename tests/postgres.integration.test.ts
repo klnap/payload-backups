@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import {
   libpqEnvironment,
   postgresSourceFromPayloadAdapter,
+  restorePostgres,
 } from "../src/adapters/database/postgres.js";
 import {
   createSnapshot,
@@ -181,10 +182,48 @@ suite("PostgreSQL vertical slice (real database)", () => {
 
     await expect(
       restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
+    ).rejects.toMatchObject({ code: "restore-target-not-empty" });
+    // Retain the adapter's last-moment guard if the target changes after the core preflight.
+    await expect(
+      restorePostgres({ connectionString: target }, "unused.dump"),
     ).rejects.toMatchObject({
       name: "PostgresBackupError",
       code: "target-not-empty",
     });
+  });
+
+  test("restore refuses a target with non-table user objects before reading the archive", async () => {
+    const sourceUrl = await createDatabase("pb_src_non_table");
+    await psql(sourceUrl, "create table source_data (id integer)");
+    const ctx = ctxFor({ namespace: "non-table/prod" });
+    const manifest = await createSnapshot(ctx, { connectionString: sourceUrl });
+    const target = await createDatabase("pb_dst_non_table");
+    await psql(
+      target,
+      "create view existing_view as select 1 as value; " +
+        "create function existing_function() returns integer language sql as 'select 1'; " +
+        "create schema existing_empty_schema; " +
+        "create function existing_event_handler() returns event_trigger language plpgsql as " +
+        "$$begin null; end$$; " +
+        "create event trigger existing_event on ddl_command_start execute function existing_event_handler()",
+    );
+
+    await expect(
+      restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
+    ).rejects.toMatchObject({ code: "restore-target-not-empty" });
+  });
+
+  test("restore refuses database-level objects even when they are outside a schema", async () => {
+    const sourceUrl = await createDatabase("pb_src_database_object");
+    await psql(sourceUrl, "create table source_data (id integer)");
+    const ctx = ctxFor({ namespace: "database-object/prod" });
+    const manifest = await createSnapshot(ctx, { connectionString: sourceUrl });
+    const target = await createDatabase("pb_dst_database_object");
+    await psql(target, "select lo_create(0)");
+
+    await expect(
+      restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
+    ).rejects.toMatchObject({ code: "restore-target-not-empty" });
   });
 
   test("retention prunes expired snapshots, keeps pinned ones, and never prunes the newest three", async () => {

@@ -1,4 +1,5 @@
 import type { BackupOccurrenceResult } from "./occurrence.js";
+import type { DatabaseEngine } from "./database.js";
 
 export type BackupExecutionRequest = {
   /** Stable identifier reused for retries of this logical request. */
@@ -32,6 +33,8 @@ export interface BackupExecutorAdapter {
   readonly name: string;
   /** Whether the adapter runs in this process or accepts an external asynchronous run. */
   readonly mode: "local" | "remote";
+  /** Engines an asynchronous executor can actually run. Omitted means the adapter owns validation. */
+  readonly databaseEngines?: readonly DatabaseEngine[];
   execute(
     request: BackupExecutionRequest,
     runLocally: () => Promise<BackupOccurrenceResult>,
@@ -55,6 +58,16 @@ export const defineBackupExecutor = <T extends BackupExecutorAdapter>(adapter: T
   }
   if (adapter.status !== undefined && typeof adapter.status !== "function") {
     throw new TypeError("Backup executor status must be a function when provided.");
+  }
+  if (
+    adapter.databaseEngines !== undefined &&
+    (!Array.isArray(adapter.databaseEngines) ||
+      adapter.databaseEngines.length === 0 ||
+      adapter.databaseEngines.some((engine) => typeof engine !== "string" || engine.length === 0))
+  ) {
+    throw new TypeError(
+      "Backup executor databaseEngines must be a non-empty array of engine names.",
+    );
   }
   return adapter;
 };

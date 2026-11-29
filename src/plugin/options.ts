@@ -1,5 +1,10 @@
 import type { Config, PayloadRequest } from "payload";
-import { libpqEnvironment } from "../adapters/database/postgres.js";
+import { libpqEnvironment, postgresBackupDatabase } from "../adapters/database/postgres.js";
+import {
+  isDatabaseConsistency,
+  isDatabaseEngine,
+  type BackupDatabaseAdapter,
+} from "../core/database.js";
 import {
   type BackupExecutorAdapter,
   defineBackupExecutor,
@@ -21,11 +26,10 @@ export type BackupsPluginOptions = {
   storage?: BackupStorageAdapter;
   /** Required when enabled. Lowercase segments separated by "/", for example "acme/production". */
   namespace?: string;
-  /**
-   * Only needed when the Payload database adapter does not expose its connection string. When both
-   * are available, this must name the same database as the adapter.
-   */
+  /** Explicit database source. PostgreSQL overrides must match Payload's configured database. */
   database?: { connectionString: string };
+  /** Defaults to the first-party PostgreSQL adapter. Custom adapters require an explicit database source. */
+  databaseAdapter?: BackupDatabaseAdapter;
   /** Five-field cron in UTC. Requires `jobs.autoRun` in the Payload config. */
   schedule?: { cron: string };
   /**
@@ -58,6 +62,7 @@ export type ResolvedBackupsOptions = {
   storage: BackupStorageAdapter;
   namespace: string;
   database?: { connectionString: string };
+  databaseAdapter: BackupDatabaseAdapter;
   schedule?: { cron: string };
   encryption?: { recipients: string[] };
   access: { manage?: BackupAccessFunction; download?: BackupAccessFunction };
@@ -115,6 +120,20 @@ export const assertCron = (cron: string): void => {
 
 const UTC_ZONES = new Set(["UTC", "Etc/UTC", "GMT", "Etc/GMT", "Etc/Universal", "Universal"]);
 
+const assertDatabaseAdapter = (adapter: BackupDatabaseAdapter): void => {
+  if (
+    !adapter ||
+    !isDatabaseEngine(adapter.engine) ||
+    !isDatabaseConsistency(adapter.consistency) ||
+    typeof adapter.dump !== "function" ||
+    typeof adapter.verifyArchive !== "function" ||
+    typeof adapter.restore !== "function" ||
+    typeof adapter.isEmpty !== "function"
+  ) {
+    throw new TypeError("payload-backups: databaseAdapter does not satisfy BackupDatabaseAdapter.");
+  }
+};
+
 /**
  * Payload 3.94.2 evaluates schedules in the process timezone (queues/operations/handleSchedules),
  * not in UTC. Scheduling is therefore allowed only when the process itself runs in UTC.
@@ -144,7 +163,21 @@ export const resolveBackupsOptions = (
     );
   }
   assertNamespace(options.namespace);
-  if (options.database) {
+  const databaseAdapter = options.databaseAdapter ?? postgresBackupDatabase;
+  assertDatabaseAdapter(databaseAdapter);
+  if (databaseAdapter.engine !== "postgres" && !options.database) {
+    throw new Error(
+      `payload-backups: database.connectionString is required for the custom ${databaseAdapter.engine} database adapter.`,
+    );
+  }
+  if (
+    options.database !== undefined &&
+    (typeof options.database.connectionString !== "string" ||
+      options.database.connectionString.length === 0)
+  ) {
+    throw new Error("payload-backups: database.connectionString must be a non-empty string.");
+  }
+  if (options.database && databaseAdapter.engine === "postgres") {
     // Validates the URL shape without reading or logging the credentials.
     libpqEnvironment(options.database.connectionString);
   }
@@ -158,6 +191,11 @@ export const resolveBackupsOptions = (
     }
   }
   const executor = defineBackupExecutor(options.executor ?? localBackupExecutor());
+  if (executor.databaseEngines && !executor.databaseEngines.includes(databaseAdapter.engine)) {
+    throw new Error(
+      `payload-backups: executor "${executor.name}" does not support the ${databaseAdapter.engine} database adapter.`,
+    );
+  }
   const scheduleSource =
     options.scheduleSource ??
     (options.schedule ? "payload" : options.scheduler ? "cloudflare-worker" : undefined);
@@ -190,6 +228,7 @@ export const resolveBackupsOptions = (
     storage: options.storage,
     namespace: options.namespace,
     database: options.database,
+    databaseAdapter,
     schedule: options.schedule,
     executor,
     scheduleSource,

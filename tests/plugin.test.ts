@@ -1,5 +1,7 @@
 import { assertCron, assertUtcProcess } from "../src/plugin/options.js";
 import { libpqEnvironment } from "../src/adapters/database/postgres.js";
+import type { BackupDatabaseAdapter } from "../src/core/database.js";
+import { githubActionsBackupExecutor } from "../src/executor/github-actions.js";
 import { describe, expect, test } from "bun:test";
 import type { Config, Payload, PayloadRequest } from "payload";
 import { backups } from "../src/plugin/backups.js";
@@ -47,6 +49,71 @@ describe("backups() plugin config", () => {
       /Invalid namespace/,
     );
     expect(() => backups({ storage } as never)(baseConfig)).toThrow(/namespace is required/);
+  });
+
+  test("custom database adapters require an explicit source and are retained in resolved options", () => {
+    const adapter: BackupDatabaseAdapter = {
+      engine: "customdb",
+      consistency: "provider-export",
+      dump: async () => ({
+        engine: "customdb",
+        format: "custom-v1",
+        consistency: "provider-export",
+        serverVersion: "1",
+        toolVersion: "1",
+      }),
+      verifyArchive: async () => undefined,
+      restore: async () => undefined,
+      isEmpty: async () => true,
+    };
+    expect(() => backups({ ...options, databaseAdapter: adapter })(baseConfig)).toThrow(
+      /database.connectionString is required/,
+    );
+
+    const config = backups({
+      ...options,
+      databaseAdapter: adapter,
+      database: { connectionString: "customdb://synthetic/source" },
+    })(baseConfig) as Config;
+    expect(config.custom).toBeDefined();
+    expect(
+      (
+        (config.custom as Record<string, unknown>).payloadBackups as {
+          databaseAdapter?: BackupDatabaseAdapter;
+        }
+      ).databaseAdapter,
+    ).toBe(adapter);
+  });
+
+  test("first-party remote executors reject database engines they do not implement", () => {
+    const adapter = {
+      engine: "customdb",
+      consistency: "provider-export",
+      dump: async () => ({
+        engine: "customdb",
+        format: "custom-v1",
+        consistency: "provider-export",
+        serverVersion: "1",
+        toolVersion: "1",
+      }),
+      verifyArchive: async () => undefined,
+      restore: async () => undefined,
+      isEmpty: async () => true,
+    } satisfies BackupDatabaseAdapter;
+    expect(() =>
+      backups({
+        ...options,
+        databaseAdapter: adapter,
+        database: { connectionString: "customdb://synthetic/source" },
+        executor: githubActionsBackupExecutor({
+          owner: "acme",
+          repository: "cms",
+          workflow: "backup.yml",
+          ref: "main",
+          token: "ghp_testtoken",
+        }),
+      })(baseConfig),
+    ).toThrow(/does not support the customdb database adapter/);
   });
 
   test("rejects a schedule without a scheduler and a non five-field cron", () => {

@@ -6,6 +6,7 @@ import { Forbidden, type Payload, type PayloadRequest } from "payload";
 import { postgresSourceFromPayloadAdapter, redactedTarget } from "../adapters/database/postgres.js";
 import type { BackupExecutionRequest, BackupExecutionResult } from "../core/executor.js";
 import { BackupExecutorError } from "../core/executor.js";
+import type { BackupDatabaseAdapter } from "../core/database.js";
 import { type BackupManifest, sha256File } from "../core/manifest.js";
 import { type BackupOccurrenceResult, runBackupOccurrence } from "../core/occurrence.js";
 import {
@@ -68,7 +69,14 @@ const createQueuedMarker = async (storage: ResolvedBackupsOptions["storage"], ke
 export const resolveDatabaseSource = (
   payload: Payload,
   database: ResolvedBackupsOptions["database"],
+  databaseAdapter?: BackupDatabaseAdapter,
 ): { connectionString: string } => {
+  if (databaseAdapter && databaseAdapter.engine !== "postgres") {
+    if (database) return database;
+    throw new Error(
+      `payload-backups: the custom ${databaseAdapter.engine} database adapter requires database.connectionString.`,
+    );
+  }
   const discovered = postgresSourceFromPayloadAdapter(payload.db);
   if (discovered) {
     if (
@@ -107,10 +115,11 @@ export const runBackup = async (
         {
           storage: options.storage,
           namespace: options.namespace,
+          databaseAdapter: options.databaseAdapter,
           encryption: options.encryption,
           onWarning,
         },
-        resolveDatabaseSource(payload, options.database),
+        resolveDatabaseSource(payload, options.database, options.databaseAdapter),
       ),
   });
 };
@@ -454,6 +463,7 @@ export const listBackups = async (
 const contextOf = (options: ResolvedBackupsOptions) => ({
   storage: options.storage,
   namespace: options.namespace,
+  databaseAdapter: options.databaseAdapter,
 });
 
 /** Snapshot IDs that the lifecycle rejects as invalid or unknown. Not an incident. */
