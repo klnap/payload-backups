@@ -16,6 +16,7 @@ Every operation is checked on the server first. The view only hides or disables 
 - **Retention policy and retained snapshots:** the default daily, weekly and monthly policy.
 - **Scheduler, runner, encryption:** the scheduler's reported state, whether `jobs.autoRun` is
   configured (its liveness is not reported), and the encryption setting.
+- The configured executor and declared schedule source are shown separately from scheduler health.
 
 ## Snapshot history
 
@@ -50,3 +51,15 @@ Delete needs `access.manage`. Users without it do not see the Delete action.
 
 The Admin has no restore action by design. Restore stays in the standalone CLI, which restores only
 into an empty target database.
+
+## Remote execution
+
+With `githubActionsBackupExecutor`, **Create backup** dispatches the configured workflow after the
+existing `access.manage` check. The response is `accepted`, not completed. While the workflow is
+queued or running, the view polls its status; it shows the GitHub run ID and link when available.
+An ambiguous dispatch remains `unknown`; check the same GitHub run before creating a new request.
+
+The Admin Verify action requires `pg_restore` on the Payload host. Remote configuration returns an
+actionable unavailable message and points to `payload-backups verify <id>` on a runner with the
+PostgreSQL client. History, download, pin, delete and cleanup operations continue to use the existing
+storage adapter and authorization checks.

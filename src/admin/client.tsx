@@ -11,6 +11,7 @@ import {
   useModal,
 } from "@payloadcms/ui";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from "react";
+import type { BackupExecutionResult } from "../core/executor.js";
 import { PROTECTED_RECENT_SNAPSHOTS } from "../core/retention.js";
 import {
   eventFieldName,
@@ -24,7 +25,13 @@ type StatusData = {
   health: Health;
   checkedAt: string;
   lastSuccessfulSnapshot: { id: string; createdAt: string; ageSeconds: number } | null;
-  lastAttempt: { status: "queued" | "processing" | "completed" | "failed"; at: string } | null;
+  lastAttempt: {
+    status: "queued" | "processing" | "accepted" | "running" | "completed" | "failed" | "unknown";
+    at: string;
+    requestId?: string;
+    runId?: string;
+    runUrl?: string;
+  } | null;
   nextRun: string | null;
   storage: { provider: string; engine: string };
   usage: {
@@ -44,7 +51,12 @@ type StatusData = {
     lastDispatchAt: string | null;
     lastError: { category: string; at: string } | null;
   };
-  runner: { autoRunConfigured: boolean };
+  runner: {
+    autoRunConfigured: boolean;
+    executor: string;
+    executionMode: "local" | "remote";
+    scheduleSource: string;
+  };
   activeRun: boolean | null;
   encryption: string;
   access: { manage: boolean; download: boolean };
@@ -214,6 +226,7 @@ export const BackupsClient = () => {
   /** Cursors of the pages after the first, in order. The last entry is the current page's cursor. */
   const [trail, setTrail] = useState<string[]>([]);
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [remoteExecution, setRemoteExecution] = useState<BackupExecutionResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [cleanup, setCleanup] = useState<CleanupPreview | null>(null);
   const [target, setTarget] = useState<SnapshotRow | null>(null);
@@ -224,7 +237,27 @@ export const BackupsClient = () => {
 
   const loadStatus = useCallback(async () => {
     try {
-      setStatus((await request("GET", "/payload-backups/status")) as StatusData);
+      const next = (await request("GET", "/payload-backups/status")) as StatusData;
+      setStatus(next);
+      const lastAttempt = next.lastAttempt;
+      const requestId = lastAttempt?.requestId;
+      if (next.runner.executionMode === "remote" && requestId) {
+        setRemoteExecution((current) =>
+          current?.requestId === requestId
+            ? current
+            : {
+                requestId,
+                state:
+                  lastAttempt.status === "accepted" || lastAttempt.status === "running"
+                    ? lastAttempt.status
+                    : lastAttempt.status === "completed" || lastAttempt.status === "failed"
+                      ? lastAttempt.status
+                      : "unknown",
+                ...(lastAttempt.runId && { runId: lastAttempt.runId }),
+                ...(lastAttempt.runUrl && { runUrl: lastAttempt.runUrl }),
+              },
+        );
+      }
       setStatusError(null);
     } catch (error) {
       setStatusError((error as Error).message);
@@ -257,19 +290,44 @@ export const BackupsClient = () => {
 
   // While a run is queued or processing, poll until it finishes.
   const running =
-    status?.lastAttempt?.status === "queued" || status?.lastAttempt?.status === "processing";
+    status?.lastAttempt?.status === "queued" ||
+    status?.lastAttempt?.status === "processing" ||
+    status?.lastAttempt?.status === "accepted" ||
+    status?.lastAttempt?.status === "running" ||
+    remoteExecution?.state === "accepted" ||
+    remoteExecution?.state === "running";
+  const refreshRemoteExecution = useCallback(async () => {
+    if (!remoteExecution) return;
+    try {
+      setRemoteExecution(
+        (await request(
+          "GET",
+          `/payload-backups/executions/${encodeURIComponent(remoteExecution.requestId)}`,
+        )) as BackupExecutionResult,
+      );
+    } catch {
+      // Keep the last observed state visible when GitHub cannot be reached.
+    }
+  }, [remoteExecution, request]);
   useEffect(() => {
     if (!running) return;
-    const timer = window.setInterval(() => void refresh(), 4000);
+    const timer = window.setInterval(() => {
+      void refresh();
+      void refreshRemoteExecution();
+    }, 15_000);
     return () => window.clearInterval(timer);
-  }, [running, refresh]);
+  }, [running, refresh, refreshRemoteExecution]);
 
-  const act = async (label: string, work: () => Promise<unknown>, done: string) => {
+  const act = async (
+    label: string,
+    work: () => Promise<unknown>,
+    done: string | ((result: unknown) => string),
+  ) => {
     setBusy(true);
     setMessage(null);
     try {
-      await work();
-      setMessage({ type: "success", text: done });
+      const result = await work();
+      setMessage({ type: "success", text: typeof done === "string" ? done : done(result) });
     } catch (error) {
       setMessage({ type: "error", text: `${label} failed: ${(error as Error).message}` });
     } finally {
@@ -281,8 +339,32 @@ export const BackupsClient = () => {
   const createBackup = () =>
     act(
       "Create backup",
-      () => request("POST", "/payload-backups/create"),
-      "Backup queued. Status updates automatically.",
+      async () => {
+        const result = (await request("POST", "/payload-backups/create")) as {
+          execution?: BackupExecutionResult;
+        };
+        setRemoteExecution(result.execution ?? null);
+        return result;
+      },
+      (result) => {
+        const execution = (result as { execution?: BackupExecutionResult }).execution;
+        if (!execution) return "Backup queued. Status updates automatically.";
+        if (execution.runUrl) {
+          setRemoteExecution(execution);
+        }
+        switch (execution.state) {
+          case "accepted":
+            return "GitHub Actions accepted the request. The backup is not complete yet.";
+          case "running":
+            return "The backup is running on GitHub Actions.";
+          case "completed":
+            return "The backup completed.";
+          case "failed":
+            return "The GitHub Actions backup failed.";
+          default:
+            return "Dispatch outcome is unknown. Check GitHub Actions before retrying.";
+        }
+      },
     );
 
   const verify = (id: string) =>
@@ -361,9 +443,42 @@ export const BackupsClient = () => {
             </Field>
             <Field label="Last attempt">
               {status.lastAttempt
-                ? `${status.lastAttempt.status} (job created ${formatTime(status.lastAttempt.at)})`
+                ? `${status.lastAttempt.status} (started ${formatTime(status.lastAttempt.at)})`
                 : "No attempt recorded."}
+              {status.lastAttempt?.runUrl && (
+                <>
+                  {" "}
+                  <a href={status.lastAttempt.runUrl} target="_blank" rel="noreferrer">
+                    Run {status.lastAttempt.runId}
+                  </a>
+                </>
+              )}
             </Field>
+            {remoteExecution && (
+              <Field label="GitHub Actions execution">
+                <span>{remoteExecution.state}</span>
+                {remoteExecution.runUrl && (
+                  <>
+                    {" "}
+                    <a href={remoteExecution.runUrl} target="_blank" rel="noreferrer">
+                      Run {remoteExecution.runId}
+                    </a>
+                  </>
+                )}
+                {remoteExecution.state === "unknown" && manage && (
+                  <>
+                    {" "}
+                    <Button
+                      buttonStyle="secondary"
+                      size="small"
+                      onClick={() => void refreshRemoteExecution()}
+                    >
+                      Check status
+                    </Button>
+                  </>
+                )}
+              </Field>
+            )}
             <Field label="Next scheduled run">
               {status.nextRun ? formatTime(status.nextRun) : "Not reported by the scheduler."}
             </Field>
@@ -406,9 +521,7 @@ export const BackupsClient = () => {
                 : ""}
             </Field>
             <Field label="Runner">
-              {status.runner.autoRunConfigured
-                ? "jobs.autoRun is configured (liveness not reported)."
-                : "jobs.autoRun is not configured."}
+              {`${status.runner.executor} executor (${status.runner.executionMode}); ${status.runner.scheduleSource} owns recurring backups; ${status.runner.autoRunConfigured ? "Payload jobs.autoRun is configured" : "Payload jobs.autoRun is not configured"}.`}
             </Field>
             <Field label="Encryption">{status.encryption}</Field>
           </>

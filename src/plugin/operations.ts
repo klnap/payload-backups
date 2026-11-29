@@ -3,9 +3,11 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Forbidden, type Payload, type PayloadRequest } from "payload";
-import { LeaseError } from "../core/coordination.js";
-import { type BackupManifest, sha256File } from "../core/manifest.js";
 import { postgresSourceFromPayloadAdapter, redactedTarget } from "../adapters/database/postgres.js";
+import type { BackupExecutionRequest, BackupExecutionResult } from "../core/executor.js";
+import { BackupExecutorError } from "../core/executor.js";
+import { type BackupManifest, sha256File } from "../core/manifest.js";
+import { type BackupOccurrenceResult, runBackupOccurrence } from "../core/occurrence.js";
 import {
   checkDeletion,
   createSnapshot,
@@ -31,9 +33,33 @@ import {
 /** Key under `config.custom` where the plugin keeps its resolved options for Local API helpers. */
 export const CUSTOM_KEY = "payloadBackups";
 
-export type BackupRunResult =
-  | { status: "completed"; snapshotId: string; warnings: string[] }
-  | { status: "skipped"; reason: "occurrence-already-handled" | "occurrence-in-progress" };
+export type BackupRunResult = BackupOccurrenceResult;
+
+const occurrenceMarker = (namespace: string, key: string, suffix = "") =>
+  `${namespace}/occurrences/${createHash("sha256").update(key).digest("hex")}${suffix}`;
+
+const assertCoordinationSafe = (storage: ResolvedBackupsOptions["storage"]): void => {
+  if (storage.coordinationSafe !== true) {
+    throw new Error(
+      `payload-backups: storage "${storage.name}" does not guarantee coordination safety, so backups are refused. See docs/coordination.md.`,
+    );
+  }
+};
+
+const createQueuedMarker = async (storage: ResolvedBackupsOptions["storage"], key: string) => {
+  const dir = await mkdtemp(join(tmpdir(), "payload-backups-queue-"));
+  try {
+    const file = join(dir, "marker");
+    await writeFile(file, JSON.stringify({ queuedAt: new Date().toISOString() }));
+    await storage.put(key, file, { overwrite: false });
+    return true;
+  } catch (error) {
+    if (error instanceof BackupStorageError && error.code === "exists") return false;
+    throw error;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
 
 /**
  * Chooses the database source. The Payload adapter is authoritative. An explicit override is only
@@ -61,69 +87,6 @@ export const resolveDatabaseSource = (
   );
 };
 
-const occurrenceKeys = (namespace: string, occurrenceKey: string) => {
-  const digest = createHash("sha256").update(occurrenceKey).digest("hex");
-  return {
-    claim: `${namespace}/occurrences/${digest}`,
-    done: `${namespace}/occurrences/${digest}.done`,
-    failed: `${namespace}/occurrences/${digest}.failed`,
-    queued: `${namespace}/occurrences/${digest}.queued`,
-  };
-};
-
-/**
- * A claim younger than this is treated as a run in progress. It matches the default lease TTL, so a
- * run that is still alive is never reported as interrupted.
- */
-const CLAIM_WINDOW_MS = 6 * 60 * 60 * 1000;
-
-/** Creates a marker with content. Returns false when it already exists. */
-const createMarker = async (
-  storage: ResolvedBackupsOptions["storage"],
-  key: string,
-  content: string,
-): Promise<boolean> => {
-  const dir = await mkdtemp(join(tmpdir(), "payload-backups-claim-"));
-  try {
-    const file = join(dir, "marker");
-    await writeFile(file, content);
-    await storage.put(key, file, { overwrite: false });
-    return true;
-  } catch (error) {
-    if (error instanceof BackupStorageError && error.code === "exists") return false;
-    throw error;
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-};
-
-/** Reads a claim time. An unreadable claim has no trustworthy time and counts as interrupted. */
-const claimedAtMs = async (
-  storage: ResolvedBackupsOptions["storage"],
-  key: string,
-): Promise<number> => {
-  const dir = await mkdtemp(join(tmpdir(), "payload-backups-claim-"));
-  try {
-    const file = join(dir, "marker");
-    await storage.get(key, file);
-    const parsed = JSON.parse(await readFile(file, "utf8")) as { claimedAt?: unknown };
-    return typeof parsed.claimedAt === "string" ? Date.parse(parsed.claimedAt) : 0;
-  } catch {
-    return 0;
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-};
-
-/** Refuses before any write when the storage cannot coordinate. Every occurrence write is a claim. */
-const assertCoordinationSafe = (storage: ResolvedBackupsOptions["storage"]): void => {
-  if (storage.coordinationSafe !== true) {
-    throw new Error(
-      `payload-backups: storage "${storage.name}" does not guarantee coordination safety, so backups are refused. See docs/coordination.md.`,
-    );
-  }
-};
-
 /**
  * Runs one backup for an occurrence. Two markers: a claim carrying its start time, written before the
  * run, and a done marker written after the snapshot commits.
@@ -135,59 +98,21 @@ export const runBackup = async (
   payload: Payload,
   options: ResolvedBackupsOptions & { occurrenceKey: string },
 ): Promise<BackupRunResult> => {
-  assertCoordinationSafe(options.storage);
-  const keys = occurrenceKeys(options.namespace, options.occurrenceKey);
-  if (await options.storage.stat(keys.done)) {
-    return { status: "skipped", reason: "occurrence-already-handled" };
-  }
-  // An earlier run of this occurrence that failed is reported again, never as success.
-  if (await options.storage.stat(keys.failed)) {
-    throw new Error(
-      "payload-backups: an earlier run of this occurrence failed. It is not retried automatically; inspect the failure and the namespace before re-running.",
-    );
-  }
-  const claimContent = JSON.stringify({ claimedAt: new Date().toISOString() });
-  if (!(await createMarker(options.storage, keys.claim, claimContent))) {
-    if (Date.now() - (await claimedAtMs(options.storage, keys.claim)) < CLAIM_WINDOW_MS) {
-      return { status: "skipped", reason: "occurrence-in-progress" };
-    }
-    throw new Error(
-      "payload-backups: this occurrence was interrupted before it recorded completion. It is not retried automatically; inspect the namespace before re-running.",
-    );
-  }
-  let manifest: Awaited<ReturnType<typeof createSnapshot>>;
-  // Work after the commit (retention, capacity reduction) reports here; the snapshot stays committed.
-  const warnings: string[] = [];
-  try {
-    manifest = await createSnapshot(
-      {
-        storage: options.storage,
-        namespace: options.namespace,
-        encryption: options.encryption,
-        onWarning: (message) => warnings.push(message),
-      },
-      resolveDatabaseSource(payload, options.database),
-    );
-  } catch (error) {
-    // A busy lease means no dump ran: another operation holds the namespace. Release the claim so a later
-    // delivery can run the occurrence. Do not record a failure for it.
-    if (error instanceof LeaseError && error.code === "busy") {
-      await options.storage.delete(keys.claim).catch(() => undefined);
-      throw error;
-    }
-    // Record the failure so a re-run cannot report a false success. The marker is best effort: if it
-    // cannot be written, the claim without a done marker still blocks success after the run window.
-    await createMarker(
-      options.storage,
-      keys.failed,
-      JSON.stringify({ failedAt: new Date().toISOString() }),
-    ).catch(() => undefined);
-    throw error;
-  }
-  // The snapshot is already committed. A failed done marker must not turn a successful backup into a
-  // reported failure. A later delivery then sees only the claim; after the run window it fails loudly.
-  await createMarker(options.storage, keys.done, "").catch(() => undefined);
-  return { status: "completed", snapshotId: manifest.snapshotId, warnings };
+  return runBackupOccurrence({
+    storage: options.storage,
+    namespace: options.namespace,
+    occurrenceKey: options.occurrenceKey,
+    run: (onWarning) =>
+      createSnapshot(
+        {
+          storage: options.storage,
+          namespace: options.namespace,
+          encryption: options.encryption,
+          onWarning,
+        },
+        resolveDatabaseSource(payload, options.database),
+      ),
+  });
 };
 
 /**
@@ -210,9 +135,8 @@ export const acceptDispatch = async (
   // occurrence. Both map to one key so the two schedulers cannot run the same instant twice.
   const instant = occurrence.key.slice(occurrence.key.indexOf("@") + 1);
   const occurrenceKey = `schedule:${instant}`;
-  const keys = occurrenceKeys(options.namespace, occurrenceKey);
-  const queuedAt = JSON.stringify({ queuedAt: new Date().toISOString() });
-  if (!(await createMarker(options.storage, keys.queued, queuedAt))) return "duplicate";
+  const queued = occurrenceMarker(options.namespace, occurrenceKey, ".queued");
+  if (!(await createQueuedMarker(options.storage, queued))) return "duplicate";
   try {
     await payload.jobs.queue({
       input: { occurrenceKey, trigger: "scheduler" },
@@ -222,7 +146,7 @@ export const acceptDispatch = async (
     });
   } catch (error) {
     // Nothing was queued, so a retried delivery of this occurrence must be able to queue it.
-    await options.storage.delete(keys.queued).catch(() => undefined);
+    await options.storage.delete(queued).catch(() => undefined);
     throw error;
   }
   return "accepted";
@@ -256,8 +180,19 @@ export const optionsOf = (payload: Payload): ResolvedBackupsOptions => {
 export const queueBackup = async (
   payload: Payload,
   args: { req: PayloadRequest },
-): Promise<{ jobId: number | string }> => {
-  await assertAllowed(args.req, optionsOf(payload).access.manage);
+): Promise<{ jobId: number | string; execution?: BackupExecutionResult }> => {
+  const options = optionsOf(payload);
+  await assertAllowed(args.req, options.access.manage);
+  if (options.executor.mode === "remote") {
+    const requestId = `manual:${randomUUID()}`;
+    const request = { requestId, trigger: "manual" as const };
+    const execution = await dispatchRemote(options, request, () =>
+      options.executor.execute(request, () =>
+        runBackupReported(payload, { ...options, occurrenceKey: requestId }),
+      ),
+    );
+    return { jobId: execution.runId ?? execution.requestId, execution };
+  }
   // Manual runs get a unique occurrence. Access was checked above, so the Jobs access policy is skipped.
   const job = await payload.jobs.queue({
     input: { occurrenceKey: `manual:${randomUUID()}`, trigger: "manual" },
@@ -267,6 +202,241 @@ export const queueBackup = async (
     task: BACKUP_TASK_SLUG,
   });
   return { jobId: job.id };
+};
+
+/** Runs the configured executor for a queued Payload, Payload schedule, or Worker occurrence. */
+export const executeBackup = async (
+  payload: Payload,
+  options: ResolvedBackupsOptions & { occurrenceKey: string; trigger: "manual" | "schedule" },
+): Promise<BackupExecutionResult> => {
+  const request: BackupExecutionRequest = {
+    requestId: options.occurrenceKey,
+    trigger: options.trigger,
+  };
+  const runLocally = () =>
+    runBackupReported(payload, { ...options, occurrenceKey: options.occurrenceKey });
+  if (options.executor.mode !== "remote") return options.executor.execute(request, runLocally);
+  return dispatchRemote(options, request, () => options.executor.execute(request, runLocally));
+};
+
+const executionKeys = (options: ResolvedBackupsOptions, requestId: string) => {
+  const digest = createHash("sha256").update(requestId).digest("hex");
+  return {
+    claim: options.namespace + "/executions/" + digest + ".json",
+    result: options.namespace + "/executions/" + digest + ".result.json",
+  };
+};
+
+const latestExecutionKey = (options: ResolvedBackupsOptions) =>
+  options.namespace + "/executions/latest.json";
+
+const writeLatestExecution = async (
+  options: ResolvedBackupsOptions,
+  request: BackupExecutionRequest,
+  createdAt: string,
+): Promise<void> => {
+  const key = latestExecutionKey(options);
+  const dir = await mkdtemp(join(tmpdir(), "payload-backups-execution-"));
+  try {
+    const file = join(dir, "latest.json");
+    const next = JSON.stringify({
+      requestId: request.requestId,
+      trigger: request.trigger,
+      createdAt,
+    });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const current = await options.storage.stat(key);
+      if (!current) {
+        await writeFile(file, next);
+        try {
+          await options.storage.put(key, file, { overwrite: false });
+          return;
+        } catch (error) {
+          if (error instanceof BackupStorageError && error.code === "exists") continue;
+          return;
+        }
+      }
+      const currentFile = join(dir, "current.json");
+      const read = await options.storage.get(key, currentFile).catch(() => undefined);
+      if (!read?.etag) return;
+      const body = JSON.parse(await readFile(currentFile, "utf8")) as { createdAt?: unknown };
+      if (
+        typeof body.createdAt === "string" &&
+        Date.parse(body.createdAt) >= Date.parse(createdAt)
+      ) {
+        return;
+      }
+      await writeFile(file, next);
+      try {
+        await options.storage.put(key, file, { ifMatch: read.etag });
+        return;
+      } catch (error) {
+        if (error instanceof BackupStorageError && error.code === "changed") continue;
+        return;
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+const saveExecutionResult = async (
+  options: ResolvedBackupsOptions,
+  result: BackupExecutionResult,
+): Promise<void> => {
+  const dir = await mkdtemp(join(tmpdir(), "payload-backups-execution-"));
+  try {
+    const file = join(dir, "result.json");
+    await writeFile(file, JSON.stringify(result));
+    await options.storage
+      .put(executionKeys(options, result.requestId).result, file, {
+        overwrite: false,
+      })
+      .catch((error) => {
+        if (!(error instanceof BackupStorageError && error.code === "exists")) throw error;
+      });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+const readExecutionResult = async (
+  options: ResolvedBackupsOptions,
+  requestId: string,
+): Promise<BackupExecutionResult | undefined> => {
+  const key = executionKeys(options, requestId).result;
+  if (!(await options.storage.stat(key))) return undefined;
+  const dir = await mkdtemp(join(tmpdir(), "payload-backups-execution-"));
+  try {
+    const file = join(dir, "result.json");
+    await options.storage.get(key, file);
+    const parsed = JSON.parse(await readFile(file, "utf8")) as Partial<BackupExecutionResult>;
+    if (parsed.requestId !== requestId || typeof parsed.state !== "string") return undefined;
+    return parsed as BackupExecutionResult;
+  } catch {
+    return undefined;
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+const dispatchRemote = async (
+  options: ResolvedBackupsOptions,
+  request: BackupExecutionRequest,
+  dispatch: () => Promise<BackupExecutionResult>,
+): Promise<BackupExecutionResult> => {
+  const keys = executionKeys(options, request.requestId);
+  const dir = await mkdtemp(join(tmpdir(), "payload-backups-execution-"));
+  let ownsClaim = false;
+  const createdAt = new Date().toISOString();
+  try {
+    const file = join(dir, "claim.json");
+    await writeFile(
+      file,
+      JSON.stringify({ requestId: request.requestId, trigger: request.trigger, createdAt }),
+    );
+    try {
+      await options.storage.put(keys.claim, file, { overwrite: false });
+      ownsClaim = true;
+    } catch (error) {
+      if (!(error instanceof BackupStorageError && error.code === "exists")) throw error;
+    }
+    const previous = await readExecutionResult(options, request.requestId);
+    if (!ownsClaim) {
+      if (options.executor.status) return options.executor.status(request, previous);
+      return previous ?? { requestId: request.requestId, state: "unknown" };
+    }
+    // The latest pointer is an Admin convenience; a corrupt or unavailable pointer must not
+    // suppress a dispatch after the create-only claim has already been established.
+    await writeLatestExecution(options, request, createdAt).catch(() => undefined);
+    try {
+      const result = await dispatch();
+      await saveExecutionResult(options, result);
+      return result;
+    } catch (error) {
+      if (error instanceof BackupExecutorError && error.outcome === "rejected") {
+        await options.storage.delete(keys.claim).catch(() => undefined);
+      }
+      // Keep the claim after an unclassified error: the dispatch may have reached GitHub.
+      throw error;
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+};
+
+/** Reads a dispatch status only when its request marker exists in the configured namespace. */
+export const backupExecutionStatus = async (
+  payload: Payload,
+  args: { req: PayloadRequest; requestId: string },
+): Promise<BackupExecutionResult> => {
+  const options = optionsOf(payload);
+  await assertAllowed(args.req, options.access.manage);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(args.requestId)) {
+    throw new Error("Invalid execution request identifier.");
+  }
+  const request: BackupExecutionRequest = {
+    requestId: args.requestId,
+    trigger: args.requestId.startsWith("schedule:") ? "schedule" : "manual",
+  };
+  if (!(await options.storage.stat(executionKeys(options, args.requestId).claim))) {
+    throw new Error("Execution request was not found.");
+  }
+  return readRemoteExecutionStatus(options, request);
+};
+
+/** Internal status lookup for the Admin status summary, whose authorization is checked by its caller. */
+export const readRemoteExecutionStatus = async (
+  options: ResolvedBackupsOptions,
+  request: BackupExecutionRequest,
+): Promise<BackupExecutionResult> => {
+  if (!(await options.storage.stat(executionKeys(options, request.requestId).claim))) {
+    return { requestId: request.requestId, state: "unknown" };
+  }
+  const previous = await readExecutionResult(options, request.requestId);
+  return options.executor.status
+    ? options.executor.status(request, previous)
+    : (previous ?? { requestId: request.requestId, state: "unknown" });
+};
+
+/** Returns the latest remote request stored for this namespace, if one exists. */
+export const latestRemoteExecutionStatus = async (
+  options: ResolvedBackupsOptions,
+): Promise<{ at: string; execution: BackupExecutionResult } | undefined> => {
+  const key = latestExecutionKey(options);
+  if (!(await options.storage.stat(key))) return undefined;
+  const dir = await mkdtemp(join(tmpdir(), "payload-backups-execution-"));
+  try {
+    const file = join(dir, "latest.json");
+    await options.storage.get(key, file);
+    const parsed = JSON.parse(await readFile(file, "utf8")) as {
+      requestId?: unknown;
+      trigger?: unknown;
+      createdAt?: unknown;
+    };
+    if (
+      typeof parsed.requestId !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(parsed.requestId) ||
+      (parsed.trigger !== "manual" && parsed.trigger !== "schedule") ||
+      typeof parsed.createdAt !== "string" ||
+      !Number.isFinite(Date.parse(parsed.createdAt))
+    ) {
+      return undefined;
+    }
+    const request: BackupExecutionRequest = {
+      requestId: parsed.requestId,
+      trigger: parsed.trigger,
+    };
+    if (!(await options.storage.stat(executionKeys(options, request.requestId).claim))) {
+      return undefined;
+    }
+    return {
+      at: parsed.createdAt,
+      execution: await readRemoteExecutionStatus(options, request),
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 };
 
 /** Lists committed snapshots after the access.download check. */
@@ -344,6 +514,9 @@ export const verifyBackup = async (
 ): Promise<BackupManifest> => {
   const options = optionsOf(payload);
   await assertAllowed(args.req, options.access.download);
+  if (options.executor.mode === "remote") {
+    throw new BackupVerificationUnavailableError();
+  }
   try {
     const manifest = await verifySnapshot(contextOf(options), args.id);
     await resolveIncident(
@@ -367,6 +540,15 @@ export const verifyBackup = async (
     throw error;
   }
 };
+
+export class BackupVerificationUnavailableError extends Error {
+  constructor() {
+    super(
+      "Snapshot archive verification needs pg_restore on the Payload host. With remote execution, run payload-backups verify <snapshot-id> from the configured backup runner.",
+    );
+    this.name = "BackupVerificationUnavailableError";
+  }
+}
 
 /** Pins or unpins a committed snapshot after the access.manage check. */
 export const setBackupPinned = async (

@@ -4,8 +4,10 @@ import type { Endpoint, PayloadRequest } from "payload";
 import { SnapshotError } from "../core/snapshots.js";
 import { sendTestEmail } from "../notifications/send.js";
 import {
-  deleteBackup,
+  BackupVerificationUnavailableError,
+  backupExecutionStatus,
   checkBackupDeletion,
+  deleteBackup,
   openBackupArtifact,
   optionsOf,
   previewCleanup,
@@ -46,6 +48,9 @@ const withSnapshotErrors = (
           error.code === "retention-floor")
       ) {
         return json({ error: error.code }, 409);
+      }
+      if (error instanceof BackupVerificationUnavailableError) {
+        return json({ error: error.message }, 409);
       }
       throw error;
     }
@@ -144,6 +149,28 @@ export const backupEndpoints = (): Endpoint[] => [
     path: "/payload-backups/create",
     method: "post",
     handler: async (req) => json(await queueBackup(req.payload, { req }), 202),
+  },
+  {
+    path: "/payload-backups/executions/:requestId",
+    method: "get",
+    handler: async (req) => {
+      try {
+        return json(
+          await backupExecutionStatus(req.payload, {
+            req,
+            requestId: String(req.routeParams?.requestId ?? ""),
+          }),
+        );
+      } catch (error) {
+        if (error instanceof Error && error.message === "Execution request was not found.") {
+          return json({ error: "not-found" }, 404);
+        }
+        if (error instanceof Error && error.message === "Invalid execution request identifier.") {
+          return json({ error: "invalid-request-id" }, 400);
+        }
+        throw error;
+      }
+    },
   },
   {
     path: "/payload-backups/test-email",

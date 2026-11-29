@@ -7,9 +7,10 @@ the linked guides.
 
 - PostgreSQL, including Neon, through `pg_dump` and `pg_restore`. Restore requires an empty target.
 - Cloudflare R2 object storage, with coordination-safe mutations enabled after disposable-bucket live verification.
-- Payload Jobs and Cloudflare Workers as schedulers.
+- Local execution by default and GitHub Actions as a remote executor; Payload Jobs, Cloudflare
+  Workers and native GitHub schedules remain independent schedule sources.
 
-The package keeps generic database, storage and scheduler adapter contracts for custom integrations. Retention, capacity
+The package keeps generic database, storage, scheduler and executor adapter contracts for custom integrations. Retention, capacity
 management, encryption, notifications, Admin UI, CLI and restore safeguards are included. See
 [requirements evidence](requirements-evidence.md), [database compatibility](database-compatibility.md),
 [R2 verification](r2.md), and [Cloudflare deployment](cloudflare-deployment.md).

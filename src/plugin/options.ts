@@ -1,7 +1,12 @@
 import type { Config, PayloadRequest } from "payload";
 import { libpqEnvironment } from "../adapters/database/postgres.js";
+import {
+  type BackupExecutorAdapter,
+  defineBackupExecutor,
+  localBackupExecutor,
+} from "../core/executor.js";
+import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
 import { parseRecipients } from "../encryption/age.js";
-import { type BackupStorageAdapter, assertNamespace } from "../core/storage.js";
 
 export const BACKUP_TASK_SLUG = "payload-backups-run";
 export const BACKUP_QUEUE = "payload-backups";
@@ -34,6 +39,13 @@ export type BackupsPluginOptions = {
    * `cloudflareBackupScheduler`. Enables the signed dispatch route at `/api/payload-backups/dispatch`.
    */
   scheduler?: { secret: string };
+  /** Runs backup requests locally by default, or dispatches them through a remote executor. */
+  executor?: BackupExecutorAdapter;
+  /**
+   * Declares the one owner of recurring executions. Use github-actions when the generated workflow
+   * contains a schedule; it cannot be combined with Payload or Cloudflare scheduling.
+   */
+  scheduleSource?: "payload" | "cloudflare-worker" | "github-actions";
   access?: {
     /** Required to queue a manual backup. Missing means denied. */
     manage?: BackupAccessFunction;
@@ -49,6 +61,8 @@ export type ResolvedBackupsOptions = {
   schedule?: { cron: string };
   encryption?: { recipients: string[] };
   access: { manage?: BackupAccessFunction; download?: BackupAccessFunction };
+  executor: BackupExecutorAdapter;
+  scheduleSource?: "payload" | "cloudflare-worker" | "github-actions";
 };
 
 const CRON_FIELDS: ReadonlyArray<readonly [name: string, min: number, max: number]> = [
@@ -143,11 +157,42 @@ export const resolveBackupsOptions = (
       );
     }
   }
+  const executor = defineBackupExecutor(options.executor ?? localBackupExecutor());
+  const scheduleSource =
+    options.scheduleSource ??
+    (options.schedule ? "payload" : options.scheduler ? "cloudflare-worker" : undefined);
+  if (options.schedule && options.scheduler && options.scheduleSource === undefined) {
+    throw new Error(
+      "payload-backups: choose one scheduleSource and configure only its scheduler to prevent duplicate schedules.",
+    );
+  }
+  if (scheduleSource === "payload" && (!options.schedule || options.scheduler)) {
+    throw new Error(
+      "payload-backups: scheduleSource payload requires schedule and cannot include the Cloudflare dispatch scheduler.",
+    );
+  }
+  if (scheduleSource === "cloudflare-worker" && (!options.scheduler || options.schedule)) {
+    throw new Error(
+      "payload-backups: scheduleSource cloudflare-worker requires scheduler and cannot include Payload schedule.",
+    );
+  }
+  if (scheduleSource === "github-actions") {
+    if (executor.mode !== "remote") {
+      throw new Error("payload-backups: scheduleSource github-actions requires a remote executor.");
+    }
+    if (options.schedule || options.scheduler) {
+      throw new Error(
+        "payload-backups: GitHub Actions owns this schedule. Remove schedule and scheduler configuration to prevent duplicate scheduled backups.",
+      );
+    }
+  }
   return {
     storage: options.storage,
     namespace: options.namespace,
     database: options.database,
     schedule: options.schedule,
+    executor,
+    scheduleSource,
     encryption: options.encryption && {
       recipients: parseRecipients(options.encryption.recipients),
     },
