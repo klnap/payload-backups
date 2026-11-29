@@ -55,7 +55,12 @@ describe("generated Cloudflare project templates", () => {
     expect(pkg.name).toBe("payload-backups-test");
     expect(pkg.private).toBe(true);
     expect(pkg.main).toBe("src/index.ts");
-    expect(pkg.dependencies["@klnap/payload-backups"]).toBe("0.1.0");
+    const currentVersion = (
+      JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as {
+        version: string;
+      }
+    ).version;
+    expect(pkg.dependencies["@klnap/payload-backups"]).toBe(currentVersion);
     expect(pkg.devDependencies.wrangler).toBe("4.168.0");
   });
 
