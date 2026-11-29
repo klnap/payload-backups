@@ -369,6 +369,7 @@ describe("GitHub workflow scaffold", () => {
       expect(workflow).toContain("schedule:");
       expect(workflow).not.toContain("pull_request");
       expect(workflow).toContain("persist-credentials: false");
+      expect(workflow).toContain('echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"');
       expect(workflow).toContain("github.event_name == 'schedule' ||");
       expect(workflow).toContain("vars.PAYLOAD_BACKUPS_GITHUB_SCHEDULE == 'enabled'");
       expect(workflow).toContain("permissions:\n  contents: read");

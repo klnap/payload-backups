@@ -100,6 +100,7 @@ const workflowContents = (appDirectory: string, installDirectory: string) => {
     "          EOF",
     "          sudo apt-get update",
     "          sudo apt-get install --yes postgresql-client-18",
+    '          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"',
     "      - name: Install application dependencies",
     "        run: bun install --frozen-lockfile",
     "        working-directory: " + JSON.stringify(installDir),

@@ -168,7 +168,9 @@ const contextFromOptions = (): SnapshotContext => {
   const namespace = values.namespace ?? process.env.PAYLOAD_BACKUPS_NAMESPACE;
   if (!namespace) throw new UsageError("--namespace is required.");
   assertNamespace(namespace);
-  const maxBytesRaw = values["max-bytes"] ?? process.env.PAYLOAD_BACKUPS_MAX_BYTES;
+  const configuredMaxBytes = process.env.PAYLOAD_BACKUPS_MAX_BYTES;
+  const maxBytesRaw =
+    values["max-bytes"] ?? (configuredMaxBytes === "" ? undefined : configuredMaxBytes);
   const maxBytes = maxBytesRaw === undefined ? undefined : Number(maxBytesRaw);
   if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes <= 0)) {
     throw new UsageError("--max-bytes must be a positive integer.");
