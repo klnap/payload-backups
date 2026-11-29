@@ -21,5 +21,7 @@ remain in Git history.
 
 ## Live verification limits
 
-Neon requires a disposable branch and isolated source and restore databases. The Cloudflare Worker requires a disposable
-Worker name and staging Payload dispatch endpoint plus shared secret. No production resources are used for verification.
+Neon verification used an isolated disposable project. Cloudflare Worker verification used the existing local Payload
+fixture and PostgreSQL instance, exposed only its authenticated dispatch route through a temporary tunnel, and used a
+disposable Worker, shared secret, and R2 prefix. These temporary resources were removed after the checks. No production
+resources are used for verification.

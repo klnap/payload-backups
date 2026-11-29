@@ -84,8 +84,9 @@ With `--json`, errors are written to stderr as `{"error": "...", "code": "..."}`
 Offline initialization does not prove that the Worker name is free on the account. Check before the
 first deployment:
 
-1. Install dependencies: `bun install`. The `@klnap/payload-backups` version in `package.json`
-   must be published on npm.
+1. Install dependencies: `bun install`. For a consumer deployment, the `@klnap/payload-backups` version in
+   `package.json` must be published on npm. Disposable live verification can install the locally packed tarball in the
+   generated Worker project instead; no npm publication is needed.
 2. Log in: `bunx wrangler login`.
 3. Confirm the account: `bunx wrangler whoami`. If it is not the expected account, stop with
    `CLOUDFLARE_ACCOUNT_MISMATCH` and log in to the correct account.
@@ -139,5 +140,18 @@ backups use new keys and are not blocked. To recover: inspect the failure in the
 The check in step 4 is not atomic against concurrent deployments. Another deployment can create the
 same name after the check and before step 7.
 
-Verified in the installed Wrangler 4.168.0: `wrangler whoami`, `wrangler deployments list --name`,
-`wrangler secret put`, `wrangler deploy --dry-run --outdir`. Not verified against a live account.
+### Live disposable verification (2026-11-29)
+
+The Worker was generated from the local scaffold, installed from the local package tarball, and deployed with
+Wrangler 4.168.0. A dedicated shared secret authenticated `/sync`, `/health`, and the Payload dispatch. The local
+Payload test fixture used a fresh database on the existing local PostgreSQL instance and an isolated R2 namespace.
+A temporary [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) exposed a
+local gateway restricted to `POST /api/payload-backups/dispatch`; other paths returned 404 and unsigned dispatches
+returned 401.
+
+The Durable Object alarm dispatched one occurrence. The gateway forwarded Payload's first 202 response but returned
+503 to the Worker to simulate a lost response. The alarm retried the same occurrence; Payload returned 200 as a
+duplicate, and Worker health recovered to `healthy`. The fixture job runner created one snapshot. Its archive and
+manifest integrity verified, with one queued marker and one completion marker. The Worker and Durable Object
+namespace, tunnel, disposable database, and R2 namespace were removed after the check. No npm publication or production
+resource was used.
