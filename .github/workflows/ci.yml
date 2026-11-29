@@ -70,7 +70,8 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y postgresql-client-18
-          test "$(pg_dump --version | sed -E 's/.* ([0-9]+)\..*/\1/')" = "18"
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+          test "$(/usr/lib/postgresql/18/bin/pg_dump --version | sed -E 's/.* ([0-9]+)\..*/\1/')" = "18"
 
       - run: bun run check
 
