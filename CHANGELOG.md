@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+### Patch Changes
+
+- 0e6895e: Harden backup artifact verification, restore target checks, temporary-file handling, and remote scheduler request validation. Complete the existing custom database adapter path while retaining PostgreSQL as the default integration.
+
 ## 0.1.0
 
 ### Minor Changes
