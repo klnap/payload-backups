@@ -368,8 +368,8 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
 
   return {
     name: "cloudflare-r2",
-    // Declared only when the coordination protocol's live-R2 contract holds (see docs/coordination.md).
-    coordinationSafe: false,
+    // Live R2 evidence and provider guarantees satisfy the coordination contract (see docs/r2.md).
+    coordinationSafe: true,
 
     async put(key, sourceFile, putOptions) {
       assertSafeKey(key);

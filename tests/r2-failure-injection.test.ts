@@ -286,6 +286,19 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
     expect(fake.calls).not.toContain("AbortMultipartUploadCommand");
   });
 
+  test("a transient completion failure retries and accepts the documented 200 response", async () => {
+    const fake = makeFake();
+    fake.queue("CompleteMultipartUploadCommand", () => {
+      throw sdkError("ServiceUnavailable", 503);
+    });
+    const info = await adapterFor(fake.client).put(KEY, await bigObject(), { overwrite: false });
+    expect(info).toEqual({ key: KEY, size: 4_500 * MIB });
+    expect(fake.calls.filter((name) => name === "CompleteMultipartUploadCommand")).toHaveLength(2);
+    expect(fake.calls).not.toContain("HeadObjectCommand");
+    expect(fake.calls).not.toContain("AbortMultipartUploadCommand");
+    expect(fake.objects.get(KEY)?.size).toBe(4_500 * MIB);
+  });
+
   test("a completion refused by If-None-Match maps to exists, and the existing object is kept", async () => {
     const fake = makeFake();
     fake.objects.set(KEY, { size: 1, metadata: {} });

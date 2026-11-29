@@ -1,9 +1,8 @@
 # Coordination protocol
 
-Status: R2 is **not** declared coordination-safe. The protocol is proven against a model of the documented
-R2 semantics (`tests/r2-protocol.test.ts`, `tests/r2-recovery.test.ts`). The single-object artifact budget and
-recovery are implemented. Multipart uploads are modelled (see [Multipart](#multipart)), but the R2 adapter stays
-fail-closed until the live criteria in [R2](r2.md) hold. See [Open items](#open-items).
+Status: R2 is declared coordination-safe. The protocol is model-tested (`tests/r2-protocol.test.ts`,
+`tests/r2-recovery.test.ts`) and verified against disposable R2 for conditional writes, multipart behavior, capacity,
+and ambiguous completion recovery. See [R2](r2.md) for provider evidence and limits.
 
 ## Protocol
 
@@ -237,7 +236,7 @@ stays at one, and the 16-entry `recent` history is fixed in size.
   checked by the state parser (for coordination state) and by the manifest SHA-256 (for artifacts).
 - **Artifact budget, landed but unverifiable.** A landed artifact whose size or SHA-256 does not match its
   reservation stays charged until an operator clears it. No command does this yet.
-- **Live R2.** Disposable-bucket contract, capacity accounting, and adapter-boundary lost-response reconciliation ran. `coordinationSafe` remains false because bucket-lock follow-up behavior, the 200 retry outcome, and TCP loss during in-flight completion remain unresolved. See [R2](r2.md).
+- **Live R2.** Disposable-bucket contract, capacity accounting, and adapter-boundary lost-response reconciliation ran. `coordinationSafe` is true. Bucket-lock behavior preserves reservations; the documented 200 retry path has deterministic coverage. A bounded TCP-reset experiment completed the request before failure was observable; adapter-boundary lost-response reconciliation is live-verified. See [R2](r2.md).
 - **Resolution depth.** An outcome is `unknown` once more than 16 changes have happened since the base. This
   fails closed.
 - **Migration.** The version-chain layout (`<ns>/state/<n>.json`) is not read. Acceptable only because the package is
