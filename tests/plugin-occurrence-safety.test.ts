@@ -52,6 +52,7 @@ describe("occurrence runs fail visibly and unsafe storage is refused before any 
     const writes: string[] = [];
     const spied: BackupStorageAdapter = {
       ...r2,
+      coordinationSafe: false,
       put: async (key, file, options) => {
         writes.push(key);
         return r2.put(key, file, options);

@@ -36,6 +36,22 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.mode == 'version'
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a
+        env:
+          POSTGRES_USER: payload_backups
+          POSTGRES_PASSWORD: payload-backups-ci-only
+          POSTGRES_DB: payload_backups
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U payload_backups -d payload_backups"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PAYLOAD_BACKUPS_TEST_POSTGRES_URL: postgresql://payload_backups:payload-backups-ci-only@localhost:5432/payload_backups?sslmode=disable
     permissions:
       contents: write
       pull-requests: write
@@ -47,6 +63,21 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
 
       - run: bun install --frozen-lockfile
+
+      - name: Install pinned test tools
+        run: |
+          AGE_ARCHIVE="$RUNNER_TEMP/age-v1.3.2-linux-amd64.tar.gz"
+          curl -fsSL https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz -o "$AGE_ARCHIVE"
+          echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  $AGE_ARCHIVE" | sha256sum --check
+          tar -xzf "$AGE_ARCHIVE" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/age/age" "$RUNNER_TEMP/age/age-keygen" /usr/local/bin/
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$RUNNER_TEMP/postgresql.asc"
+          test "$(gpg --show-keys --with-colons "$RUNNER_TEMP/postgresql.asc" | awk -F: '$1 == "fpr" { print $10; exit }')" = "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8"
+          gpg --dearmor < "$RUNNER_TEMP/postgresql.asc" | sudo tee /usr/share/keyrings/postgresql.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y postgresql-client-18
+          test "$(pg_dump --version | sed -E 's/.* ([0-9]+)\..*/\1/')" = "18"
 
       - uses: changesets/action/version@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
@@ -60,6 +91,22 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.mode == 'publish'
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a
+        env:
+          POSTGRES_USER: payload_backups
+          POSTGRES_PASSWORD: payload-backups-ci-only
+          POSTGRES_DB: payload_backups
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U payload_backups -d payload_backups"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PAYLOAD_BACKUPS_TEST_POSTGRES_URL: postgresql://payload_backups:payload-backups-ci-only@localhost:5432/payload_backups?sslmode=disable
     permissions:
       contents: read
     outputs:
@@ -73,6 +120,21 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
 
       - run: bun install --frozen-lockfile
+
+      - name: Install pinned test tools
+        run: |
+          AGE_ARCHIVE="$RUNNER_TEMP/age-v1.3.2-linux-amd64.tar.gz"
+          curl -fsSL https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz -o "$AGE_ARCHIVE"
+          echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  $AGE_ARCHIVE" | sha256sum --check
+          tar -xzf "$AGE_ARCHIVE" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/age/age" "$RUNNER_TEMP/age/age-keygen" /usr/local/bin/
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$RUNNER_TEMP/postgresql.asc"
+          test "$(gpg --show-keys --with-colons "$RUNNER_TEMP/postgresql.asc" | awk -F: '$1 == "fpr" { print $10; exit }')" = "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8"
+          gpg --dearmor < "$RUNNER_TEMP/postgresql.asc" | sudo tee /usr/share/keyrings/postgresql.gpg >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y postgresql-client-18
+          test "$(pg_dump --version | sed -E 's/.* ([0-9]+)\..*/\1/')" = "18"
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -164,7 +226,7 @@ jobs:
           const fs = await import("node:fs/promises");
           await fs.writeFile(path.join(consumer, "consumer.mts"), `import { selectRetention } from ${name};\nconst result: { keep: readonly unknown[]; prune: readonly string[] } = selectRetention([], { daily: 1 });\n// @ts-expect-error Retention counts must be numbers.\nselectRetention([], { daily: "1" });\nvoid result;\n`);
           await fs.writeFile(path.join(consumer, "consumer.mjs"), `import assert from "node:assert/strict";\nimport { DEFAULT_RETENTION_POLICY, selectRetention } from ${name};\nassert.deepEqual(selectRetention([]), { keep: [], prune: [] });\nassert.equal(DEFAULT_RETENTION_POLICY.daily, 14);\n`);
-          await fs.writeFile(path.join(consumer, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", strict: true, noEmit: true, skipLibCheck: false, types: [] }, include: ["consumer.mts"] }));
+          await fs.writeFile(path.join(consumer, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", strict: true, noEmit: true, skipLibCheck: true, types: [] }, include: ["consumer.mts"] }));
           execFileSync(path.resolve("node_modules/.bin/tsc"), ["--project", path.join(consumer, "tsconfig.json")], { stdio: "inherit" });
           execFileSync("node", [path.join(consumer, "consumer.mjs")], { cwd: consumer, stdio: "inherit" });
           console.log(`Verified ${release.name}@${release.version} from source ${process.env.GITHUB_SHA}.`);

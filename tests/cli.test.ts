@@ -119,10 +119,9 @@ describe("CLI exit codes and usage", () => {
   });
 
   test("an empty optional capacity environment value is treated as unset", async () => {
-    const result = await cli(
-      ["list", "--json", "--storage-dir", dir, "--namespace", "a/b"],
-      { PAYLOAD_BACKUPS_MAX_BYTES: "" },
-    );
+    const result = await cli(["list", "--json", "--storage-dir", dir, "--namespace", "a/b"], {
+      PAYLOAD_BACKUPS_MAX_BYTES: "",
+    });
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout).snapshots).toEqual([]);
   });
