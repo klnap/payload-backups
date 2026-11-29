@@ -220,8 +220,10 @@ stays at one, and the 16-entry `recent` history is fixed in size.
 
 ## Open items
 
-- **Multipart uploads (blocks `coordinationSafe`).** Modelled, not live. Open: whether `ListMultipartUploads` is
-  read-after-write, which the lost-create case depends on. Acceptance criteria are in [R2](r2.md).
+- **Multipart uploads (blocks `coordinationSafe`).** Live disposable-bucket tests observed all 100 just-created uploads
+  in `ListMultipartUploads`. This is an observation, not a provider guarantee. The bucket-lock 409 follow-up calls
+  returned 500/409 while the lock rule was active; the 200 retry outcome and TCP loss during in-flight completion
+  remain open. Acceptance criteria are in [R2](r2.md).
 - **Absent reservations (operator intervention).** Every reservation whose artifact is absent stays charged, including
   one whose create never landed. No elapsed-time or lifecycle rule releases it, and no command clears it. Each failed
   multipart upload with an absent artifact therefore keeps its bytes charged until safely resolved. This may consume
@@ -235,7 +237,7 @@ stays at one, and the 16-entry `recent` history is fixed in size.
   checked by the state parser (for coordination state) and by the manifest SHA-256 (for artifacts).
 - **Artifact budget, landed but unverifiable.** A landed artifact whose size or SHA-256 does not match its
   reservation stays charged until an operator clears it. No command does this yet.
-- **Live R2.** Not run. No credentials. `tests/storage-contract/r2.test.ts` must run before R2 is declared safe.
+- **Live R2.** Disposable-bucket contract, capacity accounting, and adapter-boundary lost-response reconciliation ran. `coordinationSafe` remains false because bucket-lock follow-up behavior, the 200 retry outcome, and TCP loss during in-flight completion remain unresolved. See [R2](r2.md).
 - **Resolution depth.** An outcome is `unknown` once more than 16 changes have happened since the base. This
   fails closed.
 - **Migration.** The version-chain layout (`<ns>/state/<n>.json`) is not read. Acceptable only because the package is

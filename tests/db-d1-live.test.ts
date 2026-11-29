@@ -1,21 +1,21 @@
+import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "bun:test";
 import { d1Adapter } from "../src/adapters/database/d1.js";
 
 /**
- * Opt-in: runs `wrangler d1 export --remote` against a disposable D1 database. Requires
- * CLOUDFLARE_API_TOKEN and PAYLOAD_BACKUPS_D1_LIVE_DATABASE, a database created only for this test.
- * Never runs by default. Cloudflare documents that a running export blocks other requests to the
- * database, so do not point this at a database that serves traffic.
+ * Opt-in: runs `wrangler d1 export --remote` against a disposable D1 database. Requires an
+ * authenticated Wrangler session (OAuth or CLOUDFLARE_API_TOKEN) and
+ * PAYLOAD_BACKUPS_D1_LIVE_DATABASE, a database created only for this test. Never runs by default.
+ * Cloudflare documents that a running export blocks other requests to the database, so do not point
+ * this at a database that serves traffic.
  */
-const token = process.env.CLOUDFLARE_API_TOKEN;
 const database = process.env.PAYLOAD_BACKUPS_D1_LIVE_DATABASE;
-const enabled = Boolean(token && database);
+const enabled = Boolean(database);
 if (!enabled) {
   console.log(
-    "SKIPPED db-d1-live: set CLOUDFLARE_API_TOKEN and PAYLOAD_BACKUPS_D1_LIVE_DATABASE to run it.",
+    "SKIPPED db-d1-live: set PAYLOAD_BACKUPS_D1_LIVE_DATABASE and authenticate Wrangler with OAuth or CLOUDFLARE_API_TOKEN.",
   );
 }
 
