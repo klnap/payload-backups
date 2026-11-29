@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import {
   libpqEnvironment,
   postgresSourceFromPayloadAdapter,
+  restorePostgres,
 } from "../src/adapters/database/postgres.js";
 import {
   createSnapshot,
@@ -181,6 +182,10 @@ suite("PostgreSQL vertical slice (real database)", () => {
 
     await expect(
       restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
+    ).rejects.toMatchObject({ code: "restore-target-not-empty" });
+    // Retain the adapter's last-moment guard if the target changes after the core preflight.
+    await expect(
+      restorePostgres({ connectionString: target }, "unused.dump"),
     ).rejects.toMatchObject({
       name: "PostgresBackupError",
       code: "target-not-empty",
@@ -205,10 +210,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
 
     await expect(
       restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
-    ).rejects.toMatchObject({
-      name: "PostgresBackupError",
-      code: "target-not-empty",
-    });
+    ).rejects.toMatchObject({ code: "restore-target-not-empty" });
   });
 
   test("restore refuses database-level objects even when they are outside a schema", async () => {
@@ -221,10 +223,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
 
     await expect(
       restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
-    ).rejects.toMatchObject({
-      name: "PostgresBackupError",
-      code: "target-not-empty",
-    });
+    ).rejects.toMatchObject({ code: "restore-target-not-empty" });
   });
 
   test("retention prunes expired snapshots, keeps pinned ones, and never prunes the newest three", async () => {
