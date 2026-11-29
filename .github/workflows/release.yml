@@ -334,6 +334,11 @@ jobs:
           echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
           test "$(./node_modules/.bin/npm --version)" = "12.2.3"
 
+      # Publication can be accepted before npm serves the new packument and provenance.
+      # This bounded wait never republishes; if it expires, rerun only the verification jobs.
+      - name: Wait for npm to serve the published version
+        run: node scripts/await-registry.mjs
+
       - name: Verify npm publication, provenance, Git tag, release, and changelog
         env:
           GH_TOKEN: ${{ github.token }}
