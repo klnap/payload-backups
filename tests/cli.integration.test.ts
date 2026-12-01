@@ -186,6 +186,28 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
     expect(status["tool:psql"]).toBe("ok");
     expect(status["snapshot:latest"]).toBe("ok");
     expect(status.lease).toBe("ok");
+    const snapshotId = JSON.parse((await cli(["list"])).stdout).snapshots[0].id;
+    expect(report.checks).toContainEqual(
+      expect.objectContaining({
+        name: "restore:latest",
+        status: "ok",
+        details: {
+          snapshotId,
+          completedAt: expect.any(String),
+          durationMs: expect.any(Number),
+          bytes: expect.any(Number),
+        },
+      }),
+    );
+    expect(report.checks.find((check) => check.name === "snapshot:latest")).toMatchObject({
+      details: { snapshotId, committedAt: expect.any(String), bytes: expect.any(Number) },
+    });
+
+    const overdue = await cli(["doctor", "--rpo-hours", "0.000001"]);
+    expect(overdue.code).toBe(1);
+    expect(JSON.parse(overdue.stdout).checks).toContainEqual(
+      expect.objectContaining({ name: "snapshot:latest", status: "fail" }),
+    );
   });
 
   test("doctor fails with exit 1 and remediation when pg_dump is missing from PATH", async () => {

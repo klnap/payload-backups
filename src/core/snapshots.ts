@@ -32,6 +32,7 @@ import {
   LeaseError,
   type NamespaceState,
   readState,
+  type RestoreReport,
   SNAPSHOT_ID,
   type SnapshotState,
   type StateChange,
@@ -113,6 +114,7 @@ export type SnapshotRecord = {
   storedBytes: number;
   pinned: boolean;
   restoreHold?: string;
+  committedAt?: number;
 };
 
 export type CapacityReport = {
@@ -327,6 +329,7 @@ export const listSnapshots = async (ctx: SnapshotContext): Promise<NamespaceList
       storedBytes: physical.bySnapshot.get(id) ?? 0,
       pinned: entry.pinned,
       ...(entry.status === "restoring" && { restoreHold: entry.restoreHold }),
+      ...(entry.committedAt !== undefined && { committedAt: entry.committedAt }),
     });
   }
   // Newest first: the reserve heuristic reads the most recent successful sizes.
@@ -1025,7 +1028,7 @@ const withVerifiedArchive = async <T>(
 const withVerifiedRestoreArtifact = async <T>(
   ctx: SnapshotContext,
   id: string,
-  options: RestoreOptions,
+  options: RestoreOptions & { recordRestore?: boolean },
   use: (file: string, manifest: BackupManifest) => Promise<T>,
 ): Promise<T> => {
   assertSnapshotId(id);
@@ -1048,14 +1051,28 @@ const withVerifiedRestoreArtifact = async <T>(
       }
     });
   });
+  const start = performance.now();
+  let report: RestoreReport | undefined;
   let outcome: { value: T } | { error: unknown };
   try {
-    outcome = { value: await withVerifiedArchive(ctx, id, options, use) };
+    const value = await withVerifiedArchive(ctx, id, options, async (file, manifest) => {
+      const restored = await use(file, manifest);
+      if (options.recordRestore) {
+        report = {
+          snapshotId: id,
+          completedAt: clockMs(ctx),
+          durationMs: Math.round(performance.now() - start),
+          bytes: manifest.artifact.size,
+        };
+      }
+      return restored;
+    });
+    outcome = { value };
   } catch (error) {
     outcome = { error };
   }
   try {
-    await clearRestoreHold(coordination, id, token);
+    await clearRestoreHold(coordination, id, token, report);
   } catch (error) {
     const message = `Could not release restore hold ${token} on snapshot ${id}.`;
     if ("error" in outcome) throw new AggregateError([outcome.error, error], message);
@@ -1075,18 +1092,23 @@ export const restoreSnapshot = (
   options: RestoreOptions = {},
 ): Promise<BackupManifest> => {
   const database = databaseAdapterOf(ctx);
-  return withVerifiedRestoreArtifact(ctx, id, options, async (file, manifest) => {
-    // The adapter must still enforce emptiness at the point it restores, since a target can
-    // change between this check and the restore operation.
-    if (!(await database.isEmpty(target))) {
-      throw new SnapshotError(
-        "restore-target-not-empty",
-        `Restore target is not empty. Use a fresh ${database.engine} database.`,
-      );
-    }
-    await database.restore(target, file);
-    return manifest;
-  });
+  return withVerifiedRestoreArtifact(
+    ctx,
+    id,
+    { ...options, recordRestore: true },
+    async (file, manifest) => {
+      // The adapter must still enforce emptiness at the point it restores, since a target can
+      // change between this check and the restore operation.
+      if (!(await database.isEmpty(target))) {
+        throw new SnapshotError(
+          "restore-target-not-empty",
+          `Restore target is not empty. Use a fresh ${database.engine} database.`,
+        );
+      }
+      await database.restore(target, file);
+      return manifest;
+    },
+  );
 };
 
 export type SnapshotRestoreVerificationOptions = RestoreOptions & {

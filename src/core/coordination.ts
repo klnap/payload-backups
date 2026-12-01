@@ -73,6 +73,7 @@ export type SnapshotState =
 
 type PublishedSnapshot = {
   createdAt: number;
+  committedAt?: number;
   bytes: number;
   manifestSha256: string;
   pinned: boolean;
@@ -80,6 +81,13 @@ type PublishedSnapshot = {
 
 export const isPublishedSnapshot = (entry?: SnapshotState): entry is PublishedSnapshot =>
   entry?.status === "committed" || entry?.status === "restoring";
+
+export type RestoreReport = {
+  snapshotId: string;
+  completedAt: number;
+  durationMs: number;
+  bytes: number;
+};
 
 export type NamespaceState = {
   /** Random per write. Identifies this write in the object and in later writes' `recent` history. */
@@ -89,6 +97,7 @@ export type NamespaceState = {
   epoch: number;
   lease: LeaseRecord | undefined;
   snapshots: Record<string, SnapshotState>;
+  lastRestore?: RestoreReport;
 };
 
 /** A change applied under the lease. The lease check always runs before the change. */
@@ -187,7 +196,11 @@ const validSnapshot = (entry: unknown): boolean => {
       );
     case "committed":
     case "restoring":
-      return typeof e.manifestSha256 === "string" && /^[a-f0-9]{64}$/.test(e.manifestSha256);
+      return (
+        typeof e.manifestSha256 === "string" &&
+        /^[a-f0-9]{64}$/.test(e.manifestSha256) &&
+        (e.committedAt === undefined || isCount(e.committedAt))
+      );
     case "deleting":
       return true;
     default:
@@ -213,11 +226,24 @@ const parseState = (text: string): NamespaceState => {
         ([id, entry]) => SNAPSHOT_ID.test(id) && validSnapshot(entry),
       ),
     value.lease !== undefined && !validLease(value.lease),
+    value.lastRestore !== undefined && !validRestoreReport(value.lastRestore),
   ];
   if (invalid.some(Boolean)) {
     throw new Error("Malformed coordination state.");
   }
   return value as NamespaceState;
+};
+
+const validRestoreReport = (report: unknown): boolean => {
+  if (typeof report !== "object" || report === null) return false;
+  const { snapshotId, completedAt, durationMs, bytes } = report as Record<string, unknown>;
+  return (
+    typeof snapshotId === "string" &&
+    SNAPSHOT_ID.test(snapshotId) &&
+    isCount(completedAt) &&
+    isCount(durationMs) &&
+    isCount(bytes)
+  );
 };
 
 /** The authoritative object and its ETag. `etag` is undefined while no object exists. */
@@ -414,6 +440,7 @@ const applyChange = (
       snapshots[id] = {
         status: "committed",
         createdAt: prior?.createdAt ?? now,
+        committedAt: now,
         bytes: change.bytes,
         manifestSha256: change.manifestSha256,
         pinned: prior?.pinned ?? false,
@@ -453,6 +480,7 @@ export const clearRestoreHold = async (
   ctx: LeaseContext,
   snapshotId: string,
   token: string,
+  report?: RestoreReport,
 ): Promise<boolean> => {
   if (ctx.storage.coordinationSafe !== true) {
     throw new LeaseError(
@@ -467,7 +495,11 @@ export const clearRestoreHold = async (
       ...state.snapshots,
       [snapshotId]: { ...snapshot, status: "committed" as const, restoreHold: undefined },
     };
-    return { ...state, snapshots };
+    const lastRestore =
+      report && report.completedAt >= (state.lastRestore?.completedAt ?? 0)
+        ? report
+        : state.lastRestore;
+    return { ...state, snapshots, lastRestore };
   });
   return updated !== undefined;
 };

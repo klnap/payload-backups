@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
 import { promisify } from "node:util";
-import { namespaceLeaseHeld } from "../core/coordination.js";
+import { namespaceLeaseHeld, readState } from "../core/coordination.js";
 import { planReconcile } from "../core/reconcile.js";
 import { listSnapshots } from "../core/snapshots.js";
 import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
@@ -21,14 +21,16 @@ export type DoctorCheck = {
   message: string;
   /** Set for warn and fail. One sentence naming the fix. */
   remediation?: string;
+  details?: Record<string, string | number | null>;
 };
 
 export type DoctorOptions = {
   /** Filesystem storage root. Used for the configuration check. */
-  storageRoot: string;
+  storageRoot?: string;
   namespace: string;
   storage: BackupStorageAdapter;
   maxBytes?: number;
+  rpoMs?: number;
   now?: () => Date;
 };
 
@@ -75,6 +77,7 @@ const configurationChecks = async (options: DoctorOptions): Promise<DoctorCheck[
       ),
     );
   }
+  if (options.storageRoot === undefined) return checks;
   try {
     const info = await stat(options.storageRoot);
     if (!info.isDirectory()) throw new Error("not a directory");
@@ -117,24 +120,61 @@ const snapshotAge = async (options: DoctorOptions): Promise<DoctorCheck> => {
   if (!latest) {
     return problem(
       "snapshot:latest",
-      "warn",
+      options.rpoMs === undefined ? "warn" : "fail",
       `No committed snapshot in namespace ${options.namespace}.`,
       "Run `payload-backups create` once, then check that the schedule runs.",
     );
   }
   const now = (options.now ?? (() => new Date()))().getTime();
-  const ageMs = now - Date.parse(latest.manifest.createdAt);
+  const startedAt = Date.parse(latest.manifest.createdAt);
+  if (!Number.isFinite(startedAt) || startedAt > now) {
+    throw new Error("The latest snapshot has an invalid or future start time.");
+  }
+  const ageMs = now - startedAt;
   const hours = (ageMs / 3_600_000).toFixed(1);
-  const message = `Latest committed snapshot ${latest.manifest.snapshotId} is ${hours} hours old.`;
-  if (ageMs > SNAPSHOT_MAX_AGE_MS) {
+  const committedAt =
+    latest.committedAt === undefined ? null : new Date(latest.committedAt).toISOString();
+  const message = `Latest snapshot ${latest.manifest.snapshotId}: ${latest.manifest.artifact.size} bytes, ${hours} hours since backup start, committed ${committedAt ?? "at an unrecorded time"}.`;
+  const exceeds = ageMs > (options.rpoMs ?? SNAPSHOT_MAX_AGE_MS);
+  const outcome = exceeds
+    ? problem(
+        "snapshot:latest",
+        options.rpoMs === undefined ? "warn" : "fail",
+        options.rpoMs === undefined ? message : `${message} Configured RPO exceeded.`,
+        "Check the backup schedule and the last run's logs, then run `payload-backups create`.",
+      )
+    : ok("snapshot:latest", message);
+  return {
+    ...outcome,
+    details: {
+      snapshotId: latest.manifest.snapshotId,
+      committedAt,
+      bytes: latest.manifest.artifact.size,
+      backupAgeMs: ageMs,
+      rpoMs: options.rpoMs ?? null,
+    },
+  };
+};
+
+const latestRestore = async ({ storage, namespace }: DoctorOptions): Promise<DoctorCheck> => {
+  const { state } = await readState(storage, namespace);
+  const report = state.lastRestore;
+  if (!report) {
     return problem(
-      "snapshot:latest",
+      "restore:latest",
       "warn",
-      message,
-      "Check the backup schedule and the last run's logs, then run `payload-backups create`.",
+      "No successful restore has been recorded.",
+      "Record a successful restore in this namespace.",
     );
   }
-  return ok("snapshot:latest", message);
+  const completedAt = new Date(report.completedAt).toISOString();
+  return {
+    ...ok(
+      "restore:latest",
+      `Restored ${report.snapshotId} at ${completedAt} in ${report.durationMs} ms (${report.bytes} bytes).`,
+    ),
+    details: { ...report, completedAt },
+  };
 };
 
 const capacityCheck = async (options: DoctorOptions): Promise<DoctorCheck> => {
@@ -229,6 +269,7 @@ export const runDoctor = async (options: DoctorOptions): Promise<DoctorCheck[]> 
   if (reachable.status === "ok") {
     checks.push(
       await guarded("snapshot:latest", () => snapshotAge(options)),
+      await guarded("restore:latest", () => latestRestore(options)),
       await guarded("capacity", () => capacityCheck(options)),
       await guarded("lease", () => leaseCheck(options)),
       await guarded("reconcile", () => reconcileCheck(options)),

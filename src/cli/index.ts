@@ -76,6 +76,7 @@ Options:
   --storage-dir <path>      Filesystem storage root (env: PAYLOAD_BACKUPS_STORAGE_DIR)
   --namespace <ns>          Installation namespace (env: PAYLOAD_BACKUPS_NAMESPACE)
   --max-bytes <n>           Optional storage budget in decimal bytes (create, doctor)
+  --rpo-hours <hours>       Fail doctor when backup age exceeds this objective
   --occurrence-key <key>    Stable execution ID (create; retries of this request reuse it)
   --root <path>             Git repository root for init github-actions
   --path <path>             Workflow path under .github/workflows/
@@ -104,6 +105,7 @@ const parsed = (() => {
         "storage-dir": { type: "string" },
         namespace: { type: "string" },
         "max-bytes": { type: "string" },
+        "rpo-hours": { type: "string" },
         "occurrence-key": { type: "string" },
         "confirm-target": { type: "string" },
         identity: { type: "string" },
@@ -449,15 +451,27 @@ const commandDelete = async (ctx: SnapshotContext): Promise<number> => {
 
 const commandDoctor = async (): Promise<number> => {
   const root = values["storage-dir"] ?? process.env.PAYLOAD_BACKUPS_STORAGE_DIR;
-  if (!root) throw new UsageError("--storage-dir is required.");
+  const rpoMs =
+    values["rpo-hours"] === undefined
+      ? undefined
+      : Math.round(Number(values["rpo-hours"]) * 3_600_000);
+  if (rpoMs !== undefined && (!Number.isSafeInteger(rpoMs) || rpoMs <= 0)) {
+    throw new UsageError("--rpo-hours must be a positive number of hours.");
+  }
   const namespace = values.namespace ?? process.env.PAYLOAD_BACKUPS_NAMESPACE;
   if (!namespace) throw new UsageError("--namespace is required.");
-  const maxBytes = values["max-bytes"] === undefined ? undefined : Number(values["max-bytes"]);
+  const { storage, maxBytes } = root
+    ? {
+        storage: createFilesystemStorage(root),
+        maxBytes: values["max-bytes"] === undefined ? undefined : Number(values["max-bytes"]),
+      }
+    : contextFromOptions();
   const checks = await runDoctor({
     storageRoot: root,
     namespace,
-    storage: createFilesystemStorage(root),
+    storage,
     maxBytes,
+    rpoMs,
   });
   const failed = checks.some((check) => check.status === "fail");
   emit(

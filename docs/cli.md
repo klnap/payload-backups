@@ -51,6 +51,16 @@ abruptly, `list --json` shows the snapshot's `restoreHold` token. Confirm that t
 and its database subprocesses have stopped, then run
 `release-restore-hold <snapshot-id> <token> --yes` with the same storage and namespace settings.
 
+Run `doctor --json --rpo-hours 24` with your storage and namespace settings to report recovery
+status and fail if the latest snapshot exceeds a 24-hour RPO. Backup age is measured from the
+start of the snapshot as a conservative bound on recovery-point age. The report includes the
+snapshot's stored size and commit time when available. Older snapshots may have no commit time.
+
+The latest successful explicit restore records when it finished, its elapsed time from artifact
+read through database restore, and the stored artifact size. Recovery drills report a verification
+level independently. The recorded elapsed time excludes operator confirmation and application
+recovery outside this command.
+
 For direct R2 access, set `PAYLOAD_BACKUPS_R2_ACCOUNT_ID`, `PAYLOAD_BACKUPS_R2_BUCKET`,
 `PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID`, and `PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY`. The CLI uses the
 same R2 adapter and coordination safeguards as the Payload plugin. Set optional
