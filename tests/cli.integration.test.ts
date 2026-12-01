@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,10 @@ const NAMESPACE = "cli/prod";
 type Result = { code: number; stdout: string; stderr: string };
 
 suite("payload-backups CLI against a real PostgreSQL database", () => {
+  const keys = generateKeyPairSync("ed25519", {
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
   let dir: string;
   let storageDir: string;
   let createdSha = "";
@@ -37,7 +41,13 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
         NAMESPACE,
         ...(json ? ["--json"] : []),
       ],
-      { env: { ...process.env, ...env } },
+      {
+        env: {
+          ...process.env,
+          PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY: keys.publicKey,
+          ...env,
+        },
+      },
     ).then(
       (r) => ({ code: 0, stdout: r.stdout, stderr: r.stderr }),
       (e: { code: number; stdout: string; stderr: string }) => ({
@@ -83,7 +93,10 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
   });
 
   test("create, list, verify, prune dry-run, pin and unpin", async () => {
-    const created = await cli(["create"], { PAYLOAD_BACKUPS_DATABASE_URL: source });
+    const created = await cli(["create"], {
+      PAYLOAD_BACKUPS_DATABASE_URL: source,
+      PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY: keys.privateKey,
+    });
     expect(created.code).toBe(0);
     expect(created.stdout).not.toContain("postgres://");
     const id = JSON.parse(created.stdout).id as string;

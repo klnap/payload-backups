@@ -42,6 +42,8 @@ import {
 import {
   type BackupManifest,
   type ManifestEncryption,
+  manifestSerializer,
+  type ManifestSigningOptions,
   parseManifest,
   sha256File,
   sha256Text,
@@ -100,6 +102,7 @@ export type SnapshotContext = {
   uploadDeadlineMs?: number;
   /** Public keys only. Omitted means artifacts are stored unencrypted, as before. */
   encryption?: { recipients: readonly string[] };
+  manifestSigning?: ManifestSigningOptions;
   /**
    * Receives warnings about unresolved reservations and about work after a commit. Neither fails the caller.
    * Defaults to stderr.
@@ -227,6 +230,21 @@ const readObject = async (ctx: SnapshotContext, id: string, key: string, file: s
   }
 };
 
+const parseSnapshotManifest = (ctx: SnapshotContext, id: string, text: string): BackupManifest => {
+  const manifest = parseManifest(text, ctx.manifestSigning);
+  if (
+    manifest.snapshotId !== id ||
+    manifest.namespace !== ctx.namespace ||
+    manifest.artifact.key !== artifactKey(ctx, id)
+  ) {
+    throw new SnapshotError(
+      "manifest-mismatch",
+      `Snapshot ${id} manifest identity or artifact key is invalid.`,
+    );
+  }
+  return manifest;
+};
+
 /** Reads the manifest and checks it against the hash in the committed state. */
 const loadManifest = async (
   ctx: SnapshotContext,
@@ -243,18 +261,7 @@ const loadManifest = async (
         `Snapshot ${id} manifest does not match its committed state.`,
       );
     }
-    const manifest = parseManifest(text);
-    if (
-      manifest.snapshotId !== id ||
-      manifest.namespace !== ctx.namespace ||
-      manifest.artifact.key !== artifactKey(ctx, id)
-    ) {
-      throw new SnapshotError(
-        "manifest-mismatch",
-        `Snapshot ${id} manifest identity or artifact key is invalid.`,
-      );
-    }
-    return manifest;
+    return parseSnapshotManifest(ctx, id, text);
   });
 
 /** One physical listing. Coordination state is small and is not budgeted. */
@@ -551,7 +558,7 @@ const resolveReservation = async (
       `Snapshot ${id} has no manifest to verify its artifact.`,
     );
   }
-  const manifest = parseManifest(manifestText);
+  const manifest = parseSnapshotManifest(ctx, id, manifestText);
   if (landed?.size !== manifest.artifact.size) {
     throw new SnapshotError(
       "artifact-mismatch",
@@ -842,6 +849,7 @@ export const createSnapshot = (
       const now = new Date(clockMs(ctx));
       const id = newSnapshotId(now);
       const recipients = ctx.encryption && parseRecipients(ctx.encryption.recipients);
+      const serializeManifest = manifestSerializer(ctx.manifestSigning);
       const dumpFile = join(dir, "database.dump");
       const database = databaseAdapterOf(ctx);
       const dump = await database.dump(source, dumpFile);
@@ -900,7 +908,7 @@ export const createSnapshot = (
       const draft: SnapshotDraft = {
         id,
         artifactFile,
-        manifestText: `${JSON.stringify(manifest, null, 2)}\n`,
+        manifestText: serializeManifest(manifest),
         reservedUntil: clockMs(ctx) + uploadDeadline(ctx),
       };
       await reserveSnapshot(ctx, lease, draft);

@@ -10,6 +10,7 @@ import {
   defineBackupExecutor,
   localBackupExecutor,
 } from "../core/executor.js";
+import type { ManifestSigningOptions } from "../core/manifest.js";
 import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
 import { parseRecipients } from "../encryption/age.js";
 
@@ -38,6 +39,8 @@ export type BackupsPluginOptions = {
    * Omitted means unencrypted artifacts, as before. See docs/encryption.md.
    */
   encryption?: { recipients: string[] };
+  /** Authenticate manifests independently of the storage account. */
+  manifestSigning?: ManifestSigningOptions;
   /**
    * Shared secret with the Cloudflare scheduler Worker, at least 32 bytes. Pass the same value to
    * `cloudflareBackupScheduler`. Enables the signed dispatch route at `/api/payload-backups/dispatch`.
@@ -65,6 +68,7 @@ export type ResolvedBackupsOptions = {
   databaseAdapter: BackupDatabaseAdapter;
   schedule?: { cron: string };
   encryption?: { recipients: string[] };
+  manifestSigning?: ManifestSigningOptions;
   access: { manage?: BackupAccessFunction; download?: BackupAccessFunction };
   executor: BackupExecutorAdapter;
   scheduleSource?: "payload" | "cloudflare-worker" | "github-actions";
@@ -235,6 +239,7 @@ export const resolveBackupsOptions = (
     encryption: options.encryption && {
       recipients: parseRecipients(options.encryption.recipients),
     },
+    manifestSigning: options.manifestSigning,
     access: options.access ?? {},
   };
 };

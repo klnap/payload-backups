@@ -117,6 +117,7 @@ export const runBackup = async (
           namespace: options.namespace,
           databaseAdapter: options.databaseAdapter,
           encryption: options.encryption,
+          manifestSigning: options.manifestSigning,
           onWarning,
         },
         resolveDatabaseSource(payload, options.database, options.databaseAdapter),
@@ -455,7 +456,7 @@ export const listBackups = async (
 ): Promise<SnapshotRecord[]> => {
   const options = optionsOf(payload);
   await assertAllowed(args.req, options.access.download);
-  const listing = await listSnapshots({ storage: options.storage, namespace: options.namespace });
+  const listing = await listSnapshots(contextOf(options));
   return listing.completed;
 };
 
@@ -464,6 +465,7 @@ const contextOf = (options: ResolvedBackupsOptions) => ({
   storage: options.storage,
   namespace: options.namespace,
   databaseAdapter: options.databaseAdapter,
+  manifestSigning: options.manifestSigning,
 });
 
 /** Snapshot IDs that the lifecycle rejects as invalid or unknown. Not an incident. */

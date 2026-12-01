@@ -20,7 +20,7 @@ export {
   defineBackupExecutor,
   localBackupExecutor,
 } from "./core/executor.js";
-export type { ManifestEncryption } from "./core/manifest.js";
+export type { ManifestEncryption, ManifestSigningOptions } from "./core/manifest.js";
 export {
   DEFAULT_RETENTION_POLICY,
   PROTECTED_RECENT_SNAPSHOTS,

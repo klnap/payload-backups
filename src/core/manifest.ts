@@ -1,4 +1,11 @@
-import { createHash } from "node:crypto";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  type KeyObject,
+  sign,
+  verify,
+} from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
   isDatabaseConsistency,
@@ -9,6 +16,13 @@ import {
 
 /** Independent of the npm version. Bump only for incompatible changes to the stored format. */
 export const MANIFEST_FORMAT_VERSION = 1;
+
+export type ManifestSigningOptions = {
+  /** Trusted Ed25519 SPKI public key in PEM form. Makes signatures mandatory on read. */
+  publicKey: string;
+  /** Ed25519 PKCS#8 private key in PEM form. Required only on backup writers. */
+  privateKey?: string;
+};
 
 export type BackupManifest = {
   formatVersion: 1;
@@ -55,6 +69,43 @@ export class ManifestError extends Error {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+const signaturePayload = (record: object): Buffer =>
+  Buffer.from(`payload-backups manifest v1\n${JSON.stringify(record)}`);
+
+const verificationKey = (pem: string): KeyObject => {
+  try {
+    if (!pem.trimStart().startsWith("-----BEGIN PUBLIC KEY-----")) throw new Error();
+    const key = createPublicKey(pem);
+    if (key.asymmetricKeyType !== "ed25519") throw new Error();
+    return key;
+  } catch {
+    throw new ManifestError("Manifest signature verification requires an Ed25519 PEM public key.");
+  }
+};
+
+/** Resolve key material before touching the database. */
+export const manifestSerializer = (options?: ManifestSigningOptions) => {
+  if (!options) return (manifest: BackupManifest) => `${JSON.stringify(manifest, null, 2)}\n`;
+  const publicKey = verificationKey(options.publicKey);
+  let privateKey: KeyObject;
+  try {
+    if (!options.privateKey) throw new Error();
+    privateKey = createPrivateKey(options.privateKey);
+    if (
+      privateKey.asymmetricKeyType !== "ed25519" ||
+      !createPublicKey(privateKey).equals(publicKey)
+    ) {
+      throw new Error();
+    }
+  } catch {
+    throw new ManifestError("Manifest signing requires a matching Ed25519 PEM private key.");
+  }
+  return (manifest: BackupManifest) => {
+    const signature = sign(null, signaturePayload(manifest), privateKey).toString("base64");
+    return `${JSON.stringify({ ...manifest, signature }, null, 2)}\n`;
+  };
+};
+
 const requireString = (record: Record<string, unknown>, field: string): string => {
   const value = record[field];
   if (typeof value !== "string" || value.length === 0) {
@@ -64,7 +115,10 @@ const requireString = (record: Record<string, unknown>, field: string): string =
 };
 
 /** Parses and validates a manifest. Unknown formats are rejected, never guessed. */
-export const parseManifest = (text: string): BackupManifest => {
+export const parseManifest = (
+  text: string,
+  signing?: Pick<ManifestSigningOptions, "publicKey">,
+): BackupManifest => {
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -73,6 +127,21 @@ export const parseManifest = (text: string): BackupManifest => {
   }
   if (!isRecord(value)) {
     throw new ManifestError("Manifest must be a JSON object.");
+  }
+  if (signing !== undefined) {
+    const { signature, ...unsigned } = value;
+    const key = verificationKey(signing.publicKey);
+    const bytes =
+      typeof signature === "string" && signature.length === 88
+        ? Buffer.from(signature, "base64")
+        : Buffer.alloc(0);
+    if (
+      bytes.length !== 64 ||
+      bytes.toString("base64") !== signature ||
+      !verify(null, signaturePayload(unsigned), key, bytes)
+    ) {
+      throw new ManifestError("Snapshot manifest signature is missing or invalid.");
+    }
   }
   if (value.formatVersion !== MANIFEST_FORMAT_VERSION) {
     throw new ManifestError(

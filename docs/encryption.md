@@ -87,6 +87,26 @@ principal able to replace both the artifact and authoritative coordination state
 artifacts as trusted restore input only when the storage and coordination credentials are controlled by trusted
 operators.
 
+### Authenticate manifests independently of storage
+
+Configure `manifestSigning` with an Ed25519 public key in PEM form to require a valid signature
+on manifest reads. Give the backup writer the matching private key in PKCS#8 PEM form through
+`manifestSigning.privateKey`. Keep it outside the storage account. For the CLI, set
+`PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY` and supply `PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY` on
+the backup runner only. Verification, download and restore need the public key.
+
+```sh
+umask 077
+openssl genpkey -algorithm ED25519 -out manifest-private.pem
+openssl pkey -in manifest-private.pem -pubout -out manifest-public.pem
+```
+
+The signature covers the snapshot ID, namespace, artifact key, size and digest as part of the
+manifest. Readers configured with a trusted key reject missing or invalid signatures. Start a new
+namespace when enabling signatures for an existing unsigned installation or rotating the signing
+key. Keep the prior public key with its signed history. A storage administrator can still delete
+snapshots or replay previously signed data.
+
 Not protected:
 
 - Provider-side encryption at rest is a separate guarantee. Encryption here does not depend on it and does

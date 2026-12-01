@@ -90,11 +90,17 @@ const landedMatches = async (
   if (manifestText === undefined) return false;
   let manifest: BackupManifest;
   try {
-    manifest = parseManifest(manifestText);
+    manifest = parseManifest(manifestText, ctx.manifestSigning);
   } catch {
     return false;
   }
-  if (size !== manifest.artifact.size) return false;
+  if (
+    size !== manifest.artifact.size ||
+    manifest.namespace !== ctx.namespace ||
+    manifest.artifact.key !== key ||
+    artifactKeyOf(ctx.namespace, manifest.snapshotId) !== key
+  )
+    return false;
   const dir = await mkdtemp(join(tmpdir(), "payload-backups-reconcile-"));
   try {
     const file = join(dir, "database.dump");

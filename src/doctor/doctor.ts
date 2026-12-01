@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { namespaceLeaseHeld, readState } from "../core/coordination.js";
+import type { ManifestSigningOptions } from "../core/manifest.js";
 import { planReconcile } from "../core/reconcile.js";
 import { listSnapshots } from "../core/snapshots.js";
 import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
@@ -31,6 +32,7 @@ export type DoctorOptions = {
   storage: BackupStorageAdapter;
   maxBytes?: number;
   rpoMs?: number;
+  manifestSigning?: ManifestSigningOptions;
   now?: () => Date;
 };
 
@@ -115,6 +117,7 @@ const snapshotAge = async (options: DoctorOptions): Promise<DoctorCheck> => {
     storage: options.storage,
     namespace: options.namespace,
     now: options.now,
+    manifestSigning: options.manifestSigning,
   });
   const latest = completed[0];
   if (!latest) {
@@ -219,6 +222,7 @@ const reconcileCheck = async (options: DoctorOptions): Promise<DoctorCheck> => {
       namespace: options.namespace,
       now: options.now,
       maxBytes: options.maxBytes,
+      manifestSigning: options.manifestSigning,
     },
     // Verification reads landed artifacts. It runs only for reservations that have landed, which are rare.
     { verify: true },

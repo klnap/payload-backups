@@ -15,7 +15,7 @@ import {
   generateCloudflareProject,
 } from "../cloudflare/generator.js";
 import { clearRestoreHold, SNAPSHOT_ID } from "../core/coordination.js";
-import { type BackupManifest, sha256File } from "../core/manifest.js";
+import { type BackupManifest, type ManifestSigningOptions, sha256File } from "../core/manifest.js";
 import { runBackupOccurrence } from "../core/occurrence.js";
 import { applyReconcile, hasWork, needsOperator, planReconcile } from "../core/reconcile.js";
 import {
@@ -148,6 +148,17 @@ const requireEnv = (name: string): string => {
   return value;
 };
 
+const manifestSigningFromEnv = (): ManifestSigningOptions | undefined => {
+  const publicKey = process.env.PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY;
+  const privateKey = process.env.PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY || undefined;
+  if (!publicKey && privateKey) {
+    throw new UsageError(
+      "PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY requires PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY.",
+    );
+  }
+  return publicKey ? { publicKey, privateKey } : undefined;
+};
+
 const contextFromOptions = (): SnapshotContext => {
   const root = values["storage-dir"] ?? process.env.PAYLOAD_BACKUPS_STORAGE_DIR;
   const r2 = {
@@ -193,6 +204,7 @@ const contextFromOptions = (): SnapshotContext => {
       : createFilesystemStorage(root!),
     namespace,
     maxBytes,
+    manifestSigning: manifestSigningFromEnv(),
     ...(recipients?.length && { encryption: { recipients: parseRecipients(recipients) } }),
   };
 };
@@ -472,6 +484,7 @@ const commandDoctor = async (): Promise<number> => {
     storage,
     maxBytes,
     rpoMs,
+    manifestSigning: manifestSigningFromEnv(),
   });
   const failed = checks.some((check) => check.status === "fail");
   emit(
