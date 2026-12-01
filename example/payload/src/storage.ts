@@ -50,7 +50,7 @@ export const localBackupStorage = (configuredRoot: string): BackupStorageAdapter
         await mkdir(next).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== "EEXIST") throw error;
         });
-      let info;
+      let info: Awaited<ReturnType<typeof lstat>>;
       try {
         info = await lstat(next);
       } catch (error) {
