@@ -1,0 +1,20 @@
+name: payload-backups-playground
+services:
+  postgres:
+    image: postgres:17.6-alpine
+    environment:
+      POSTGRES_DB: payload_backups_dev
+      POSTGRES_USER: backups_dev
+      POSTGRES_PASSWORD: backups_dev_only
+    ports:
+      - "127.0.0.1:${BACKUPS_DB_PORT:-55433}:5432"
+    volumes:
+      - payload_backups_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U backups_dev -d payload_backups_dev"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+volumes:
+  payload_backups_pgdata:

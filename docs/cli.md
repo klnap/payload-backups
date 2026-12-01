@@ -41,6 +41,26 @@ safety floor, integrity checks, or target checks. Delete refusals also apply wit
 `--confirm-target` is a script check. It is accepted in any mode and must match the target
 database, or the command exits 2.
 
+`verify --json` reports `verificationLevel: "integrity-verified"` alongside `verified: true`.
+For encrypted backups the verification reads the ciphertext. Use the
+[verification restore API](database-compatibility.md#verification-levels) for a recovery drill.
+
+Restore requires storage credentials that can conditionally update the coordination state. It
+protects the snapshot from deletion until the restore finishes. If a restore process stops
+abruptly, `list --json` shows the snapshot's `restoreHold` token. Confirm that the restore process
+and its database subprocesses have stopped, then run
+`release-restore-hold <snapshot-id> <token> --yes` with the same storage and namespace settings.
+
+Run `doctor --json --rpo-hours 24` with your storage and namespace settings to report recovery
+status and fail if the latest snapshot exceeds a 24-hour RPO. Backup age is measured from the
+start of the snapshot as a conservative bound on recovery-point age. The report includes the
+snapshot's stored size and commit time when available. Older snapshots may have no commit time.
+
+The latest successful explicit restore records when it finished, its elapsed time from artifact
+read through database restore, and the stored artifact size. Recovery drills report a verification
+level independently. The recorded elapsed time excludes operator confirmation and application
+recovery outside this command.
+
 For direct R2 access, set `PAYLOAD_BACKUPS_R2_ACCOUNT_ID`, `PAYLOAD_BACKUPS_R2_BUCKET`,
 `PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID`, and `PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY`. The CLI uses the
 same R2 adapter and coordination safeguards as the Payload plugin. Set optional
@@ -50,11 +70,23 @@ same R2 adapter and coordination safeguards as the Payload plugin. Set optional
 `create --occurrence-key <id>` records a stable occurrence. Reusing the same identifier skips an
 already completed or in-progress run and refuses an earlier failed or interrupted run. GitHub
 Actions uses this option so workflow retries cannot publish a second snapshot for the same request.
-The `doctor` command currently checks filesystem storage; other snapshot commands accept either
-storage mode.
 
-The restore target comes only from `PAYLOAD_BACKUPS_TARGET_URL`. The CLI never infers a database
-from the source or from the environment of the Payload application.
+## Offline restore
+
+1. Provision an empty PostgreSQL database for recovery, with the extensions needed by the backup.
+   Keep application traffic and other writers away from the target throughout the restore. Use a
+   direct database endpoint, including on managed PostgreSQL.
+2. Set `PAYLOAD_BACKUPS_TARGET_URL` to the target connection URL, with one host, a user and the
+   database name. From an offline recovery runner, run `payload-backups restore <snapshot-id>`
+   with the snapshot's storage settings. Confirm the displayed target and type its database name.
+   In scripts, pass `--yes --confirm-target <database>`. Supply an age identity for encrypted
+   snapshots.
+3. Verify the restored schema and data. When the application is ready to cut over, manually set its
+   `DATABASE_URL` to the restored database.
+
+Preflight refuses user objects and observed client connections. These checks are point-in-time
+observations. Another session can connect between preflight and restore, so the operator must
+maintain isolation for the whole restore window.
 
 ## Doctor checks
 

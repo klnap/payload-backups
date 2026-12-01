@@ -114,6 +114,8 @@ const workflowContents = (appDirectory: string, installDirectory: string) => {
     "          PAYLOAD_BACKUPS_NAMESPACE: ${{ vars.PAYLOAD_BACKUPS_NAMESPACE }}",
     "          PAYLOAD_BACKUPS_MAX_BYTES: ${{ vars.PAYLOAD_BACKUPS_MAX_BYTES }}",
     "          PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS: ${{ secrets.PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS }}",
+    "          PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY: ${{ vars.PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY }}",
+    "          PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY: ${{ secrets.PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY }}",
     "          BACKUP_REQUEST_ID: ${{ inputs.request_id || github.run_id }}",
     '        run: bun run payload-backups create --occurrence-key "$BACKUP_REQUEST_ID"',
     "        working-directory: " + JSON.stringify(workdir),

@@ -9,7 +9,7 @@
 export const SIGNATURE_HEADER = "x-backup-signature";
 export const TIMESTAMP_HEADER = "x-backup-timestamp";
 export const SIGNATURE_WINDOW_SECONDS = 300;
-export const MIN_SECRET_BYTES = 32;
+const MIN_SECRET_BYTES = 32;
 /** Dispatch and schedule-sync messages contain only a small occurrence or cron configuration. */
 export const MAX_SCHEDULER_REQUEST_BYTES = 16 * 1024;
 

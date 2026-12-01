@@ -6,7 +6,7 @@ import {
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import { describe, expect, test } from "bun:test";
-import { cloudflareR2BackupStorage } from "../../src/storage/r2.js";
+import { createR2BackupStorageForTesting } from "../../src/storage/r2/adapter.js";
 import { runStorageContract } from "./contract.js";
 
 const accountId = process.env.R2_TEST_ACCOUNT_ID;
@@ -41,10 +41,10 @@ if (!configured) {
 describe.skipIf(!configured)(
   "R2 storage contract (NOT EXECUTED without R2_TEST_* credentials)",
   () => {
-    runStorageContract(() => cloudflareR2BackupStorage(options()), { listCount: 1_001 });
+    runStorageContract(() => createR2BackupStorageForTesting(options()), { listCount: 1_001 });
 
     test("lists and aborts 100 just-created multipart uploads", async () => {
-      const storage = cloudflareR2BackupStorage(options());
+      const storage = createR2BackupStorageForTesting(options());
       const client = new S3Client({
         region: "auto",
         endpoint: `https://${accountId}.r2.cloudflarestorage.com`,

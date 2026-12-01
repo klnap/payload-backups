@@ -10,11 +10,13 @@ import {
   defineBackupExecutor,
   localBackupExecutor,
 } from "../core/executor.js";
+import type { ManifestSigningOptions } from "../core/manifest.js";
 import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
 import { parseRecipients } from "../encryption/age.js";
+import { BACKUP_JOB_QUEUE } from "../scheduler/payload.js";
 
 export const BACKUP_TASK_SLUG = "payload-backups-run";
-export const BACKUP_QUEUE = "payload-backups";
+export const BACKUP_QUEUE = BACKUP_JOB_QUEUE;
 
 /** Payload-style access function. Only a strict `true` grants access. */
 export type BackupAccessFunction = (args: { req: PayloadRequest }) => boolean | Promise<boolean>;
@@ -38,6 +40,8 @@ export type BackupsPluginOptions = {
    * Omitted means unencrypted artifacts, as before. See docs/encryption.md.
    */
   encryption?: { recipients: string[] };
+  /** Authenticate manifests independently of the storage account. */
+  manifestSigning?: ManifestSigningOptions;
   /**
    * Shared secret with the Cloudflare scheduler Worker, at least 32 bytes. Pass the same value to
    * `cloudflareBackupScheduler`. Enables the signed dispatch route at `/api/payload-backups/dispatch`.
@@ -65,6 +69,7 @@ export type ResolvedBackupsOptions = {
   databaseAdapter: BackupDatabaseAdapter;
   schedule?: { cron: string };
   encryption?: { recipients: string[] };
+  manifestSigning?: ManifestSigningOptions;
   access: { manage?: BackupAccessFunction; download?: BackupAccessFunction };
   executor: BackupExecutorAdapter;
   scheduleSource?: "payload" | "cloudflare-worker" | "github-actions";
@@ -154,7 +159,7 @@ export const resolveBackupsOptions = (
 ): ResolvedBackupsOptions => {
   if (!options.storage) {
     throw new Error(
-      "payload-backups: storage is required when the plugin is enabled. Pass a storage adapter, for example createFilesystemStorage(dir), or set enabled: false.",
+      "payload-backups: storage is required when the plugin is enabled. Pass a storage adapter, for example cloudflareR2BackupStorage(...), or set enabled: false.",
     );
   }
   if (!options.namespace) {
@@ -235,6 +240,7 @@ export const resolveBackupsOptions = (
     encryption: options.encryption && {
       recipients: parseRecipients(options.encryption.recipients),
     },
+    manifestSigning: options.manifestSigning,
     access: options.access ?? {},
   };
 };

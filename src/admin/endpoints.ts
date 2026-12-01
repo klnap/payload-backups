@@ -46,6 +46,7 @@ const withSnapshotErrors = (
         (error.code === "not-committed" ||
           error.code === "pinned" ||
           error.code === "retention-floor" ||
+          error.code === "restore-in-progress" ||
           error.code === "database-engine-mismatch")
       ) {
         return json({ error: error.code }, 409);
@@ -107,7 +108,11 @@ export const backupEndpoints = (): Endpoint[] => [
     method: "post",
     handler: withSnapshotErrors(async (req) => {
       const manifest = await verifyBackup(req.payload, { req, id: snapshotId(req) });
-      return json({ verified: true, snapshotId: manifest.snapshotId });
+      return json({
+        verified: true,
+        snapshotId: manifest.snapshotId,
+        verificationLevel: "integrity-verified",
+      });
     }),
   },
   {

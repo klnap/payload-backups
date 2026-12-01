@@ -48,6 +48,11 @@ Add these repository or organization **Actions secrets**:
 - `PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID`
 - `PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY`
 - `PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS`: optional whitespace-separated age public recipients.
+- `PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY`: optional Ed25519 PEM private key for manifest signing.
+
+To enable signing, set the Actions variable `PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY` to the matching
+public key. Existing workflows need both values in the backup step's environment. Keep the private
+key on the backup runner. See [manifest signing](encryption.md#authenticate-manifests-independently-of-storage).
 
 Add these repository **Actions variables**:
 

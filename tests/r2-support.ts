@@ -31,7 +31,7 @@ import {
   BackupStorageError,
   type StoredObjectInfo,
 } from "../src/core/storage.js";
-import { cloudflareR2BackupStorage } from "../src/storage/r2/adapter.js";
+import { createR2BackupStorageForTesting } from "../src/storage/r2/adapter.js";
 
 export const NS = "r2/prod";
 /** Child holders take a short lease; the parent recovers with a clock past its expiry and the skew margin. */
@@ -462,7 +462,7 @@ export const r2Adapter = (model: FileR2Model, hooks: SdkHooks = {}) => {
   const client = sdkClient(model, hooks);
   return {
     client,
-    storage: cloudflareR2BackupStorage({
+    storage: createR2BackupStorageForTesting({
       accountId: "test-account",
       bucket: "test-bucket",
       accessKeyId: "test-key",

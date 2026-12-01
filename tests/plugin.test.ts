@@ -155,15 +155,28 @@ describe("backups() plugin config", () => {
     }
   });
 
-  test("connection strings with query parameters other than sslmode are refused", () => {
+  test("PostgreSQL connection URLs reject routing overrides and accept explicit TLS files", () => {
     expect(() => libpqEnvironment("postgres://u:p@h:5432/d?host=/var/run/pg")).toThrow(
       /parameter "host"/,
     );
     expect(() => libpqEnvironment("postgres://u:p@h:5432/d?port=9999")).toThrow(/parameter "port"/);
     expect(libpqEnvironment("postgres://u:p@h:5432/d?sslmode=require").PGSSLMODE).toBe("require");
     expect(
-      libpqEnvironment("postgres://u:p@h:5432/d?sslmode=require&channel_binding=require"),
-    ).toMatchObject({ PGSSLMODE: "require", PGCHANNELBINDING: "require" });
+      libpqEnvironment(
+        "postgres://u:p@h:5432/d?sslmode=verify-full&channel_binding=require" +
+          "&sslrootcert=%2Ftls%2Fca.pem&sslcert=%2Ftls%2Fclient.pem&sslkey=%2Ftls%2Fclient.key" +
+          "&sslcrl=%2Ftls%2Froot.crl&sslcrldir=%2Ftls%2Fcrls&passfile=%2Fsecrets%2Fpgpass",
+      ),
+    ).toMatchObject({
+      PGSSLMODE: "verify-full",
+      PGCHANNELBINDING: "require",
+      PGSSLROOTCERT: "/tls/ca.pem",
+      PGSSLCERT: "/tls/client.pem",
+      PGSSLKEY: "/tls/client.key",
+      PGSSLCRL: "/tls/root.crl",
+      PGSSLCRLDIR: "/tls/crls",
+      PGPASSFILE: "/secrets/pgpass",
+    });
   });
 
   test("refuses a host task with the same slug", () => {

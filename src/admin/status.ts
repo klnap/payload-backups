@@ -9,7 +9,7 @@ import {
   SnapshotError,
   type SnapshotRecord,
 } from "../core/snapshots.js";
-import { SNAPSHOT_MAX_AGE_MS } from "../doctor/doctor.js";
+import { SNAPSHOT_MAX_AGE_MS } from "../core/health.js";
 import { reportIncident, resolveIncident } from "../notifications/send.js";
 import {
   assertAllowed,
@@ -20,7 +20,7 @@ import {
 import { BACKUP_TASK_SLUG, type ResolvedBackupsOptions } from "../plugin/options.js";
 import { payloadBackupScheduler } from "../scheduler/payload.js";
 
-export type BackupHealth = "healthy" | "degraded" | "failing" | "unknown";
+type BackupHealth = "healthy" | "degraded" | "failing" | "unknown";
 
 type LastAttempt = {
   status: "queued" | "processing" | "accepted" | "running" | "completed" | "failed" | "unknown";
@@ -73,7 +73,11 @@ const ageSeconds = (iso: string, now: number): number =>
 export const backupStatus = async (req: PayloadRequest) => {
   const options: ResolvedBackupsOptions = optionsOf(req.payload);
   await assertAllowed(req, options.access.download);
-  const ctx = { storage: options.storage, namespace: options.namespace };
+  const ctx = {
+    storage: options.storage,
+    namespace: options.namespace,
+    manifestSigning: options.manifestSigning,
+  };
   const now = Date.now();
 
   let listing: Awaited<ReturnType<typeof planPrune>> | undefined;
@@ -277,7 +281,11 @@ export const snapshotPage = async (
   const options = optionsOf(req.payload);
   await assertAllowed(req, options.access.download);
   const canManage = await allowed(req, options.access.manage);
-  const ctx = { storage: options.storage, namespace: options.namespace };
+  const ctx = {
+    storage: options.storage,
+    namespace: options.namespace,
+    manifestSigning: options.manifestSigning,
+  };
   const plan = await planPrune(ctx);
   const removal = new Set(plan.delete.map((record) => record.manifest.snapshotId));
   const ordered = [...plan.listing.completed].sort(newestFirst);

@@ -7,8 +7,7 @@ import { rm } from "node:fs/promises";
  * The CLI streams in 64 KiB chunks, so memory does not grow with the artifact. Tested with age
  * v1.3.2; any v1.x release reads the same format. Install age on the host and keep it on PATH.
  */
-export const AGE_FORMAT = "age-v1";
-export const AGE_TESTED_VERSION = "v1.3.2";
+const AGE_TESTED_VERSION = "v1.3.2";
 
 export class EncryptionError extends Error {
   readonly code:
@@ -137,7 +136,7 @@ const runAge = (
   });
 
 /** Fails early when the age CLI is missing or not a v1 release. */
-export const assertAgeAvailable = (): Promise<void> =>
+const assertAgeAvailable = (): Promise<void> =>
   new Promise((resolve, reject) => {
     execFile("age", ["--version"], { timeout: 10_000 }, (error, stdout) => {
       if (error || !/^v1\.\d+\.\d+$/.test(stdout.trim())) {

@@ -245,3 +245,15 @@ stays at one, and the 16-entry `recent` history is fixed in size.
   event-loop turns before each virtual step, so a seed is not guaranteed to replay the same event order. Event counts
   vary by a few events between runs. Every explored schedule is still checked.
 - **Filesystem lock.** A crashed writer leaves `<key>.lock`; conditional writes then fail `busy` until it is removed.
+## Restore holds
+
+Restore and verification drills claim their snapshot in the authoritative coordination object before
+reading the artifact. The claim survives namespace lease expiry and process exit. Prune, capacity
+reduction and explicit deletion preserve the snapshot while the hold exists. Other snapshots
+continue through normal retention.
+
+The stored snapshot status is `restoring` until the claim is released. Older runners refuse to
+interpret state with this status, so use the same compatible package version for all operations
+in the namespace during a restore. The normal committed state is readable again after release.
+A restore runner needs conditional write access to the coordination object. After an interrupted
+restore, recover the hold using the [CLI procedure](cli.md).

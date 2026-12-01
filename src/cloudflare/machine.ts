@@ -13,11 +13,11 @@ import {
 } from "../scheduler/protocol.js";
 
 /** Upper bound on occurrences counted in one wake, so a very long outage stays bounded. */
-export const MAX_OCCURRENCE_SCAN = 1_000_000;
+const MAX_OCCURRENCE_SCAN = 1_000_000;
 
 export type Schedule = { cron: string; namespace: string };
 
-export type PendingOccurrence = {
+type PendingOccurrence = {
   key: string;
   namespace: string;
   scheduledFor: number;

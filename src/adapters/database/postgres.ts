@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import type { BackupDatabaseAdapter, DatabaseSource } from "../../core/database.js";
 
@@ -7,13 +8,36 @@ const run = promisify(execFile);
 /** Dumps and restores can run long. Each native process has its own bounded timeout. */
 const PROCESS_TIMEOUT_MS = 60 * 60 * 1000;
 
+const CONNECTION_PARAMETERS = new Map([
+  ["channel_binding", "PGCHANNELBINDING"],
+  ["passfile", "PGPASSFILE"],
+  ["sslmode", "PGSSLMODE"],
+  ["sslrootcert", "PGSSLROOTCERT"],
+  ["sslcert", "PGSSLCERT"],
+  ["sslkey", "PGSSLKEY"],
+  ["sslcrl", "PGSSLCRL"],
+  ["sslcrldir", "PGSSLCRLDIR"],
+]);
+
+/** Keep process startup settings separate from libpq connection parameters. */
+const toolEnvironment = (): NodeJS.ProcessEnv => ({
+  PATH: process.env.PATH,
+  SystemRoot: process.env.SystemRoot,
+  NODE_ENV: process.env.NODE_ENV,
+});
+
 export type PostgresSource = DatabaseSource;
 
-export class PostgresBackupError extends Error {
-  readonly code: "unsupported-url" | "tool-failed" | "target-not-empty" | "archive-invalid";
+class PostgresBackupError extends Error {
+  readonly code:
+    | "unsupported-url"
+    | "tool-failed"
+    | "target-not-empty"
+    | "target-in-use"
+    | "archive-invalid";
 
-  constructor(code: PostgresBackupError["code"], message: string) {
-    super(message);
+  constructor(code: PostgresBackupError["code"], message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "PostgresBackupError";
     this.code = code;
   }
@@ -41,18 +65,17 @@ export const libpqEnvironment = (connectionString: string): Record<string, strin
   const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
   if (database) env.PGDATABASE = database;
   for (const key of url.searchParams.keys()) {
-    if (key !== "sslmode" && key !== "channel_binding") {
+    const variable = CONNECTION_PARAMETERS.get(key);
+    if (!variable) {
       // Query parameters such as host or port can redirect the connection away from the checked target.
       throw new PostgresBackupError(
         "unsupported-url",
         `Connection string parameter "${key}" is not supported by backups.`,
       );
     }
+    const value = url.searchParams.get(key);
+    if (value) env[variable] = value;
   }
-  const sslmode = url.searchParams.get("sslmode");
-  if (sslmode) env.PGSSLMODE = sslmode;
-  const channelBinding = url.searchParams.get("channel_binding");
-  if (channelBinding) env.PGCHANNELBINDING = channelBinding;
   return env;
 };
 
@@ -68,9 +91,10 @@ const exec = async (
   connectionString: string,
   signal?: AbortSignal,
 ): Promise<{ stdout: string; stderr: string }> => {
+  const connection = libpqEnvironment(connectionString);
   try {
     const { stdout, stderr } = await run(file, args, {
-      env: { ...process.env, ...libpqEnvironment(connectionString), PGCONNECT_TIMEOUT: "10" },
+      env: { ...toolEnvironment(), ...connection, PGCONNECT_TIMEOUT: "10" },
       timeout: PROCESS_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
       signal,
@@ -79,7 +103,7 @@ const exec = async (
   } catch (error) {
     const failure = error as { stderr?: unknown; message?: unknown };
     const stderr = typeof failure.stderr === "string" ? failure.stderr : "";
-    const password = libpqEnvironment(connectionString).PGPASSWORD;
+    const password = connection.PGPASSWORD;
     const detail = stderr
       .split("\n")
       .filter((line) => line.trim() !== "")
@@ -100,7 +124,7 @@ const exec = async (
  * Creates a custom-format archive of the whole database. Use `schema` to narrow the scope when
  * several applications share one database. The dump is one repeatable-read transaction.
  */
-export const dumpPostgres = async (
+const dumpPostgres = async (
   source: PostgresSource,
   outputFile: string,
   options: { schema?: string; signal?: AbortSignal } = {},
@@ -128,12 +152,6 @@ export const restorePostgres = async (
   options: { signal?: AbortSignal } = {},
 ): Promise<void> => {
   options.signal?.throwIfAborted();
-  if (!(await isEmptyPostgresDatabase(target))) {
-    throw new PostgresBackupError(
-      "target-not-empty",
-      `Target ${redactedTarget(target.connectionString)} already contains user objects. Restore into a fresh database.`,
-    );
-  }
   const database = libpqEnvironment(target.connectionString).PGDATABASE;
   if (!database) {
     throw new PostgresBackupError(
@@ -141,11 +159,24 @@ export const restorePostgres = async (
       "Restore target must name a database in its connection string.",
     );
   }
+  const { empty, idle } = await inspectPostgresRestoreTarget(target);
+  if (!empty) {
+    throw new PostgresBackupError(
+      "target-not-empty",
+      `Target ${redactedTarget(target.connectionString)} already contains user objects. Restore into a fresh database.`,
+    );
+  }
+  if (!idle) {
+    throw new PostgresBackupError(
+      "target-in-use",
+      `Target ${redactedTarget(target.connectionString)} has other database clients. Disconnect them before restoring.`,
+    );
+  }
   await exec(
     "pg_restore",
     [
       "--dbname",
-      database,
+      `postgresql:///${encodeURIComponent(database)}`,
       "--no-owner",
       "--no-privileges",
       "--single-transaction",
@@ -162,6 +193,7 @@ export const restorePostgres = async (
 export const listPostgresArchive = async (archiveFile: string): Promise<number> => {
   return new Promise<number>((resolve, reject) => {
     const child = spawn("pg_restore", ["--list", archiveFile], {
+      env: toolEnvironment(),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let entries = 0;
@@ -230,7 +262,7 @@ export const listPostgresArchive = async (archiveFile: string): Promise<number> 
   });
 };
 
-export const postgresServerVersion = async (source: PostgresSource): Promise<string> => {
+const postgresServerVersion = async (source: PostgresSource): Promise<string> => {
   const { stdout } = await exec(
     "psql",
     ["--no-password", "-tAX", "-c", "show server_version"],
@@ -243,13 +275,70 @@ export const postgresServerVersion = async (source: PostgresSource): Promise<str
   return version;
 };
 
-export const postgresToolVersion = async (): Promise<string> => {
-  const { stdout } = await run("pg_dump", ["--version"], { timeout: 10_000 });
+const postgresToolVersion = async (): Promise<string> => {
+  const { stdout } = await run("pg_dump", ["--version"], {
+    env: toolEnvironment(),
+    timeout: 10_000,
+  });
   return stdout.trim();
 };
 
-/** True when no user-created database objects remain in the target database. */
-export const isEmptyPostgresDatabase = async (source: PostgresSource): Promise<boolean> => {
+/** Provision a new database for a drill. Only a database created by this call is dropped. */
+export const withPostgresVerificationDatabase = async <T>(
+  server: PostgresSource,
+  verify: (target: PostgresSource) => Promise<T>,
+): Promise<T> => {
+  const { connectionString } = server;
+  const connection = libpqEnvironment(connectionString);
+  if (!connection.PGHOST || !connection.PGUSER || !connection.PGDATABASE) {
+    throw new PostgresBackupError(
+      "unsupported-url",
+      "A verification server URL must name its host, user and maintenance database.",
+    );
+  }
+  const name = `pb_verify_${randomUUID().replaceAll("-", "")}`;
+  const url = new URL(connectionString);
+  url.pathname = `/${name}`;
+  const sql = (statement: string) =>
+    exec(
+      "psql",
+      ["--no-password", "-X", "-v", "ON_ERROR_STOP=1", "-c", statement],
+      connectionString,
+    );
+
+  try {
+    await sql(`CREATE DATABASE "${name}" TEMPLATE template0`);
+  } catch (error) {
+    throw new PostgresBackupError(
+      "tool-failed",
+      `Could not confirm creation of verification database "${name}". Inspect it on the verification server.`,
+      { cause: error },
+    );
+  }
+  let outcome: { value: T } | { error: unknown };
+  try {
+    outcome = { value: await verify({ connectionString: url.href }) };
+  } catch (error) {
+    outcome = { error };
+  }
+  try {
+    await sql(`DROP DATABASE "${name}" WITH (FORCE)`);
+  } catch (error) {
+    const cleanup = new PostgresBackupError(
+      "tool-failed",
+      `Could not drop verification database "${name}". Inspect it on the verification server.`,
+      { cause: error },
+    );
+    if ("error" in outcome) {
+      throw new AggregateError([outcome.error, cleanup], cleanup.message);
+    }
+    throw cleanup;
+  }
+  if ("error" in outcome) throw outcome.error;
+  return outcome.value;
+};
+
+const inspectPostgresRestoreTarget = async (source: PostgresSource) => {
   const { stdout } = await exec(
     "psql",
     [
@@ -284,12 +373,19 @@ export const isEmptyPostgresDatabase = async (source: PostgresSource): Promise<b
         "OR EXISTS (SELECT 1 FROM pg_foreign_data_wrapper) " +
         "OR EXISTS (SELECT 1 FROM pg_user_mapping) " +
         "OR EXISTS (SELECT 1 FROM pg_default_acl) " +
-        "OR EXISTS (SELECT 1 FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())))",
+        "OR EXISTS (SELECT 1 FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()))), " +
+        "NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() " +
+        "AND pid <> pg_backend_pid() AND (backend_type = 'client backend' OR backend_type IS NULL))",
     ],
     source.connectionString,
   );
-  return stdout.trim() === "t";
+  const [empty, idle] = stdout.trim().split("|");
+  return { empty: empty === "t", idle: idle === "t" };
 };
+
+/** True when no user-created database objects remain in the target database. */
+export const isEmptyPostgresDatabase = async (source: PostgresSource): Promise<boolean> =>
+  (await inspectPostgresRestoreTarget(source)).empty;
 
 /** First-party PostgreSQL implementation of the database adapter contract. */
 export const postgresBackupDatabase: BackupDatabaseAdapter = {

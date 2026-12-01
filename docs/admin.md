@@ -49,8 +49,8 @@ Delete needs `access.manage`. Users without it do not see the Delete action.
 
 ## Restore
 
-The Admin has no restore action by design. Restore stays in the standalone CLI, which restores only
-into an empty target database.
+Use the [standalone CLI](cli.md#offline-restore) for offline recovery into a newly provisioned,
+empty PostgreSQL database. The operator verifies the data and switches the application connection.
 
 ## Remote execution
 

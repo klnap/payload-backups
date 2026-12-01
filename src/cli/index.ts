@@ -14,7 +14,8 @@ import {
   DEFAULT_WORKER_NAME,
   generateCloudflareProject,
 } from "../cloudflare/generator.js";
-import { type BackupManifest, sha256File } from "../core/manifest.js";
+import { clearRestoreHold, SNAPSHOT_ID } from "../core/coordination.js";
+import { type BackupManifest, type ManifestSigningOptions, sha256File } from "../core/manifest.js";
 import { runBackupOccurrence } from "../core/occurrence.js";
 import { applyReconcile, hasWork, needsOperator, planReconcile } from "../core/reconcile.js";
 import {
@@ -61,7 +62,9 @@ Commands:
   cleanup [--dry-run]         Abort expired reservations and remove orphaned uploads (or only show the plan)
   reconcile [--dry-run]       Classify unresolved storage obligations, then resolve the provably safe ones
                               (exit 1 when an operator must intervene; the plan prints each procedure)
-  restore <id>                Restore into an empty target database (confirm by typing its name)
+  restore <id>                Offline restore into a fresh, isolated PostgreSQL database
+  release-restore-hold <id> <token> --yes
+                              Release a hold after confirming that its restore process has stopped
   doctor                      Read-only health checks
   init cloudflare [--name <name>] [--dir <dir>] [--overwrite]
                               Generate the Cloudflare scheduler Worker project (default name
@@ -73,6 +76,7 @@ Options:
   --storage-dir <path>      Filesystem storage root (env: PAYLOAD_BACKUPS_STORAGE_DIR)
   --namespace <ns>          Installation namespace (env: PAYLOAD_BACKUPS_NAMESPACE)
   --max-bytes <n>           Optional storage budget in decimal bytes (create, doctor)
+  --rpo-hours <hours>       Fail doctor when backup age exceeds this objective
   --occurrence-key <key>    Stable execution ID (create; retries of this request reuse it)
   --root <path>             Git repository root for init github-actions
   --path <path>             Workflow path under .github/workflows/
@@ -84,7 +88,7 @@ Options:
 
 Environment:
   PAYLOAD_BACKUPS_DATABASE_URL   Source database for create
-  PAYLOAD_BACKUPS_TARGET_URL     Restore target. Must name an empty database.
+  PAYLOAD_BACKUPS_TARGET_URL     Restore target URL with an explicit host, user and database
   PAYLOAD_BACKUPS_R2_ACCOUNT_ID, PAYLOAD_BACKUPS_R2_BUCKET
   PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID, PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY
   PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS  Optional whitespace-separated age recipients
@@ -101,6 +105,7 @@ const parsed = (() => {
         "storage-dir": { type: "string" },
         namespace: { type: "string" },
         "max-bytes": { type: "string" },
+        "rpo-hours": { type: "string" },
         "occurrence-key": { type: "string" },
         "confirm-target": { type: "string" },
         identity: { type: "string" },
@@ -141,6 +146,17 @@ const requireEnv = (name: string): string => {
   const value = process.env[name];
   if (!value) throw new UsageError(`${name} is not set.`);
   return value;
+};
+
+const manifestSigningFromEnv = (): ManifestSigningOptions | undefined => {
+  const publicKey = process.env.PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY;
+  const privateKey = process.env.PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY || undefined;
+  if (!publicKey && privateKey) {
+    throw new UsageError(
+      "PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY requires PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY.",
+    );
+  }
+  return publicKey ? { publicKey, privateKey } : undefined;
 };
 
 const contextFromOptions = (): SnapshotContext => {
@@ -188,6 +204,7 @@ const contextFromOptions = (): SnapshotContext => {
       : createFilesystemStorage(root!),
     namespace,
     maxBytes,
+    manifestSigning: manifestSigningFromEnv(),
     ...(recipients?.length && { encryption: { recipients: parseRecipients(recipients) } }),
   };
 };
@@ -266,11 +283,16 @@ const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
   }
   const targetUrl = requireEnv("PAYLOAD_BACKUPS_TARGET_URL");
   const target: PostgresSource = { connectionString: targetUrl };
-  const database = libpqEnvironment(targetUrl).PGDATABASE;
-  if (!database) throw new UsageError("PAYLOAD_BACKUPS_TARGET_URL must name a database.");
+  const { PGHOST: host, PGUSER: user, PGDATABASE: database } = libpqEnvironment(targetUrl);
+  if (!host || host.includes(",") || !user || !database) {
+    throw new UsageError("PAYLOAD_BACKUPS_TARGET_URL must name one host, a user and a database.");
+  }
   const confirmTarget = values["confirm-target"];
   if (confirmTarget !== undefined && confirmTarget !== database) {
     throw new UsageError(`--confirm-target does not match the target database. Nothing changed.`);
+  }
+  if (values.yes && confirmTarget !== database) {
+    throw new UsageError(`--yes needs --confirm-target ${database} for restore. Nothing changed.`);
   }
   const manifest = await verifySnapshot(ctx, id);
   if (manifest.encryption && identity === undefined) {
@@ -289,17 +311,11 @@ const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
     [
       `Source snapshot: ${manifest.snapshotId} (created ${manifest.createdAt}, ${manifest.artifact.size} bytes)`,
       `Target: ${targetName}`,
-      "Verification: passed",
-      "Target is empty: yes",
+      "Integrity check passed.",
+      "Target preflight: empty",
     ].join("\n"),
   );
-  if (values.yes) {
-    if (confirmTarget !== database) {
-      throw new UsageError(
-        `--yes needs --confirm-target ${database} for restore. Nothing changed.`,
-      );
-    }
-  } else {
+  if (!values.yes) {
     await confirmAction({
       yes: false,
       expected: database,
@@ -446,15 +462,28 @@ const commandDelete = async (ctx: SnapshotContext): Promise<number> => {
 
 const commandDoctor = async (): Promise<number> => {
   const root = values["storage-dir"] ?? process.env.PAYLOAD_BACKUPS_STORAGE_DIR;
-  if (!root) throw new UsageError("--storage-dir is required.");
+  const rpoMs =
+    values["rpo-hours"] === undefined
+      ? undefined
+      : Math.round(Number(values["rpo-hours"]) * 3_600_000);
+  if (rpoMs !== undefined && (!Number.isSafeInteger(rpoMs) || rpoMs <= 0)) {
+    throw new UsageError("--rpo-hours must be a positive number of hours.");
+  }
   const namespace = values.namespace ?? process.env.PAYLOAD_BACKUPS_NAMESPACE;
   if (!namespace) throw new UsageError("--namespace is required.");
-  const maxBytes = values["max-bytes"] === undefined ? undefined : Number(values["max-bytes"]);
+  const { storage, maxBytes } = root
+    ? {
+        storage: createFilesystemStorage(root),
+        maxBytes: values["max-bytes"] === undefined ? undefined : Number(values["max-bytes"]),
+      }
+    : contextFromOptions();
   const checks = await runDoctor({
     storageRoot: root,
     namespace,
-    storage: createFilesystemStorage(root),
+    storage,
     maxBytes,
+    rpoMs,
+    manifestSigning: manifestSigningFromEnv(),
   });
   const failed = checks.some((check) => check.status === "fail");
   emit(
@@ -552,13 +581,17 @@ const main = async (): Promise<number> => {
         createdAt: r.manifest.createdAt,
         bytes: r.manifest.artifact.size,
         pinned: r.pinned,
+        ...(r.restoreHold !== undefined && { restoreHold: r.restoreHold }),
       }));
       emit(
         { snapshots: rows, incomplete: incomplete.map((i) => i.id) },
         rows.length === 0
           ? "No completed snapshots."
           : rows
-              .map((r) => `${r.id}  ${r.createdAt}  ${r.bytes} bytes${r.pinned ? "  pinned" : ""}`)
+              .map(
+                (r) =>
+                  `${r.id}  ${r.createdAt}  ${r.bytes} bytes${r.pinned ? "  pinned" : ""}${r.restoreHold ? `  restore hold ${r.restoreHold}` : ""}`,
+              )
               .join("\n") +
               (incomplete.length
                 ? `\nIncomplete (not restorable, cleanup pending): ${incomplete.length}`
@@ -621,7 +654,10 @@ const main = async (): Promise<number> => {
     }
     case "verify": {
       const manifest = await verifySnapshot(contextFromOptions(), positional(1, "id"));
-      emit({ id: manifest.snapshotId, verified: true }, `Verified ${manifest.snapshotId}.`);
+      emit(
+        { id: manifest.snapshotId, verified: true, verificationLevel: "integrity-verified" },
+        `Snapshot ${manifest.snapshotId} integrity verified.`,
+      );
       return 0;
     }
     case "prune":
@@ -644,6 +680,20 @@ const main = async (): Promise<number> => {
       return commandDelete(contextFromOptions());
     case "restore":
       return commandRestore(contextFromOptions());
+    case "release-restore-hold": {
+      const id = positional(1, "id");
+      const token = positional(2, "token");
+      if (!values.yes || !SNAPSHOT_ID.test(id) || !/^[a-f0-9]{32}$/.test(token)) {
+        throw new UsageError(
+          "Pass the exact snapshot ID, its restore hold token and --yes after confirming the restore has stopped.",
+        );
+      }
+      if (!(await clearRestoreHold(contextFromOptions(), id, token))) {
+        throw new UsageError("The token does not match an active restore hold. Nothing changed.");
+      }
+      emit({ released: id }, `Released the restore hold on ${id}.`);
+      return 0;
+    }
     default:
       throw new UsageError(`Unknown command "${command}".`);
   }

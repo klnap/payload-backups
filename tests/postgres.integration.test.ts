@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +21,7 @@ import {
   SnapshotError,
   verifySnapshot,
 } from "../src/core/snapshots.js";
+import { verifySnapshotRestore } from "../src/index.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
@@ -93,6 +96,49 @@ suite("PostgreSQL vertical slice (real database)", () => {
     ...overrides,
   });
 
+  test("backup reads the configured server even when PGHOSTADDR points elsewhere", async () => {
+    if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
+    const suffix = randomUUID().replaceAll("-", "");
+    const database = `pb_src_libpq_${suffix}`;
+    const targetDatabase = `pb_dst_libpq_${suffix}`;
+    const sourceUrl = await createDatabase(database);
+    const otherHost = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_OTHER_HOST;
+    const otherAdmin = new URL(ADMIN_URL);
+    let otherCreated = false;
+
+    try {
+      const target = await createDatabase(targetDatabase);
+      await psql(
+        sourceUrl,
+        "create table origin (marker text); insert into origin values ('source')",
+      );
+      if (otherHost) {
+        otherAdmin.hostname = otherHost;
+        await psql(otherAdmin.href, `create database "${database}"`);
+        otherCreated = true;
+        await psql(
+          withDatabase(otherAdmin.href, database),
+          "create table origin (marker text); insert into origin values ('other')",
+        );
+      }
+
+      const ctx = ctxFor({ namespace: "rt/libpq-environment" });
+      const previousAddress = process.env.PGHOSTADDR;
+      process.env.PGHOSTADDR = otherHost ?? "invalid-numeric-address";
+      const manifest = await createSnapshot(ctx, { connectionString: sourceUrl }).finally(() => {
+        if (previousAddress === undefined) delete process.env.PGHOSTADDR;
+        else process.env.PGHOSTADDR = previousAddress;
+      });
+
+      await restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target });
+      expect((await psql(target, "select marker from origin")).stdout.trim()).toBe("source");
+    } finally {
+      await psql(ADMIN_URL, `drop database if exists "${database}"`);
+      await psql(ADMIN_URL, `drop database if exists "${targetDatabase}"`);
+      if (otherCreated) await psql(otherAdmin.href, `drop database "${database}"`);
+    }
+  });
+
   test("backup, list, verify, and restore into an empty database reproduce data and sequences", async () => {
     const sourceUrl = await createDatabase("pb_src_roundtrip");
     await psql(sourceUrl, FIXTURE_SQL);
@@ -133,6 +179,115 @@ suite("PostgreSQL vertical slice (real database)", () => {
       "select count(*) from information_schema.table_constraints where constraint_type='FOREIGN KEY' and table_name='posts'",
     );
     expect(fk.stdout.trim()).toBe("1");
+  });
+
+  test("a verification restore uses a disposable database and runs application checks", async () => {
+    if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
+    const source = await createDatabase("pb_src_restore_verify");
+    await psql(source, FIXTURE_SQL);
+    await psql(source, "create extension pg_trgm");
+    const ctx = ctxFor({ namespace: "rt/restore-verification" });
+    const manifest = await createSnapshot(ctx, { connectionString: source });
+    const server = { connectionString: ADMIN_URL };
+
+    await expect(verifySnapshotRestore(ctx, manifest.snapshotId, { server })).resolves.toEqual({
+      snapshotId: manifest.snapshotId,
+      level: "restore-verified",
+    });
+
+    const restoredDatabases: string[] = [];
+    const result = await verifySnapshotRestore(ctx, manifest.snapshotId, {
+      server,
+      async checkApplication({ connectionString }) {
+        const name = new URL(connectionString).pathname.slice(1);
+        expect(name).toMatch(/^pb_verify_[a-f0-9]{32}$/);
+        restoredDatabases.push(name);
+        const { stdout } = await psql(
+          connectionString,
+          "select posts.title, users.email, posts_locales.title, _posts_v.version->>'title' " +
+            "from posts join users on author_id = users.id " +
+            "join posts_locales on posts_locales._parent_id = posts.id " +
+            "join _posts_v on _posts_v.parent_id = posts.id",
+        );
+        expect(stdout.trim()).toBe("Hello|a@example.test|Witaj|v1");
+        expect((await psql(connectionString, "select nextval('users_id_seq')")).stdout.trim()).toBe(
+          "3",
+        );
+        expect(
+          (await psql(connectionString, "select similarity('same', 'same')")).stdout.trim(),
+        ).toBe("1");
+      },
+    });
+    expect(result).toEqual({ snapshotId: manifest.snapshotId, level: "application-verified" });
+    const rejected = new Error("Application check failed");
+    await expect(
+      verifySnapshotRestore(ctx, manifest.snapshotId, {
+        server,
+        async checkApplication({ connectionString }) {
+          restoredDatabases.push(new URL(connectionString).pathname.slice(1));
+          throw rejected;
+        },
+      }),
+    ).rejects.toBe(rejected);
+    expect(new Set(restoredDatabases).size).toBe(2);
+    const { stdout } = await psql(
+      ADMIN_URL,
+      "select datname from pg_database where starts_with(datname, 'pb_verify_')",
+    );
+    for (const name of restoredDatabases) expect(stdout).not.toContain(name);
+  });
+
+  test("a blocked pg_dump excludes a concurrent backup and an interrupted dump can retry", async () => {
+    if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
+    const database = `pb_dump_interrupt_${randomUUID().replaceAll("-", "")}`;
+    const source = await createDatabase(database);
+    const ctx = ctxFor({ namespace: "rt/interrupted-dump" });
+    const connection = { connectionString: source };
+
+    try {
+      await psql(source, "create table items (name text); insert into items values ('example')");
+      const blocker = spawn("psql", ["--no-password", "-qtAX", "-v", "ON_ERROR_STOP=1"], {
+        env: { ...process.env, ...libpqEnvironment(source) },
+        stdio: ["pipe", "pipe", "inherit"],
+      });
+      const exited = once(blocker, "close");
+      try {
+        const locked = once(blocker.stdout, "data").then(([chunk]) => String(chunk).trim());
+        blocker.stdin.write("begin; lock table items in access exclusive mode; select 'locked';\n");
+        expect(await Promise.race([locked, exited.then(() => "exited")])).toBe("locked");
+
+        const result = createSnapshot(ctx, connection).catch((error: unknown) => error);
+        const deadline = Date.now() + 5_000;
+        const blockedDump =
+          "from pg_stat_activity where datname = current_database() " +
+          "and application_name = 'pg_dump' and wait_event_type = 'Lock'";
+        let blocked = false;
+        while (Date.now() < deadline && !blocked) {
+          const { stdout } = await psql(source, `select exists (select 1 ${blockedDump})`);
+          blocked = stdout.trim() === "t";
+          if (!blocked) await Bun.sleep(25);
+        }
+        expect(blocked).toBe(true);
+        await expect(createSnapshot(ctx, connection)).rejects.toMatchObject({ code: "busy" });
+        const { stdout } = await psql(source, `select pg_terminate_backend(pid) ${blockedDump}`);
+        expect(stdout.trim()).toBe("t");
+        expect(await result).toMatchObject({
+          code: "tool-failed",
+          message: expect.stringMatching(/^pg_dump failed/),
+        });
+        expect(await listSnapshots(ctx)).toMatchObject({ completed: [], incomplete: [] });
+      } finally {
+        blocker.stdin.end();
+        await exited;
+      }
+
+      const saved = await createSnapshot(ctx, connection);
+      expect(
+        (await listSnapshots(ctx)).completed.map(({ manifest }) => manifest.snapshotId),
+      ).toEqual([saved.snapshotId]);
+    } finally {
+      await psql(ADMIN_URL, `drop database "${database}" with (force)`);
+    }
   });
 
   test("a missing coordination state refuses listing when an uncommitted artifact exists", async () => {
@@ -190,6 +345,43 @@ suite("PostgreSQL vertical slice (real database)", () => {
       name: "PostgresBackupError",
       code: "target-not-empty",
     });
+  });
+
+  test("restore refuses an empty target with a connected client and succeeds after disconnect", async () => {
+    const source = await createDatabase("pb_src_restore_connected");
+    const target = await createDatabase("pb_dst_restore_connected");
+    await psql(source, "create table restored (marker text); insert into restored values ('ok')");
+    const ctx = ctxFor({ namespace: "rt/restore-connected" });
+    const manifest = await createSnapshot(ctx, { connectionString: source });
+    const client = spawn("psql", ["--no-password", "-qtAX", "-v", "ON_ERROR_STOP=1"], {
+      env: { ...process.env, ...libpqEnvironment(target) },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const exited = once(client, "close");
+    try {
+      const connected = once(client.stdout, "data").then(([chunk]) => String(chunk).trim());
+      client.stdin.write("select 'connected';\n");
+      expect(await Promise.race([connected, exited.then(() => "exited")])).toBe("connected");
+      await expect(
+        restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
+      ).rejects.toMatchObject({ code: "target-in-use" });
+    } finally {
+      client.stdin.end();
+      await exited;
+    }
+
+    await restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target });
+    expect((await psql(target, "select marker from restored")).stdout.trim()).toBe("ok");
+  });
+
+  test("restore treats connection-string punctuation in database names literally", async () => {
+    const source = await createDatabase("pb_src_restore_literal");
+    const target = await createDatabase("pb_restore='literal");
+    await psql(source, "create table restored (marker text); insert into restored values ('ok')");
+    const ctx = ctxFor({ namespace: "rt/restore-literal" });
+    const manifest = await createSnapshot(ctx, { connectionString: source });
+    await restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target });
+    expect((await psql(target, "select marker from restored")).stdout.trim()).toBe("ok");
   });
 
   test("restore refuses a target with non-table user objects before reading the archive", async () => {

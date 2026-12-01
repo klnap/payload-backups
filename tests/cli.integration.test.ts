@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 const run = promisify(execFile);
@@ -18,6 +20,10 @@ const NAMESPACE = "cli/prod";
 type Result = { code: number; stdout: string; stderr: string };
 
 suite("payload-backups CLI against a real PostgreSQL database", () => {
+  const keys = generateKeyPairSync("ed25519", {
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
   let dir: string;
   let storageDir: string;
   let createdSha = "";
@@ -37,7 +43,13 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
         NAMESPACE,
         ...(json ? ["--json"] : []),
       ],
-      { env: { ...process.env, ...env } },
+      {
+        env: {
+          ...process.env,
+          PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY: keys.publicKey,
+          ...env,
+        },
+      },
     ).then(
       (r) => ({ code: 0, stdout: r.stdout, stderr: r.stderr }),
       (e: { code: number; stdout: string; stderr: string }) => ({
@@ -83,7 +95,10 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
   });
 
   test("create, list, verify, prune dry-run, pin and unpin", async () => {
-    const created = await cli(["create"], { PAYLOAD_BACKUPS_DATABASE_URL: source });
+    const created = await cli(["create"], {
+      PAYLOAD_BACKUPS_DATABASE_URL: source,
+      PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY: keys.privateKey,
+    });
     expect(created.code).toBe(0);
     expect(created.stdout).not.toContain("postgres://");
     const id = JSON.parse(created.stdout).id as string;
@@ -92,7 +107,10 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
     const listed = JSON.parse((await cli(["list"])).stdout) as { snapshots: { id: string }[] };
     expect(listed.snapshots.map((s) => s.id)).toEqual([id]);
 
-    expect(JSON.parse((await cli(["verify", id])).stdout).verified).toBe(true);
+    expect(JSON.parse((await cli(["verify", id])).stdout)).toMatchObject({
+      verified: true,
+      verificationLevel: "integrity-verified",
+    });
     expect(JSON.parse((await cli(["prune", "--dry-run"])).stdout)).toEqual({
       delete: [],
       reclaimableBytes: 0,
@@ -151,6 +169,27 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
     expect(wrongName.code).toBe(2);
     expect(wrongName.stderr).toContain("does not match");
 
+    const client = spawn("psql", ["--no-password", "-qtAX", "-v", "ON_ERROR_STOP=1"], {
+      env: { ...process.env, ...libpqEnvironment(target) },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const closed = once(client, "close");
+    const queryClient = async (label: string) => {
+      const output = once(client.stdout, "data").then(([chunk]) => String(chunk).trim());
+      client.stdin.write(`select '${label}';\n`);
+      return Promise.race([output, closed.then(() => "closed")]);
+    };
+    try {
+      expect(await queryClient("connected")).toBe("connected");
+      const refused = await cli(["restore", id, "--yes", "--confirm-target", "c_cli_dst"], env);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("has other database clients");
+      expect(await queryClient("still connected")).toBe("still connected");
+    } finally {
+      client.stdin.end();
+      await closed;
+    }
+
     const restored = await cli(["restore", id, "--yes", "--confirm-target", "c_cli_dst"], env);
     expect(restored.code).toBe(0);
     expect(restored.stdout).not.toContain("postgres://");
@@ -183,6 +222,28 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
     expect(status["tool:psql"]).toBe("ok");
     expect(status["snapshot:latest"]).toBe("ok");
     expect(status.lease).toBe("ok");
+    const snapshotId = JSON.parse((await cli(["list"])).stdout).snapshots[0].id;
+    expect(report.checks).toContainEqual(
+      expect.objectContaining({
+        name: "restore:latest",
+        status: "ok",
+        details: {
+          snapshotId,
+          completedAt: expect.any(String),
+          durationMs: expect.any(Number),
+          bytes: expect.any(Number),
+        },
+      }),
+    );
+    expect(report.checks.find((check) => check.name === "snapshot:latest")).toMatchObject({
+      details: { snapshotId, committedAt: expect.any(String), bytes: expect.any(Number) },
+    });
+
+    const overdue = await cli(["doctor", "--rpo-hours", "0.000001"]);
+    expect(overdue.code).toBe(1);
+    expect(JSON.parse(overdue.stdout).checks).toContainEqual(
+      expect.objectContaining({ name: "snapshot:latest", status: "fail" }),
+    );
   });
 
   test("doctor fails with exit 1 and remediation when pg_dump is missing from PATH", async () => {

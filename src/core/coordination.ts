@@ -47,7 +47,7 @@ export class LeaseError extends Error {
   }
 }
 
-export type LeaseRecord = {
+type LeaseRecord = {
   owner: string;
   token: string;
   acquiredAt: number;
@@ -68,14 +68,26 @@ export type SnapshotState =
       /** Manifest text, so a recovering holder can finish the snapshot. Absent: a landed artifact stays charged. */
       manifest?: string;
     }
-  | {
-      status: "committed";
-      createdAt: number;
-      bytes: number;
-      manifestSha256: string;
-      pinned: boolean;
-    }
+  | PublishedSnapshot
   | { status: "deleting"; createdAt: number; bytes: number; pinned: boolean };
+
+type PublishedSnapshot = {
+  createdAt: number;
+  committedAt?: number;
+  bytes: number;
+  manifestSha256: string;
+  pinned: boolean;
+} & ({ status: "committed"; restoreHold?: never } | { status: "restoring"; restoreHold: string });
+
+export const isPublishedSnapshot = (entry?: SnapshotState): entry is PublishedSnapshot =>
+  entry?.status === "committed" || entry?.status === "restoring";
+
+export type RestoreReport = {
+  snapshotId: string;
+  completedAt: number;
+  durationMs: number;
+  bytes: number;
+};
 
 export type NamespaceState = {
   /** Random per write. Identifies this write in the object and in later writes' `recent` history. */
@@ -85,6 +97,7 @@ export type NamespaceState = {
   epoch: number;
   lease: LeaseRecord | undefined;
   snapshots: Record<string, SnapshotState>;
+  lastRestore?: RestoreReport;
 };
 
 /** A change applied under the lease. The lease check always runs before the change. */
@@ -94,6 +107,7 @@ export type StateChange =
   | { type: "abort"; snapshotId: string }
   | { type: "delete"; snapshotId: string }
   | { type: "purge"; snapshotId: string }
+  | { type: "hold-restore"; snapshotId: string; token: string }
   | { type: "pin"; snapshotId: string; pinned: boolean };
 
 /** Checked against the freshest state inside the write loop. Throw to refuse the write. */
@@ -172,13 +186,21 @@ const validSnapshot = (entry: unknown): boolean => {
   const e = entry as Record<string, unknown> | null;
   if (typeof e !== "object" || e === null) return false;
   if (typeof e.pinned !== "boolean" || !isCount(e.createdAt) || !isCount(e.bytes)) return false;
+  if (e.status === "restoring") {
+    if (typeof e.restoreHold !== "string" || !/^[a-f0-9]{32}$/.test(e.restoreHold)) return false;
+  } else if (e.restoreHold !== undefined) return false;
   switch (e.status) {
     case "reserved":
       return (
         isCount(e.reservedUntil) && (e.manifest === undefined || typeof e.manifest === "string")
       );
     case "committed":
-      return typeof e.manifestSha256 === "string" && /^[a-f0-9]{64}$/.test(e.manifestSha256);
+    case "restoring":
+      return (
+        typeof e.manifestSha256 === "string" &&
+        /^[a-f0-9]{64}$/.test(e.manifestSha256) &&
+        (e.committedAt === undefined || isCount(e.committedAt))
+      );
     case "deleting":
       return true;
     default:
@@ -204,11 +226,24 @@ const parseState = (text: string): NamespaceState => {
         ([id, entry]) => SNAPSHOT_ID.test(id) && validSnapshot(entry),
       ),
     value.lease !== undefined && !validLease(value.lease),
+    value.lastRestore !== undefined && !validRestoreReport(value.lastRestore),
   ];
   if (invalid.some(Boolean)) {
     throw new Error("Malformed coordination state.");
   }
   return value as NamespaceState;
+};
+
+const validRestoreReport = (report: unknown): boolean => {
+  if (typeof report !== "object" || report === null) return false;
+  const { snapshotId, completedAt, durationMs, bytes } = report as Record<string, unknown>;
+  return (
+    typeof snapshotId === "string" &&
+    SNAPSHOT_ID.test(snapshotId) &&
+    isCount(completedAt) &&
+    isCount(durationMs) &&
+    isCount(bytes)
+  );
 };
 
 /** The authoritative object and its ETag. `etag` is undefined while no object exists. */
@@ -387,6 +422,7 @@ const applyChange = (
   const prior = snapshots[id];
   switch (change.type) {
     case "reserve":
+      if (prior?.status === "restoring") return undefined;
       snapshots[id] = {
         status: "reserved",
         createdAt: now,
@@ -398,12 +434,13 @@ const applyChange = (
       break;
     case "commit":
       // Already published: a second writer must not apply the same commit again.
-      if (prior?.status === "committed") return undefined;
+      if (isPublishedSnapshot(prior)) return undefined;
       // Publication requires this holder's reservation: a commit without one would publish unreserved bytes.
       if (prior?.status !== "reserved") return undefined;
       snapshots[id] = {
         status: "committed",
         createdAt: prior?.createdAt ?? now,
+        committedAt: now,
         bytes: change.bytes,
         manifestSha256: change.manifestSha256,
         pinned: prior?.pinned ?? false,
@@ -427,11 +464,44 @@ const applyChange = (
       delete snapshots[id];
       break;
     case "pin":
-      if (prior?.status !== "committed") return undefined;
+      if (!isPublishedSnapshot(prior)) return undefined;
       snapshots[id] = { ...prior, pinned: change.pinned };
+      break;
+    case "hold-restore":
+      if (prior?.status !== "committed") return undefined;
+      snapshots[id] = { ...prior, status: "restoring", restoreHold: change.token };
       break;
   }
   return { ...state, snapshots };
+};
+
+/** Releasing a specific claim may race a mutation. CAS preserves changes made by either writer. */
+export const clearRestoreHold = async (
+  ctx: LeaseContext,
+  snapshotId: string,
+  token: string,
+  report?: RestoreReport,
+): Promise<boolean> => {
+  if (ctx.storage.coordinationSafe !== true) {
+    throw new LeaseError(
+      "unsafe-storage",
+      "Releasing a restore hold requires safe conditional writes.",
+    );
+  }
+  const updated = await transition(ctx.storage, ctx.namespace, async (state) => {
+    const snapshot = state.snapshots[snapshotId];
+    if (snapshot?.status !== "restoring" || snapshot.restoreHold !== token) return undefined;
+    const snapshots = {
+      ...state.snapshots,
+      [snapshotId]: { ...snapshot, status: "committed" as const, restoreHold: undefined },
+    };
+    const lastRestore =
+      report && report.completedAt >= (state.lastRestore?.completedAt ?? 0)
+        ? report
+        : state.lastRestore;
+    return { ...state, snapshots, lastRestore };
+  });
+  return updated !== undefined;
 };
 
 /**

@@ -1,6 +1,6 @@
 # @klnap/payload-backups
 
-Back up PostgreSQL databases from Payload CMS to Cloudflare R2, with verified snapshots and guarded restore. Initial release `0.1.0` is prepared but unpublished.
+Back up PostgreSQL databases from Payload CMS to Cloudflare R2, with verified snapshots and guarded restore.
 
 ## Quick start
 
@@ -22,7 +22,7 @@ plugins: [
 ],
 ```
 
-## Status
+## Features
 
 The package provides:
 
@@ -47,13 +47,13 @@ The package provides:
   `cleanup`, `delete`, `restore`, `reconcile`, `doctor`, `init cloudflare` and `init github-actions`. See
   [the CLI guide](https://github.com/klnap/payload-backups/blob/main/docs/cli.md).
 
-Initial first-party support: PostgreSQL (including Neon) and Cloudflare R2. Payload Jobs and Cloudflare Workers
-are supported schedulers. MongoDB, SQLite, libSQL/Turso and D1 are deferred. The plugin uses PostgreSQL dump and
-restore for its first-party database path; `BackupDatabaseAdapter`, `BackupStorageAdapter` and
-`BackupSchedulerAdapter` remain public extension contracts.
+First-party integrations support PostgreSQL (including Neon), Cloudflare R2, Payload Jobs and Cloudflare Workers.
+The plugin uses PostgreSQL dump and restore for its first-party database path. `BackupDatabaseAdapter`,
+`BackupStorageAdapter` and `BackupExecutorAdapter` are public extension contracts.
 
-Database, storage, scheduler and executor adapter contracts remain public extension points. The
-CLI also generates a GitHub Actions workflow for applications that need independent execution.
+The CLI can generate a GitHub Actions workflow for applications that need independent execution. See
+[the 0.2 migration guide](https://github.com/klnap/payload-backups/blob/main/docs/migration-0.2.md) for
+the intentional public API changes in that version.
 
 ## Installation
 
@@ -91,6 +91,43 @@ Admin dispatch reports asynchronous GitHub run state; API acceptance is not a co
 Configure the workflow and protected runner secrets with
 [the GitHub Actions guide](https://github.com/klnap/payload-backups/blob/main/docs/github-actions.md).
 
+## Payload job queue
+
+The plugin queues its task on `BACKUP_JOB_QUEUE`. Payload supports queue-filtered `jobs.autoRun` and
+`payload.jobs.run`; use the exported constant when configuring a dedicated backup runner so it polls
+the backup queue instead of the default queue or unrelated application queues:
+
+```ts
+import { buildConfig } from "payload";
+import { BACKUP_JOB_QUEUE, backups } from "@klnap/payload-backups";
+
+export default buildConfig({
+  plugins: [backups({ storage, namespace: "acme/production", schedule: { cron: "0 2 * * *" } })],
+  jobs: {
+    autoRun: [{ cron: "* * * * *", queue: BACKUP_JOB_QUEUE }],
+  },
+});
+```
+
+Payload applications that run jobs manually can also pass it to `payload.jobs.run({ queue })`.
+
+## PostgreSQL connections
+
+Configure the host, port, user and database in the source and restore URLs. The native backup and
+restore tools use an isolated environment. Move any settings previously supplied through inherited
+`PG*` variables into the URL. Use `sslmode` and `channel_binding` for TLS and channel binding,
+`sslrootcert`, `sslcert`, `sslkey`, `sslcrl` and `sslcrldir` for TLS files, and `passfile` for an
+explicit PostgreSQL password file. Percentage-encode file paths in URL query values.
+
+For disaster recovery, use the CLI to restore into a newly provisioned, empty PostgreSQL database.
+Keep the target isolated from application traffic until you have verified the restored data and
+manually switched the application's `DATABASE_URL`. See the
+[offline restore procedure](https://github.com/klnap/payload-backups/blob/main/docs/cli.md#offline-restore).
+
+Use `verifySnapshotRestore` to test recovery into a disposable database on a dedicated
+verification server. An optional application check can start Payload and validate the restored
+data. See [verification levels and setup](https://github.com/klnap/payload-backups/blob/main/docs/database-compatibility.md#verification-levels).
+
 ## Retention
 
 ```ts
@@ -112,7 +149,7 @@ decision.prune; // snapshot IDs outside every rule, newest first
 
 ## Development
 
-Bun is the development runtime. `package.json` declares `"node": "^22.23.5 || ^24.22.3 || >=26.13.1"` and Payload `~3.94.2`.
+Bun is the development runtime. The [local Payload playground](example/README.md) runs with `bun run dev`; `bun run db:down` stops PostgreSQL while preserving its named data volume. `package.json` declares `"node": "^22.23.5 || ^24.22.3 || >=26.13.1"` and Payload `~3.94.2`.
 
 ```sh
 bun install --frozen-lockfile

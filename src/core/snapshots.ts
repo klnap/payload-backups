@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { postgresBackupDatabase } from "../adapters/database/postgres.js";
+import {
+  postgresBackupDatabase,
+  withPostgresVerificationDatabase,
+} from "../adapters/database/postgres.js";
 import {
   isDatabaseConsistency,
   isDatabaseEngine,
@@ -23,10 +26,13 @@ import {
   reserveBytesFor,
 } from "./capacity.js";
 import {
+  clearRestoreHold,
+  isPublishedSnapshot,
   type Lease,
   LeaseError,
   type NamespaceState,
   readState,
+  type RestoreReport,
   SNAPSHOT_ID,
   type SnapshotState,
   type StateChange,
@@ -36,6 +42,8 @@ import {
 import {
   type BackupManifest,
   type ManifestEncryption,
+  manifestSerializer,
+  type ManifestSigningOptions,
   parseManifest,
   sha256File,
   sha256Text,
@@ -71,6 +79,7 @@ export class SnapshotError extends Error {
     | "decrypt-failed"
     | "database-engine-mismatch"
     | "database-adapter-error"
+    | "restore-in-progress"
     | "restore-target-not-empty";
 
   constructor(code: SnapshotError["code"], message: string) {
@@ -93,6 +102,7 @@ export type SnapshotContext = {
   uploadDeadlineMs?: number;
   /** Public keys only. Omitted means artifacts are stored unencrypted, as before. */
   encryption?: { recipients: readonly string[] };
+  manifestSigning?: ManifestSigningOptions;
   /**
    * Receives warnings about unresolved reservations and about work after a commit. Neither fails the caller.
    * Defaults to stderr.
@@ -106,6 +116,8 @@ export type SnapshotRecord = {
   /** Bytes of every physical object under the snapshot: artifact and manifest. */
   storedBytes: number;
   pinned: boolean;
+  restoreHold?: string;
+  committedAt?: number;
 };
 
 export type CapacityReport = {
@@ -218,6 +230,21 @@ const readObject = async (ctx: SnapshotContext, id: string, key: string, file: s
   }
 };
 
+const parseSnapshotManifest = (ctx: SnapshotContext, id: string, text: string): BackupManifest => {
+  const manifest = parseManifest(text, ctx.manifestSigning);
+  if (
+    manifest.snapshotId !== id ||
+    manifest.namespace !== ctx.namespace ||
+    manifest.artifact.key !== artifactKey(ctx, id)
+  ) {
+    throw new SnapshotError(
+      "manifest-mismatch",
+      `Snapshot ${id} manifest identity or artifact key is invalid.`,
+    );
+  }
+  return manifest;
+};
+
 /** Reads the manifest and checks it against the hash in the committed state. */
 const loadManifest = async (
   ctx: SnapshotContext,
@@ -234,18 +261,7 @@ const loadManifest = async (
         `Snapshot ${id} manifest does not match its committed state.`,
       );
     }
-    const manifest = parseManifest(text);
-    if (
-      manifest.snapshotId !== id ||
-      manifest.namespace !== ctx.namespace ||
-      manifest.artifact.key !== artifactKey(ctx, id)
-    ) {
-      throw new SnapshotError(
-        "manifest-mismatch",
-        `Snapshot ${id} manifest identity or artifact key is invalid.`,
-      );
-    }
-    return manifest;
+    return parseSnapshotManifest(ctx, id, text);
   });
 
 /** One physical listing. Coordination state is small and is not budgeted. */
@@ -314,18 +330,20 @@ export const listSnapshots = async (ctx: SnapshotContext): Promise<NamespaceList
 
   const completed: SnapshotRecord[] = [];
   for (const [id, entry] of Object.entries(state.snapshots)) {
-    if (entry.status !== "committed") continue;
+    if (!isPublishedSnapshot(entry)) continue;
     completed.push({
       manifest: await loadManifest(ctx, id, entry.manifestSha256),
       storedBytes: physical.bySnapshot.get(id) ?? 0,
       pinned: entry.pinned,
+      ...(entry.status === "restoring" && { restoreHold: entry.restoreHold }),
+      ...(entry.committedAt !== undefined && { committedAt: entry.committedAt }),
     });
   }
   // Newest first: the reserve heuristic reads the most recent successful sizes.
   completed.sort((a, b) => b.manifest.createdAt.localeCompare(a.manifest.createdAt));
 
   const incomplete = [...physical.bySnapshot]
-    .filter(([id]) => state.snapshots[id]?.status !== "committed")
+    .filter(([id]) => !isPublishedSnapshot(state.snapshots[id]))
     .map(([id, storedBytes]) => ({ id, storedBytes }));
   return {
     completed,
@@ -348,7 +366,7 @@ export const planPrune = async (
       id: r.manifest.snapshotId,
       createdAt: new Date(r.manifest.createdAt),
       status: "completed",
-      pinned: r.pinned,
+      pinned: r.pinned || r.restoreHold !== undefined,
     })),
     ctx.retention ?? DEFAULT_RETENTION_POLICY,
   );
@@ -391,7 +409,7 @@ const objectKeysOf = async (ctx: SnapshotContext, id: string): Promise<string[]>
 const assertDeletable = (state: NamespaceState, id: string, allowPinned: boolean): void => {
   const entry = state.snapshots[id];
   if (entry?.status === "deleting") return;
-  if (entry?.status !== "committed") {
+  if (!isPublishedSnapshot(entry)) {
     throw new SnapshotError(
       entry ? "not-committed" : "not-found",
       entry
@@ -399,12 +417,18 @@ const assertDeletable = (state: NamespaceState, id: string, allowPinned: boolean
         : `No snapshot ${id} in this namespace.`,
     );
   }
+  if (entry.restoreHold !== undefined) {
+    throw new SnapshotError(
+      "restore-in-progress",
+      `Snapshot ${id} is protected by restore hold ${entry.restoreHold}.`,
+    );
+  }
   if (entry.pinned && !allowPinned) {
     throw new SnapshotError("pinned", `Snapshot ${id} is pinned. Unpin it before deleting.`);
   }
   // IDs start with their UTC creation stamp, so reverse string order is newest first, as in listings.
   const newest = Object.keys(state.snapshots)
-    .filter((key) => state.snapshots[key]?.status === "committed")
+    .filter((key) => isPublishedSnapshot(state.snapshots[key]))
     .sort((a, b) => b.localeCompare(a))
     .slice(0, PROTECTED_RECENT_SNAPSHOTS);
   if (newest.includes(id)) {
@@ -427,7 +451,13 @@ const deleteSnapshotLocked = async (
   guard?: StateGuard,
 ): Promise<void> => {
   assertSnapshotId(id);
-  await lease.record({ type: "delete", snapshotId: id }, guard);
+  const logged = await lease.record({ type: "delete", snapshotId: id }, guard);
+  if (
+    !logged &&
+    (await readState(ctx.storage, ctx.namespace)).state.snapshots[id]?.status !== "deleting"
+  ) {
+    throw new SnapshotError("restore-in-progress", `Deletion of snapshot ${id} was refused.`);
+  }
   await removeObjects(ctx, id);
   await lease.record({ type: "purge", snapshotId: id });
 };
@@ -528,7 +558,7 @@ const resolveReservation = async (
       `Snapshot ${id} has no manifest to verify its artifact.`,
     );
   }
-  const manifest = parseManifest(manifestText);
+  const manifest = parseSnapshotManifest(ctx, id, manifestText);
   if (landed?.size !== manifest.artifact.size) {
     throw new SnapshotError(
       "artifact-mismatch",
@@ -666,7 +696,9 @@ export const reserveAfterCommit = async (
   for (const record of plan.listing.completed) {
     const id = record.manifest.snapshotId;
     const reasons = plan.reasons.get(id);
-    const rank = reasons ? reductionRankOf(reasons, record.pinned) : undefined;
+    const rank = reasons
+      ? reductionRankOf(reasons, record.pinned || record.restoreHold !== undefined)
+      : undefined;
     if (rank !== undefined) {
       candidates.push({
         id,
@@ -717,12 +749,20 @@ export const reserveSnapshot = async (
     reservedUntil: draft.reservedUntil,
     manifest: draft.manifestText,
   };
+  const reserve = async () => {
+    if (!(await lease.record(change, admitReservation(ctx, change.bytes)))) {
+      throw new SnapshotError(
+        "restore-in-progress",
+        `Snapshot ID ${draft.id} is protected by a restore hold.`,
+      );
+    }
+  };
   try {
-    await lease.record(change, admitReservation(ctx, change.bytes));
+    await reserve();
   } catch (error) {
     if (!(error instanceof SnapshotError && error.code === "capacity-exceeded")) throw error;
     await pruneLocked(ctx, lease);
-    await lease.record(change, admitReservation(ctx, change.bytes));
+    await reserve();
   }
 };
 
@@ -809,6 +849,7 @@ export const createSnapshot = (
       const now = new Date(clockMs(ctx));
       const id = newSnapshotId(now);
       const recipients = ctx.encryption && parseRecipients(ctx.encryption.recipients);
+      const serializeManifest = manifestSerializer(ctx.manifestSigning);
       const dumpFile = join(dir, "database.dump");
       const database = databaseAdapterOf(ctx);
       const dump = await database.dump(source, dumpFile);
@@ -867,7 +908,7 @@ export const createSnapshot = (
       const draft: SnapshotDraft = {
         id,
         artifactFile,
-        manifestText: `${JSON.stringify(manifest, null, 2)}\n`,
+        manifestText: serializeManifest(manifest),
         reservedUntil: clockMs(ctx) + uploadDeadline(ctx),
       };
       await reserveSnapshot(ctx, lease, draft);
@@ -891,7 +932,7 @@ const loadCommitted = async (
   assertSnapshotId(id);
   const { state } = await readState(ctx.storage, ctx.namespace);
   const entry = state.snapshots[id];
-  if (entry?.status !== "committed") {
+  if (!isPublishedSnapshot(entry)) {
     throw new SnapshotError(
       "not-found",
       `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
@@ -932,7 +973,7 @@ export const verifySnapshot = async (ctx: SnapshotContext, id: string): Promise<
   });
 };
 
-export type RestoreOptions = {
+type RestoreOptions = {
   /**
    * age identity file content (AGE-SECRET-KEY-1...). Required for encrypted snapshots. The caller
    * supplies it from an operator-chosen source; the backup runner never has one.
@@ -963,16 +1004,13 @@ const decryptArtifact = async (
   }
 };
 
-/**
- * Restores a verified snapshot into an explicitly selected, empty database. Read-only on storage.
- * An encrypted snapshot is decrypted into the private work directory before the database is touched.
- */
-export const restoreSnapshot = async (
+/** Materializes, decrypts and validates the archive before a restore can touch a database. */
+const withVerifiedArchive = async <T>(
   ctx: SnapshotContext,
   id: string,
-  target: DatabaseSource,
-  options: RestoreOptions = {},
-): Promise<BackupManifest> => {
+  options: RestoreOptions,
+  use: (file: string, manifest: BackupManifest) => Promise<T>,
+): Promise<T> => {
   const { manifest } = await loadCommitted(ctx, id);
   assertManifestEngine(ctx, manifest);
   if (manifest.encryption && !options.identity) {
@@ -991,20 +1029,136 @@ export const restoreSnapshot = async (
       file = plain;
     }
     await database.verifyArchive(file);
-    // The adapter must still enforce emptiness at the point it restores, since a target can
-    // change between this check and the restore operation.
-    if (!(await database.isEmpty(target))) {
-      throw new SnapshotError(
-        "restore-target-not-empty",
-        `Restore target is not empty. Use a fresh ${database.engine} database.`,
-      );
-    }
-    await database.restore(target, file);
-    return manifest;
+    return use(file, manifest);
   });
 };
 
-export type DeleteOptions = {
+const withVerifiedRestoreArtifact = async <T>(
+  ctx: SnapshotContext,
+  id: string,
+  options: RestoreOptions & { recordRestore?: boolean },
+  use: (file: string, manifest: BackupManifest) => Promise<T>,
+): Promise<T> => {
+  assertSnapshotId(id);
+  const token = randomUUID().replaceAll("-", "");
+  const coordination = leaseCtx(ctx);
+  await withLease(coordination, ownerId(), leaseTtl(ctx), async (lease) => {
+    await lease.record({ type: "hold-restore", snapshotId: id, token }, async (state) => {
+      const snapshot = state.snapshots[id];
+      if (!isPublishedSnapshot(snapshot)) {
+        throw new SnapshotError(
+          "not-found",
+          `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
+        );
+      }
+      if (snapshot.restoreHold !== undefined) {
+        throw new SnapshotError(
+          "restore-in-progress",
+          `Snapshot ${id} already has restore hold ${snapshot.restoreHold}.`,
+        );
+      }
+    });
+  });
+  const start = performance.now();
+  let report: RestoreReport | undefined;
+  let outcome: { value: T } | { error: unknown };
+  try {
+    const value = await withVerifiedArchive(ctx, id, options, async (file, manifest) => {
+      const restored = await use(file, manifest);
+      if (options.recordRestore) {
+        report = {
+          snapshotId: id,
+          completedAt: clockMs(ctx),
+          durationMs: Math.round(performance.now() - start),
+          bytes: manifest.artifact.size,
+        };
+      }
+      return restored;
+    });
+    outcome = { value };
+  } catch (error) {
+    outcome = { error };
+  }
+  try {
+    await clearRestoreHold(coordination, id, token, report);
+  } catch (error) {
+    const message = `Could not release restore hold ${token} on snapshot ${id}.`;
+    if ("error" in outcome) throw new AggregateError([outcome.error, error], message);
+    throw new Error(message, { cause: error });
+  }
+  if ("error" in outcome) throw outcome.error;
+  return outcome.value;
+};
+
+/**
+ * Restores a verified snapshot into an explicitly selected, empty database with a durable restore hold.
+ */
+export const restoreSnapshot = (
+  ctx: SnapshotContext,
+  id: string,
+  target: DatabaseSource,
+  options: RestoreOptions = {},
+): Promise<BackupManifest> => {
+  const database = databaseAdapterOf(ctx);
+  return withVerifiedRestoreArtifact(
+    ctx,
+    id,
+    { ...options, recordRestore: true },
+    async (file, manifest) => {
+      // The adapter must still enforce emptiness at the point it restores, since a target can
+      // change between this check and the restore operation.
+      if (!(await database.isEmpty(target))) {
+        throw new SnapshotError(
+          "restore-target-not-empty",
+          `Restore target is not empty. Use a fresh ${database.engine} database.`,
+        );
+      }
+      await database.restore(target, file);
+      return manifest;
+    },
+  );
+};
+
+export type SnapshotRestoreVerificationOptions = {
+  /** age identity file content (AGE-SECRET-KEY-1...). Required for encrypted snapshots. */
+  identity?: string;
+  /** Maintenance database on a dedicated PostgreSQL verification server. The role needs CREATEDB. */
+  server: DatabaseSource;
+  /** Throw if application-level checks fail. Close any application resources before returning. */
+  checkApplication?: (target: DatabaseSource) => Promise<void>;
+};
+
+export type SnapshotRestoreVerification = {
+  snapshotId: string;
+  level: "restore-verified" | "application-verified";
+};
+
+/** Restore a PostgreSQL snapshot into a database created specifically for this verification. */
+export const verifySnapshotRestore = async (
+  ctx: SnapshotContext,
+  id: string,
+  options: SnapshotRestoreVerificationOptions,
+): Promise<SnapshotRestoreVerification> => {
+  if (databaseAdapterOf(ctx) !== postgresBackupDatabase) {
+    throw new SnapshotError(
+      "database-adapter-error",
+      "Verification restores require the first-party PostgreSQL adapter.",
+    );
+  }
+  const { server, checkApplication } = options;
+  return withVerifiedRestoreArtifact(ctx, id, options, (file, manifest) =>
+    withPostgresVerificationDatabase(server, async (target) => {
+      await postgresBackupDatabase.restore(target, file);
+      await checkApplication?.(target);
+      return {
+        snapshotId: manifest.snapshotId,
+        level: checkApplication ? "application-verified" : "restore-verified",
+      };
+    }),
+  );
+};
+
+type DeleteOptions = {
   /** Library-only override for pinned snapshots. The CLI and Admin never pass it. */
   allowPinned?: boolean;
 };
@@ -1040,7 +1194,7 @@ const setPin = async (ctx: SnapshotContext, id: string, pinned: boolean): Promis
   assertSnapshotId(id);
   await withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) =>
     lease.record({ type: "pin", snapshotId: id, pinned }, async (state) => {
-      if (state.snapshots[id]?.status !== "committed") {
+      if (!isPublishedSnapshot(state.snapshots[id])) {
         throw new SnapshotError(
           "not-found",
           `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
