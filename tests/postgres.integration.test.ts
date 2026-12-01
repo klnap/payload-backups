@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -91,6 +92,49 @@ suite("PostgreSQL vertical slice (real database)", () => {
     storage: createFilesystemStorage(storageRoot),
     namespace: "test/production",
     ...overrides,
+  });
+
+  test("backup reads the configured server even when PGHOSTADDR points elsewhere", async () => {
+    if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
+    const suffix = randomUUID().replaceAll("-", "");
+    const database = `pb_src_libpq_${suffix}`;
+    const targetDatabase = `pb_dst_libpq_${suffix}`;
+    const sourceUrl = await createDatabase(database);
+    const otherHost = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_OTHER_HOST;
+    const otherAdmin = new URL(ADMIN_URL);
+    let otherCreated = false;
+
+    try {
+      const target = await createDatabase(targetDatabase);
+      await psql(
+        sourceUrl,
+        "create table origin (marker text); insert into origin values ('source')",
+      );
+      if (otherHost) {
+        otherAdmin.hostname = otherHost;
+        await psql(otherAdmin.href, `create database "${database}"`);
+        otherCreated = true;
+        await psql(
+          withDatabase(otherAdmin.href, database),
+          "create table origin (marker text); insert into origin values ('other')",
+        );
+      }
+
+      const ctx = ctxFor({ namespace: "rt/libpq-environment" });
+      const previousAddress = process.env.PGHOSTADDR;
+      process.env.PGHOSTADDR = otherHost ?? "invalid-numeric-address";
+      const manifest = await createSnapshot(ctx, { connectionString: sourceUrl }).finally(() => {
+        if (previousAddress === undefined) delete process.env.PGHOSTADDR;
+        else process.env.PGHOSTADDR = previousAddress;
+      });
+
+      await restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target });
+      expect((await psql(target, "select marker from origin")).stdout.trim()).toBe("source");
+    } finally {
+      await psql(ADMIN_URL, `drop database if exists "${database}"`);
+      await psql(ADMIN_URL, `drop database if exists "${targetDatabase}"`);
+      if (otherCreated) await psql(otherAdmin.href, `drop database "${database}"`);
+    }
   });
 
   test("backup, list, verify, and restore into an empty database reproduce data and sequences", async () => {

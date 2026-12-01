@@ -91,6 +91,14 @@ Admin dispatch reports asynchronous GitHub run state; API acceptance is not a co
 Configure the workflow and protected runner secrets with
 [the GitHub Actions guide](https://github.com/klnap/payload-backups/blob/main/docs/github-actions.md).
 
+## PostgreSQL connections
+
+Configure the host, port, user and database in the source and restore URLs. The native backup and
+restore tools use an isolated environment. Move any settings previously supplied through inherited
+`PG*` variables into the URL. Use `sslmode` and `channel_binding` for TLS and channel binding,
+`sslrootcert`, `sslcert`, `sslkey`, `sslcrl` and `sslcrldir` for TLS files, and `passfile` for an
+explicit PostgreSQL password file. Percentage-encode file paths in URL query values.
+
 ## Retention
 
 ```ts

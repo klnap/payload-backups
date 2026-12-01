@@ -7,6 +7,24 @@ const run = promisify(execFile);
 /** Dumps and restores can run long. Each native process has its own bounded timeout. */
 const PROCESS_TIMEOUT_MS = 60 * 60 * 1000;
 
+const CONNECTION_PARAMETERS = new Map([
+  ["channel_binding", "PGCHANNELBINDING"],
+  ["passfile", "PGPASSFILE"],
+  ["sslmode", "PGSSLMODE"],
+  ["sslrootcert", "PGSSLROOTCERT"],
+  ["sslcert", "PGSSLCERT"],
+  ["sslkey", "PGSSLKEY"],
+  ["sslcrl", "PGSSLCRL"],
+  ["sslcrldir", "PGSSLCRLDIR"],
+]);
+
+/** Keep process startup settings separate from libpq connection parameters. */
+const toolEnvironment = (): NodeJS.ProcessEnv => ({
+  PATH: process.env.PATH,
+  SystemRoot: process.env.SystemRoot,
+  NODE_ENV: process.env.NODE_ENV,
+});
+
 export type PostgresSource = DatabaseSource;
 
 export class PostgresBackupError extends Error {
@@ -41,18 +59,17 @@ export const libpqEnvironment = (connectionString: string): Record<string, strin
   const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
   if (database) env.PGDATABASE = database;
   for (const key of url.searchParams.keys()) {
-    if (key !== "sslmode" && key !== "channel_binding") {
+    const variable = CONNECTION_PARAMETERS.get(key);
+    if (!variable) {
       // Query parameters such as host or port can redirect the connection away from the checked target.
       throw new PostgresBackupError(
         "unsupported-url",
         `Connection string parameter "${key}" is not supported by backups.`,
       );
     }
+    const value = url.searchParams.get(key);
+    if (value) env[variable] = value;
   }
-  const sslmode = url.searchParams.get("sslmode");
-  if (sslmode) env.PGSSLMODE = sslmode;
-  const channelBinding = url.searchParams.get("channel_binding");
-  if (channelBinding) env.PGCHANNELBINDING = channelBinding;
   return env;
 };
 
@@ -68,9 +85,10 @@ const exec = async (
   connectionString: string,
   signal?: AbortSignal,
 ): Promise<{ stdout: string; stderr: string }> => {
+  const connection = libpqEnvironment(connectionString);
   try {
     const { stdout, stderr } = await run(file, args, {
-      env: { ...process.env, ...libpqEnvironment(connectionString), PGCONNECT_TIMEOUT: "10" },
+      env: { ...toolEnvironment(), ...connection, PGCONNECT_TIMEOUT: "10" },
       timeout: PROCESS_TIMEOUT_MS,
       maxBuffer: 16 * 1024 * 1024,
       signal,
@@ -79,7 +97,7 @@ const exec = async (
   } catch (error) {
     const failure = error as { stderr?: unknown; message?: unknown };
     const stderr = typeof failure.stderr === "string" ? failure.stderr : "";
-    const password = libpqEnvironment(connectionString).PGPASSWORD;
+    const password = connection.PGPASSWORD;
     const detail = stderr
       .split("\n")
       .filter((line) => line.trim() !== "")
@@ -162,6 +180,7 @@ export const restorePostgres = async (
 export const listPostgresArchive = async (archiveFile: string): Promise<number> => {
   return new Promise<number>((resolve, reject) => {
     const child = spawn("pg_restore", ["--list", archiveFile], {
+      env: toolEnvironment(),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let entries = 0;
@@ -244,7 +263,10 @@ export const postgresServerVersion = async (source: PostgresSource): Promise<str
 };
 
 export const postgresToolVersion = async (): Promise<string> => {
-  const { stdout } = await run("pg_dump", ["--version"], { timeout: 10_000 });
+  const { stdout } = await run("pg_dump", ["--version"], {
+    env: toolEnvironment(),
+    timeout: 10_000,
+  });
   return stdout.trim();
 };
 
