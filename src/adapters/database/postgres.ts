@@ -29,7 +29,12 @@ const toolEnvironment = (): NodeJS.ProcessEnv => ({
 export type PostgresSource = DatabaseSource;
 
 export class PostgresBackupError extends Error {
-  readonly code: "unsupported-url" | "tool-failed" | "target-not-empty" | "archive-invalid";
+  readonly code:
+    | "unsupported-url"
+    | "tool-failed"
+    | "target-not-empty"
+    | "target-in-use"
+    | "archive-invalid";
 
   constructor(code: PostgresBackupError["code"], message: string, options?: ErrorOptions) {
     super(message, options);
@@ -147,12 +152,6 @@ export const restorePostgres = async (
   options: { signal?: AbortSignal } = {},
 ): Promise<void> => {
   options.signal?.throwIfAborted();
-  if (!(await isEmptyPostgresDatabase(target))) {
-    throw new PostgresBackupError(
-      "target-not-empty",
-      `Target ${redactedTarget(target.connectionString)} already contains user objects. Restore into a fresh database.`,
-    );
-  }
   const database = libpqEnvironment(target.connectionString).PGDATABASE;
   if (!database) {
     throw new PostgresBackupError(
@@ -160,11 +159,24 @@ export const restorePostgres = async (
       "Restore target must name a database in its connection string.",
     );
   }
+  const { empty, idle } = await inspectPostgresRestoreTarget(target);
+  if (!empty) {
+    throw new PostgresBackupError(
+      "target-not-empty",
+      `Target ${redactedTarget(target.connectionString)} already contains user objects. Restore into a fresh database.`,
+    );
+  }
+  if (!idle) {
+    throw new PostgresBackupError(
+      "target-in-use",
+      `Target ${redactedTarget(target.connectionString)} has other database clients. Disconnect them before restoring.`,
+    );
+  }
   await exec(
     "pg_restore",
     [
       "--dbname",
-      database,
+      `postgresql:///${encodeURIComponent(database)}`,
       "--no-owner",
       "--no-privileges",
       "--single-transaction",
@@ -326,8 +338,7 @@ export const withPostgresVerificationDatabase = async <T>(
   return outcome.value;
 };
 
-/** True when no user-created database objects remain in the target database. */
-export const isEmptyPostgresDatabase = async (source: PostgresSource): Promise<boolean> => {
+const inspectPostgresRestoreTarget = async (source: PostgresSource) => {
   const { stdout } = await exec(
     "psql",
     [
@@ -362,12 +373,19 @@ export const isEmptyPostgresDatabase = async (source: PostgresSource): Promise<b
         "OR EXISTS (SELECT 1 FROM pg_foreign_data_wrapper) " +
         "OR EXISTS (SELECT 1 FROM pg_user_mapping) " +
         "OR EXISTS (SELECT 1 FROM pg_default_acl) " +
-        "OR EXISTS (SELECT 1 FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())))",
+        "OR EXISTS (SELECT 1 FROM pg_db_role_setting WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()))), " +
+        "NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() " +
+        "AND pid <> pg_backend_pid() AND (backend_type = 'client backend' OR backend_type IS NULL))",
     ],
     source.connectionString,
   );
-  return stdout.trim() === "t";
+  const [empty, idle] = stdout.trim().split("|");
+  return { empty: empty === "t", idle: idle === "t" };
 };
+
+/** True when no user-created database objects remain in the target database. */
+export const isEmptyPostgresDatabase = async (source: PostgresSource): Promise<boolean> =>
+  (await inspectPostgresRestoreTarget(source)).empty;
 
 /** First-party PostgreSQL implementation of the database adapter contract. */
 export const postgresBackupDatabase: BackupDatabaseAdapter = {

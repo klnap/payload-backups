@@ -21,6 +21,10 @@ non-default extensions, and event triggers. It does not clean an existing databa
 the restored objects are owned by the target role, and original owners and ACLs are not restored. Required extensions
 must be installed on the PostgreSQL server before restoring.
 
+The PostgreSQL restore also refuses a target that has another client connection during preflight,
+including an idle connection pool. Keep the target isolated from application traffic throughout
+the restore window. The session check observes connections at the time it runs.
+
 ## Verification levels
 
 | Level                  | Evidence                                                                                                                                            |

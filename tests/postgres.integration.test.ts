@@ -347,6 +347,43 @@ suite("PostgreSQL vertical slice (real database)", () => {
     });
   });
 
+  test("restore refuses an empty target with a connected client and succeeds after disconnect", async () => {
+    const source = await createDatabase("pb_src_restore_connected");
+    const target = await createDatabase("pb_dst_restore_connected");
+    await psql(source, "create table restored (marker text); insert into restored values ('ok')");
+    const ctx = ctxFor({ namespace: "rt/restore-connected" });
+    const manifest = await createSnapshot(ctx, { connectionString: source });
+    const client = spawn("psql", ["--no-password", "-qtAX", "-v", "ON_ERROR_STOP=1"], {
+      env: { ...process.env, ...libpqEnvironment(target) },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const exited = once(client, "close");
+    try {
+      const connected = once(client.stdout, "data").then(([chunk]) => String(chunk).trim());
+      client.stdin.write("select 'connected';\n");
+      expect(await Promise.race([connected, exited.then(() => "exited")])).toBe("connected");
+      await expect(
+        restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target }),
+      ).rejects.toMatchObject({ code: "target-in-use" });
+    } finally {
+      client.stdin.end();
+      await exited;
+    }
+
+    await restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target });
+    expect((await psql(target, "select marker from restored")).stdout.trim()).toBe("ok");
+  });
+
+  test("restore treats connection-string punctuation in database names literally", async () => {
+    const source = await createDatabase("pb_src_restore_literal");
+    const target = await createDatabase("pb_restore='literal");
+    await psql(source, "create table restored (marker text); insert into restored values ('ok')");
+    const ctx = ctxFor({ namespace: "rt/restore-literal" });
+    const manifest = await createSnapshot(ctx, { connectionString: source });
+    await restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target });
+    expect((await psql(target, "select marker from restored")).stdout.trim()).toBe("ok");
+  });
+
   test("restore refuses a target with non-table user objects before reading the archive", async () => {
     const sourceUrl = await createDatabase("pb_src_non_table");
     await psql(sourceUrl, "create table source_data (id integer)");
