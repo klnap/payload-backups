@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0
+
+### Minor Changes
+
+- e7f30f2: Make offline disaster recovery a CLI-only operation. Replace calls to the former public `restoreSnapshot` API with `payload-backups restore <id>` on a recovery runner. Set `PAYLOAD_BACKUPS_TARGET_URL` to the new isolated database, including one host, user and database name. Verify the restored data before manually switching the application connection. Disposable recovery drills remain available through `verifySnapshotRestore`.
+- e7f30f2: Protect snapshots from concurrent prune, capacity reduction and delete during restores, including between independent processes. Restore runners need conditional write access to coordination state. A hold survives a process crash and can be released with the documented operator command.
+- e7f30f2: Refuse PostgreSQL restore when the target has another client connection at preflight. Disconnect application pools and keep traffic off the recovery database until the restore finishes. Preserve punctuation in target database names when passing them to `pg_restore`.
+- e7f30f2: Report the latest backup and successful restore in doctor, including stored size, commit time and restore duration. Use `doctor --rpo-hours <hours>` to fail when the backup age exceeds a configured recovery point objective.
+- e7f30f2: Add opt-in Ed25519 snapshot manifest signatures. Backup writers sign with a key kept outside storage. Readers configured with the matching trusted public key reject unsigned or modified manifests.
+- e7f30f2: Remove low-level deletion and scaffolding helpers, scheduler and dispatch internals, and adapter validation/default factories from the public root API. Remove test-only Cloudflare R2 options and stale internal exports. Retain `BACKUP_JOB_QUEUE` for queue-filtered Payload job runners. See the 0.2 migration guide for replacements and retained extension points.
+- e7f30f2: Add PostgreSQL recovery drills in disposable databases, with optional application checks. CLI and Admin responses identify integrity checks separately from recovery drills and retain the existing `verified` flag.
+
+### Patch Changes
+
+- e7f30f2: Isolate the environment of PostgreSQL tools so inherited connection settings cannot redirect a backup or restore. If your runner provided TLS files or a password file through environment variables, configure them in the connection URL.
+
 ## 0.1.1
 
 ### Patch Changes
