@@ -12,6 +12,8 @@
       "!**/node_modules",
       "!**/dist",
       "!**/coverage",
+      "!!example/payload/src/app/(payload)/admin/importMap.js",
+      "!!example/payload/src/payload-types.ts",
       "!**/bun.lock",
       "!**/.changeset/*.md"
     ]
