@@ -1,24 +1,27 @@
 /**
  * Child process for the delete concurrency test. Arguments: storage root, namespace, snapshot ID,
- * restore target URL. It prints "ready", then one restore and repeated verifications of the snapshot.
- * Each line is the outcome: "ok", or the SnapshotError code, or "error" for anything else.
+ * restore target URL. It pauses before reading the restore artifact until its parent closes stdin.
  */
-import {
-  restoreSnapshot,
-  type SnapshotContext,
-  SnapshotError,
-  verifySnapshot,
-} from "../../src/core/snapshots.js";
+import { restoreSnapshot, type SnapshotContext, SnapshotError } from "../../src/core/snapshots.js";
+import { once } from "node:events";
 import { createFilesystemStorage } from "../../src/storage/filesystem.js";
 
-const [root, namespace, id, targetUrl, rounds] = process.argv.slice(2) as [
-  string,
-  string,
-  string,
-  string,
-  string,
-];
-const ctx: SnapshotContext = { storage: createFilesystemStorage(root), namespace };
+const [root, namespace, id, targetUrl] = process.argv.slice(2) as [string, string, string, string];
+const storage = createFilesystemStorage(root);
+const ctx: SnapshotContext = {
+  namespace,
+  storage: {
+    ...storage,
+    async get(key, path) {
+      if (key === `${namespace}/snapshots/${id}/database.dump`) {
+        process.stdout.write("restoring\n");
+        process.stdin.resume();
+        await once(process.stdin, "end");
+      }
+      return storage.get(key, path);
+    },
+  },
+};
 
 const outcome = async (work: () => Promise<unknown>): Promise<string> => {
   try {
@@ -29,10 +32,6 @@ const outcome = async (work: () => Promise<unknown>): Promise<string> => {
   }
 };
 
-process.stdout.write("ready\n");
 process.stdout.write(
   `restore ${await outcome(() => restoreSnapshot(ctx, id, { connectionString: targetUrl }))}\n`,
 );
-for (let i = 0; i < Number(rounds); i++) {
-  process.stdout.write(`verify ${await outcome(() => verifySnapshot(ctx, id))}\n`);
-}

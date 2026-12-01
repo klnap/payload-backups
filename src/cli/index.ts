@@ -14,6 +14,7 @@ import {
   DEFAULT_WORKER_NAME,
   generateCloudflareProject,
 } from "../cloudflare/generator.js";
+import { clearRestoreHold, SNAPSHOT_ID } from "../core/coordination.js";
 import { type BackupManifest, sha256File } from "../core/manifest.js";
 import { runBackupOccurrence } from "../core/occurrence.js";
 import { applyReconcile, hasWork, needsOperator, planReconcile } from "../core/reconcile.js";
@@ -62,6 +63,8 @@ Commands:
   reconcile [--dry-run]       Classify unresolved storage obligations, then resolve the provably safe ones
                               (exit 1 when an operator must intervene; the plan prints each procedure)
   restore <id>                Restore into an empty target database (confirm by typing its name)
+  release-restore-hold <id> <token> --yes
+                              Release a hold after confirming that its restore process has stopped
   doctor                      Read-only health checks
   init cloudflare [--name <name>] [--dir <dir>] [--overwrite]
                               Generate the Cloudflare scheduler Worker project (default name
@@ -552,13 +555,17 @@ const main = async (): Promise<number> => {
         createdAt: r.manifest.createdAt,
         bytes: r.manifest.artifact.size,
         pinned: r.pinned,
+        ...(r.restoreHold !== undefined && { restoreHold: r.restoreHold }),
       }));
       emit(
         { snapshots: rows, incomplete: incomplete.map((i) => i.id) },
         rows.length === 0
           ? "No completed snapshots."
           : rows
-              .map((r) => `${r.id}  ${r.createdAt}  ${r.bytes} bytes${r.pinned ? "  pinned" : ""}`)
+              .map(
+                (r) =>
+                  `${r.id}  ${r.createdAt}  ${r.bytes} bytes${r.pinned ? "  pinned" : ""}${r.restoreHold ? `  restore hold ${r.restoreHold}` : ""}`,
+              )
               .join("\n") +
               (incomplete.length
                 ? `\nIncomplete (not restorable, cleanup pending): ${incomplete.length}`
@@ -647,6 +654,20 @@ const main = async (): Promise<number> => {
       return commandDelete(contextFromOptions());
     case "restore":
       return commandRestore(contextFromOptions());
+    case "release-restore-hold": {
+      const id = positional(1, "id");
+      const token = positional(2, "token");
+      if (!values.yes || !SNAPSHOT_ID.test(id) || !/^[a-f0-9]{32}$/.test(token)) {
+        throw new UsageError(
+          "Pass the exact snapshot ID, its restore hold token and --yes after confirming the restore has stopped.",
+        );
+      }
+      if (!(await clearRestoreHold(contextFromOptions(), id, token))) {
+        throw new UsageError("The token does not match an active restore hold. Nothing changed.");
+      }
+      emit({ released: id }, `Released the restore hold on ${id}.`);
+      return 0;
+    }
     default:
       throw new UsageError(`Unknown command "${command}".`);
   }

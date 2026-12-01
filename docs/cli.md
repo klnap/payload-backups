@@ -45,6 +45,12 @@ database, or the command exits 2.
 For encrypted backups the verification reads the ciphertext. Use the
 [verification restore API](database-compatibility.md#verification-levels) for a recovery drill.
 
+Restore requires storage credentials that can conditionally update the coordination state. It
+protects the snapshot from deletion until the restore finishes. If a restore process stops
+abruptly, `list --json` shows the snapshot's `restoreHold` token. Confirm that the restore process
+and its database subprocesses have stopped, then run
+`release-restore-hold <snapshot-id> <token> --yes` with the same storage and namespace settings.
+
 For direct R2 access, set `PAYLOAD_BACKUPS_R2_ACCOUNT_ID`, `PAYLOAD_BACKUPS_R2_BUCKET`,
 `PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID`, and `PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY`. The CLI uses the
 same R2 adapter and coordination safeguards as the Payload plugin. Set optional

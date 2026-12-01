@@ -26,6 +26,8 @@ import {
   reserveBytesFor,
 } from "./capacity.js";
 import {
+  clearRestoreHold,
+  isPublishedSnapshot,
   type Lease,
   LeaseError,
   type NamespaceState,
@@ -74,6 +76,7 @@ export class SnapshotError extends Error {
     | "decrypt-failed"
     | "database-engine-mismatch"
     | "database-adapter-error"
+    | "restore-in-progress"
     | "restore-target-not-empty";
 
   constructor(code: SnapshotError["code"], message: string) {
@@ -109,6 +112,7 @@ export type SnapshotRecord = {
   /** Bytes of every physical object under the snapshot: artifact and manifest. */
   storedBytes: number;
   pinned: boolean;
+  restoreHold?: string;
 };
 
 export type CapacityReport = {
@@ -317,18 +321,19 @@ export const listSnapshots = async (ctx: SnapshotContext): Promise<NamespaceList
 
   const completed: SnapshotRecord[] = [];
   for (const [id, entry] of Object.entries(state.snapshots)) {
-    if (entry.status !== "committed") continue;
+    if (!isPublishedSnapshot(entry)) continue;
     completed.push({
       manifest: await loadManifest(ctx, id, entry.manifestSha256),
       storedBytes: physical.bySnapshot.get(id) ?? 0,
       pinned: entry.pinned,
+      ...(entry.status === "restoring" && { restoreHold: entry.restoreHold }),
     });
   }
   // Newest first: the reserve heuristic reads the most recent successful sizes.
   completed.sort((a, b) => b.manifest.createdAt.localeCompare(a.manifest.createdAt));
 
   const incomplete = [...physical.bySnapshot]
-    .filter(([id]) => state.snapshots[id]?.status !== "committed")
+    .filter(([id]) => !isPublishedSnapshot(state.snapshots[id]))
     .map(([id, storedBytes]) => ({ id, storedBytes }));
   return {
     completed,
@@ -351,7 +356,7 @@ export const planPrune = async (
       id: r.manifest.snapshotId,
       createdAt: new Date(r.manifest.createdAt),
       status: "completed",
-      pinned: r.pinned,
+      pinned: r.pinned || r.restoreHold !== undefined,
     })),
     ctx.retention ?? DEFAULT_RETENTION_POLICY,
   );
@@ -394,7 +399,7 @@ const objectKeysOf = async (ctx: SnapshotContext, id: string): Promise<string[]>
 const assertDeletable = (state: NamespaceState, id: string, allowPinned: boolean): void => {
   const entry = state.snapshots[id];
   if (entry?.status === "deleting") return;
-  if (entry?.status !== "committed") {
+  if (!isPublishedSnapshot(entry)) {
     throw new SnapshotError(
       entry ? "not-committed" : "not-found",
       entry
@@ -402,12 +407,18 @@ const assertDeletable = (state: NamespaceState, id: string, allowPinned: boolean
         : `No snapshot ${id} in this namespace.`,
     );
   }
+  if (entry.restoreHold !== undefined) {
+    throw new SnapshotError(
+      "restore-in-progress",
+      `Snapshot ${id} is protected by restore hold ${entry.restoreHold}.`,
+    );
+  }
   if (entry.pinned && !allowPinned) {
     throw new SnapshotError("pinned", `Snapshot ${id} is pinned. Unpin it before deleting.`);
   }
   // IDs start with their UTC creation stamp, so reverse string order is newest first, as in listings.
   const newest = Object.keys(state.snapshots)
-    .filter((key) => state.snapshots[key]?.status === "committed")
+    .filter((key) => isPublishedSnapshot(state.snapshots[key]))
     .sort((a, b) => b.localeCompare(a))
     .slice(0, PROTECTED_RECENT_SNAPSHOTS);
   if (newest.includes(id)) {
@@ -430,7 +441,13 @@ const deleteSnapshotLocked = async (
   guard?: StateGuard,
 ): Promise<void> => {
   assertSnapshotId(id);
-  await lease.record({ type: "delete", snapshotId: id }, guard);
+  const logged = await lease.record({ type: "delete", snapshotId: id }, guard);
+  if (
+    !logged &&
+    (await readState(ctx.storage, ctx.namespace)).state.snapshots[id]?.status !== "deleting"
+  ) {
+    throw new SnapshotError("restore-in-progress", `Deletion of snapshot ${id} was refused.`);
+  }
   await removeObjects(ctx, id);
   await lease.record({ type: "purge", snapshotId: id });
 };
@@ -669,7 +686,9 @@ export const reserveAfterCommit = async (
   for (const record of plan.listing.completed) {
     const id = record.manifest.snapshotId;
     const reasons = plan.reasons.get(id);
-    const rank = reasons ? reductionRankOf(reasons, record.pinned) : undefined;
+    const rank = reasons
+      ? reductionRankOf(reasons, record.pinned || record.restoreHold !== undefined)
+      : undefined;
     if (rank !== undefined) {
       candidates.push({
         id,
@@ -720,12 +739,20 @@ export const reserveSnapshot = async (
     reservedUntil: draft.reservedUntil,
     manifest: draft.manifestText,
   };
+  const reserve = async () => {
+    if (!(await lease.record(change, admitReservation(ctx, change.bytes)))) {
+      throw new SnapshotError(
+        "restore-in-progress",
+        `Snapshot ID ${draft.id} is protected by a restore hold.`,
+      );
+    }
+  };
   try {
-    await lease.record(change, admitReservation(ctx, change.bytes));
+    await reserve();
   } catch (error) {
     if (!(error instanceof SnapshotError && error.code === "capacity-exceeded")) throw error;
     await pruneLocked(ctx, lease);
-    await lease.record(change, admitReservation(ctx, change.bytes));
+    await reserve();
   }
 };
 
@@ -894,7 +921,7 @@ const loadCommitted = async (
   assertSnapshotId(id);
   const { state } = await readState(ctx.storage, ctx.namespace);
   const entry = state.snapshots[id];
-  if (entry?.status !== "committed") {
+  if (!isPublishedSnapshot(entry)) {
     throw new SnapshotError(
       "not-found",
       `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
@@ -967,7 +994,7 @@ const decryptArtifact = async (
 };
 
 /** Materializes, decrypts and validates the archive before a restore can touch a database. */
-const withVerifiedRestoreArtifact = async <T>(
+const withVerifiedArchive = async <T>(
   ctx: SnapshotContext,
   id: string,
   options: RestoreOptions,
@@ -995,8 +1022,51 @@ const withVerifiedRestoreArtifact = async <T>(
   });
 };
 
+const withVerifiedRestoreArtifact = async <T>(
+  ctx: SnapshotContext,
+  id: string,
+  options: RestoreOptions,
+  use: (file: string, manifest: BackupManifest) => Promise<T>,
+): Promise<T> => {
+  assertSnapshotId(id);
+  const token = randomUUID().replaceAll("-", "");
+  const coordination = leaseCtx(ctx);
+  await withLease(coordination, ownerId(), leaseTtl(ctx), async (lease) => {
+    await lease.record({ type: "hold-restore", snapshotId: id, token }, async (state) => {
+      const snapshot = state.snapshots[id];
+      if (!isPublishedSnapshot(snapshot)) {
+        throw new SnapshotError(
+          "not-found",
+          `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
+        );
+      }
+      if (snapshot.restoreHold !== undefined) {
+        throw new SnapshotError(
+          "restore-in-progress",
+          `Snapshot ${id} already has restore hold ${snapshot.restoreHold}.`,
+        );
+      }
+    });
+  });
+  let outcome: { value: T } | { error: unknown };
+  try {
+    outcome = { value: await withVerifiedArchive(ctx, id, options, use) };
+  } catch (error) {
+    outcome = { error };
+  }
+  try {
+    await clearRestoreHold(coordination, id, token);
+  } catch (error) {
+    const message = `Could not release restore hold ${token} on snapshot ${id}.`;
+    if ("error" in outcome) throw new AggregateError([outcome.error, error], message);
+    throw new Error(message, { cause: error });
+  }
+  if ("error" in outcome) throw outcome.error;
+  return outcome.value;
+};
+
 /**
- * Restores a verified snapshot into an explicitly selected, empty database. Read-only on storage.
+ * Restores a verified snapshot into an explicitly selected, empty database with a durable restore hold.
  */
 export const restoreSnapshot = (
   ctx: SnapshotContext,
@@ -1092,7 +1162,7 @@ const setPin = async (ctx: SnapshotContext, id: string, pinned: boolean): Promis
   assertSnapshotId(id);
   await withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) =>
     lease.record({ type: "pin", snapshotId: id, pinned }, async (state) => {
-      if (state.snapshots[id]?.status !== "committed") {
+      if (!isPublishedSnapshot(state.snapshots[id])) {
         throw new SnapshotError(
           "not-found",
           `No committed snapshot ${id} in namespace ${ctx.namespace}.`,

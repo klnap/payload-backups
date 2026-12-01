@@ -46,6 +46,7 @@ const withSnapshotErrors = (
         (error.code === "not-committed" ||
           error.code === "pinned" ||
           error.code === "retention-floor" ||
+          error.code === "restore-in-progress" ||
           error.code === "database-engine-mismatch")
       ) {
         return json({ error: error.code }, 409);

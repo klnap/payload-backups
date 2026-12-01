@@ -115,7 +115,7 @@ suite("delete against a real PostgreSQL database", () => {
     expect(await outcome(verifySnapshot(ctx, oldest))).toBe("not-found");
   });
 
-  test("two processes: a delete during a verify and a restore leaves neither corrupted", async () => {
+  test("two processes: deletion is refused while PostgreSQL is restoring", async () => {
     // Three newer snapshots follow the candidate, so it is outside the floor.
     const deletable = await snapshotNow();
     await snapshotNow();
@@ -123,8 +123,8 @@ suite("delete against a real PostgreSQL database", () => {
     await snapshotNow();
 
     const proc = Bun.spawn(
-      [process.execPath, CHILD, join(dir, "storage"), NAMESPACE, deletable, target, "40"],
-      { stdout: "pipe", stderr: "pipe" },
+      [process.execPath, CHILD, join(dir, "storage"), NAMESPACE, deletable, target],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
     );
     const reader = proc.stdout.getReader();
     const decoder = new TextDecoder();
@@ -136,16 +136,22 @@ suite("delete against a real PostgreSQL database", () => {
         text += decoder.decode(chunk.value, { stream: true });
       }
     };
-    await readUntil((value) => value.includes("ready\n"));
-    await deleteSnapshot(ctx, deletable);
-    await readUntil(() => false);
+    try {
+      await readUntil((value) => value.includes("restoring\n"));
+      expect(text).toContain("restoring\n");
+      await expect(deleteSnapshot(ctx, deletable)).rejects.toMatchObject({
+        code: "restore-in-progress",
+      });
+      expect(await verifySnapshot(ctx, deletable)).toBeDefined();
+    } finally {
+      proc.stdin.end();
+      await readUntil(() => false);
+      await proc.exited;
+    }
     expect(await proc.exited).toBe(0);
-
-    const lines = text.trim().split("\n").slice(1);
-    const results = lines.map((line) => line.split(" ")[1]);
-    expect(lines[0]!.startsWith("restore ")).toBe(true);
-    expect(results.every((r) => r === "ok" || r === "not-found")).toBe(true);
-    expect(results.at(-1)).toBe("not-found");
+    expect(text).toContain("restore ok\n");
+    await deleteSnapshot(ctx, deletable);
+    expect(await outcome(verifySnapshot(ctx, deletable))).toBe("not-found");
     expect(await completedIds()).not.toContain(deletable);
   });
 });

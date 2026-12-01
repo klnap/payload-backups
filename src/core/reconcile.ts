@@ -1,7 +1,12 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { namespaceLeaseHeld, readState, type SnapshotState } from "./coordination.js";
+import {
+  isPublishedSnapshot,
+  namespaceLeaseHeld,
+  readState,
+  type SnapshotState,
+} from "./coordination.js";
 import { type BackupManifest, parseManifest, sha256File } from "./manifest.js";
 import {
   cleanupIncomplete,
@@ -201,12 +206,16 @@ export const planReconcile = async (
   const items: ReconcileItem[] = [];
   const interruptedDeletes: string[] = [];
   for (const [id, entry] of Object.entries(state.snapshots)) {
-    if (entry.status === "committed") {
+    if (isPublishedSnapshot(entry)) {
       items.push({
         category: "committed",
         id,
         bytes: stored.get(id) ?? 0,
-        detail: entry.pinned ? "pinned" : "",
+        detail: entry.restoreHold
+          ? `restore hold ${entry.restoreHold}`
+          : entry.pinned
+            ? "pinned"
+            : "",
         actionable: false,
       });
     } else if (entry.status === "deleting") {
@@ -247,7 +256,7 @@ export const planReconcile = async (
   }
 
   for (const [id, keys] of uploads) {
-    if (state.snapshots[id]?.status === "committed") continue;
+    if (isPublishedSnapshot(state.snapshots[id])) continue;
     for (const key of keys) {
       items.push({
         category: "incompleteUploads",
