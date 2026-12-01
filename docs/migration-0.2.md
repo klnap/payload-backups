@@ -38,7 +38,9 @@ const executor = {
 `defineBackupScheduler`, `BackupSchedulerAdapter`, `SchedulerHealth`, `ScheduleSpec`,
 `payloadBackupScheduler` and `payloadBackupSchedule` are no longer root exports. The plugin owns
 its Payload scheduler integration; configure recurring execution through `backups({ schedule })`.
-`BACKUP_JOB_QUEUE` remains exported for applications that explicitly run Payload jobs by queue.
+`BACKUP_JOB_QUEUE` remains exported because applications can configure Payload's queue-filtered
+`jobs.autoRun` or `payload.jobs.run` without duplicating the plugin's queue name. See the Payload
+queue example in the README.
 The low-level cron parser and signed dispatch handler (`parseCron`, `CronError`, `handleBackupDispatch`,
 `AcceptOccurrence` and `DISPATCH_PATH`) are also private; the plugin validates its schedule and owns
 the dispatch route.

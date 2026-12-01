@@ -215,6 +215,31 @@ objects in the isolated R2 prefix were deleted, and the disposable private repos
 resource, package repository push, or npm publication was used.
 
 Manual dispatch, accurate asynchronous status, direct runner upload, artifact verification, restore correctness and
-occurrence idempotency are live-verified. The only remaining live evidence gap is an observed native scheduled run;
-no code defect was established by the bounded wait, and GitHub does not guarantee an exact schedule time. Neon/R2 and
-Worker/provider verification recorded above were not repeated.
+occurrence idempotency are live-verified. At the time of this verification, the remaining live evidence gap was an
+observed native scheduled run; no code defect was established by the bounded wait, and GitHub does not guarantee an
+exact schedule time. Neon/R2 and Worker/provider verification recorded above were not repeated at that time.
+
+## Codebase cleanup verification (2026-12-01)
+
+This verifies the source at `035ec64` plus a focused correction to the R2 live-test setup. It does not claim a
+published 0.2 artifact.
+
+- PostgreSQL integration tests ran against a new `postgres:18` Docker container bound to loopback only; the server
+  reported 18.7 and the host `psql`/`pg_dump` clients were 18.6. The container used the test suite's random database
+  names and was removed after testing.
+- Encryption tests ran with the official [age v1.3.2 release](https://github.com/FiloSottile/age/releases/tag/v1.3.2).
+  The downloaded Linux amd64 archive SHA-256 matched the release's `cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10`.
+- `bun run check`: 471 passed, 16 skipped, 0 failed across 487 tests in 64 files; build, `publint --strict`, and
+  `attw --profile esm-only --pack .` passed. The opt-in live R2 suite was run separately below. Biome reported 123
+  warnings and 15 informational diagnostics; lint exited successfully. Worker runtime verification had already
+  passed 7 tests before this follow-up and was not repeated because no Worker runtime code changed.
+- The live R2 contract used the existing local `R2_TEST_*` test credential set without printing or storing its
+  values. `tests/storage-contract/r2.test.ts` now uses the internal test constructor to lower transfer thresholds
+  while retaining the real AWS SDK client and R2 endpoint; this restores the intended 20 MiB multipart coverage
+  after test-only limits were removed from the public options type. The test passed 14 cases with 439 assertions in
+  561 seconds, including 1,001-key pagination and creation/listing/abort of 100 multipart uploads. Its random object
+  prefix and multipart uploads were removed by the test cleanup.
+- The public `BACKUP_JOB_QUEUE` export remains intentional: Payload supports queue-filtered `jobs.autoRun` and
+  `payload.jobs.run`, so applications can schedule a dedicated backup queue without duplicating its name. The
+  README now shows this consumer use; the installed Payload 3.94.2 types expose the queue filter, and the packed
+  Payload consumer integration test exercises `payload.jobs.run({ queue: BACKUP_JOB_QUEUE })`.

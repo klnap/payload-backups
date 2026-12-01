@@ -91,6 +91,26 @@ Admin dispatch reports asynchronous GitHub run state; API acceptance is not a co
 Configure the workflow and protected runner secrets with
 [the GitHub Actions guide](https://github.com/klnap/payload-backups/blob/main/docs/github-actions.md).
 
+## Payload job queue
+
+The plugin queues its task on `BACKUP_JOB_QUEUE`. Payload supports queue-filtered `jobs.autoRun` and
+`payload.jobs.run`; use the exported constant when configuring a dedicated backup runner so it polls
+the backup queue instead of the default queue or unrelated application queues:
+
+```ts
+import { buildConfig } from "payload";
+import { BACKUP_JOB_QUEUE, backups } from "@klnap/payload-backups";
+
+export default buildConfig({
+  plugins: [backups({ storage, namespace: "acme/production", schedule: { cron: "0 2 * * *" } })],
+  jobs: {
+    autoRun: [{ cron: "* * * * *", queue: BACKUP_JOB_QUEUE }],
+  },
+});
+```
+
+Payload applications that run jobs manually can also pass it to `payload.jobs.run({ queue })`.
+
 ## PostgreSQL connections
 
 Configure the host, port, user and database in the source and restore URLs. The native backup and
