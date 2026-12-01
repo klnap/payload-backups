@@ -1,0 +1,31 @@
+{
+  "name": "@klnap/payload-backups-playground",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --turbopack --hostname 127.0.0.1 --port ${BACKUPS_PAYLOAD_PORT:-3400}",
+    "build": "next build",
+    "start": "next start --hostname 127.0.0.1 --port ${BACKUPS_PAYLOAD_PORT:-3400}",
+    "importmap": "PAYLOAD_CONFIG_PATH=src/payload.config.ts payload generate:importmap",
+    "types": "PAYLOAD_CONFIG_PATH=src/payload.config.ts payload generate:types",
+    "seed": "bun scripts/seed.ts",
+    "backups": "payload-backups"
+  },
+  "dependencies": {
+    "@klnap/payload-backups": "file:../..",
+    "@payloadcms/db-postgres": "3.94.2",
+    "@payloadcms/next": "3.94.2",
+    "@payloadcms/richtext-lexical": "3.94.2",
+    "@payloadcms/ui": "3.94.2",
+    "graphql": "16.13.0",
+    "payload": "3.94.2",
+    "react": "19.2.9",
+    "react-dom": "19.2.9"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/react": "19.2.14",
+    "next": "16.4.6",
+    "typescript": "7.0.2"
+  }
+}

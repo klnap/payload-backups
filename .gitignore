@@ -1,5 +1,6 @@
 node_modules/
 dist/
+.dist-development/
 coverage/
 *.tsbuildinfo
 *.log
@@ -10,3 +11,11 @@ coverage/
 # Local agent and tooling state
 .serena/
 .claude/
+
+# Payload Backups playground state and local tools
+example/.local-tools/
+example/payload/.next/
+example/payload/data/
+example/payload/.local-tools/
+example/payload/.env
+!example/payload/.env.example
