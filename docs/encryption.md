@@ -174,7 +174,7 @@ $ PAYLOAD_BACKUPS_TARGET_URL=postgres://postgres@localhost:54329/d_doc_tgt paylo
 Source snapshot: 2026-11-28T17-25-26Z_233475d1 (created 2026-11-28T17:25:26.302Z, 1925 bytes)
 Target: localhost:54329/d_doc_tgt
 Integrity check passed.
-Target is empty: yes
+Target preflight: empty
 Restored 2026-11-28T17-25-26Z_233475d1 into localhost:54329/d_doc_tgt.
 ```
 
@@ -185,17 +185,8 @@ $ PAYLOAD_BACKUPS_TARGET_URL=postgres://postgres@localhost:54329/d_doc_tgt paylo
 payload-backups: The identity does not match any recipient of snapshot 2026-11-28T17-25-26Z_233475d1. Use a recipient or recovery identity for this snapshot.
 ```
 
-Restore without `age` in the package: decrypt the artifact with the reference binary, then restore the plain
-archive with `pg_restore` into the empty database.
-
-```sh
-$ age --decrypt --identity recovery-identity.txt --output recovered.dump storage/acme/demo/snapshots/2026-11-28T17-25-26Z_233475d1/database.dump
-$ pg_restore --list recovered.dump | grep "TABLE DATA"
-3288; 0 122766 TABLE DATA public items postgres
-```
-
-The CLI reads only filesystem storage. For Cloudflare R2, call `restoreSnapshot(ctx, id, target, { identity })`
-from code that uses the R2 storage adapter.
+The [offline restore procedure](cli.md#offline-restore) applies to both filesystem storage and
+Cloudflare R2. Run the CLI with the corresponding storage credentials and an age identity.
 
 ## Packed-artifact check
 
@@ -203,8 +194,8 @@ This run checks encryption through the installed npm package, not the source tre
 the commands below in a scratch directory under `$HOME/.cache/enc-e2e`. The consumer is a Payload 3.94.2
 application. `tests/packed-encryption.test.ts` runs the same steps and asserts each result. The consumer
 script `flow.ts` is the one defined there. It uses `backups({ storage, namespace, encryption })`, the
-`queueBackup` path with `payload.jobs.run`, and `restoreSnapshot` from the package exports. The package
-does not export its filesystem adapter, so the consumer defines a directory adapter that follows the
+`queueBackup` path with `payload.jobs.run`, `verifySnapshotRestore` for a disposable database drill,
+and the installed CLI for recovery. The consumer supplies a directory adapter that follows the
 exported `BackupStorageAdapter` contract.
 
 Build and pack:

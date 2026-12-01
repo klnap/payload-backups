@@ -62,7 +62,7 @@ Commands:
   cleanup [--dry-run]         Abort expired reservations and remove orphaned uploads (or only show the plan)
   reconcile [--dry-run]       Classify unresolved storage obligations, then resolve the provably safe ones
                               (exit 1 when an operator must intervene; the plan prints each procedure)
-  restore <id>                Restore into an empty target database (confirm by typing its name)
+  restore <id>                Offline restore into a fresh, isolated PostgreSQL database
   release-restore-hold <id> <token> --yes
                               Release a hold after confirming that its restore process has stopped
   doctor                      Read-only health checks
@@ -88,7 +88,7 @@ Options:
 
 Environment:
   PAYLOAD_BACKUPS_DATABASE_URL   Source database for create
-  PAYLOAD_BACKUPS_TARGET_URL     Restore target. Must name an empty database.
+  PAYLOAD_BACKUPS_TARGET_URL     Restore target URL with an explicit host, user and database
   PAYLOAD_BACKUPS_R2_ACCOUNT_ID, PAYLOAD_BACKUPS_R2_BUCKET
   PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID, PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY
   PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS  Optional whitespace-separated age recipients
@@ -283,11 +283,16 @@ const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
   }
   const targetUrl = requireEnv("PAYLOAD_BACKUPS_TARGET_URL");
   const target: PostgresSource = { connectionString: targetUrl };
-  const database = libpqEnvironment(targetUrl).PGDATABASE;
-  if (!database) throw new UsageError("PAYLOAD_BACKUPS_TARGET_URL must name a database.");
+  const { PGHOST: host, PGUSER: user, PGDATABASE: database } = libpqEnvironment(targetUrl);
+  if (!host || host.includes(",") || !user || !database) {
+    throw new UsageError("PAYLOAD_BACKUPS_TARGET_URL must name one host, a user and a database.");
+  }
   const confirmTarget = values["confirm-target"];
   if (confirmTarget !== undefined && confirmTarget !== database) {
     throw new UsageError(`--confirm-target does not match the target database. Nothing changed.`);
+  }
+  if (values.yes && confirmTarget !== database) {
+    throw new UsageError(`--yes needs --confirm-target ${database} for restore. Nothing changed.`);
   }
   const manifest = await verifySnapshot(ctx, id);
   if (manifest.encryption && identity === undefined) {
@@ -307,16 +312,10 @@ const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
       `Source snapshot: ${manifest.snapshotId} (created ${manifest.createdAt}, ${manifest.artifact.size} bytes)`,
       `Target: ${targetName}`,
       "Integrity check passed.",
-      "Target is empty: yes",
+      "Target preflight: empty",
     ].join("\n"),
   );
-  if (values.yes) {
-    if (confirmTarget !== database) {
-      throw new UsageError(
-        `--yes needs --confirm-target ${database} for restore. Nothing changed.`,
-      );
-    }
-  } else {
+  if (!values.yes) {
     await confirmAction({
       yes: false,
       expected: database,

@@ -21,9 +21,10 @@ non-default extensions, and event triggers. It does not clean an existing databa
 the restored objects are owned by the target role, and original owners and ACLs are not restored. Required extensions
 must be installed on the PostgreSQL server before restoring.
 
-The PostgreSQL restore also refuses a target that has another client connection during preflight,
-including an idle connection pool. Keep the target isolated from application traffic throughout
-the restore window. The session check observes connections at the time it runs.
+Production recovery uses the [offline CLI procedure](cli.md#offline-restore). PostgreSQL restore
+refuses other client connections observed during preflight, including idle connection pools.
+New connections may appear after the check. Maintain target isolation through the whole operation
+and switch the application's connection URL manually after verification.
 
 ## Verification levels
 
@@ -34,7 +35,7 @@ the restore window. The session check observes connections at the time it runs.
 | `restore-verified`     | PostgreSQL successfully restored the archive into a database created for the drill.                                                                 |
 | `application-verified` | The restore succeeded and the application check completed.                                                                                          |
 
-`verifySnapshotRestore` accepts a maintenance database URL on a dedicated PostgreSQL verification
+`verifySnapshotRestore` accepts an administrative connection URL on a dedicated PostgreSQL verification
 server. Use a direct endpoint and a role with `CREATEDB`. Install the extensions needed by the
 snapshot on that server. Supply the age identity via `identity` for encrypted snapshots.
 

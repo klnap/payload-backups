@@ -10,7 +10,7 @@ import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 // Packed-artifact encryption check. Packs this package, installs the tarball into a fresh Payload
 // consumer with `bun add`, and drives encryption only through the installed public API and CLI: the
-// plugin's queue path, restoreSnapshot, and payload-backups. Row counts and checksums are computed here,
+// plugin's queue path, verifySnapshotRestore, and payload-backups. Row counts and checksums are computed here,
 // from the rows the test seeds, never from the implementation's output.
 const run = promisify(execFile);
 const REPO = join(import.meta.dir, "..");
@@ -63,7 +63,6 @@ import {
   backups,
   listBackups,
   queueBackup,
-  restoreSnapshot,
   verifySnapshotRestore,
 } from "@klnap/payload-backups";
 import { buildConfig, createLocalReq, getPayload } from "payload";
@@ -153,20 +152,15 @@ const emit = (result) => process.stdout.write("RESULT " + JSON.stringify(result)
 const [command, root, namespace, ...args] = process.argv.slice(2);
 const storage = directoryStorage(root);
 
-if (command === "restore" || command === "verify-restore") {
+if (command === "verify-restore") {
   const [id, connectionString, identityFile] = args;
   const identity = identityFile === "-" ? undefined : await readFile(identityFile, "utf8");
   try {
-    if (command === "verify-restore") {
-      const verification = await verifySnapshotRestore({ storage, namespace }, id, {
-        server: { connectionString },
-        identity,
-      });
-      emit({ ok: true, ...verification });
-    } else {
-      const manifest = await restoreSnapshot({ storage, namespace }, id, { connectionString }, { identity });
-      emit({ ok: true, snapshotId: manifest.snapshotId });
-    }
+    const verification = await verifySnapshotRestore({ storage, namespace }, id, {
+      server: { connectionString },
+      identity,
+    });
+    emit({ ok: true, ...verification });
   } catch (error) {
     emit({ ok: false, code: error.code ?? "unknown", message: error.message });
   }
@@ -314,13 +308,31 @@ suite("packed package: encryption through the public API and installed CLI", () 
 
   const flow = (args: string[]) => capture("bun", ["flow.ts", ...args], consumer);
 
-  const restore = async (id: string, targetUrl: string, identityFile: string) =>
-    result(await flow(["restore", storageRoot, ENCRYPTED_NS, id, targetUrl, identityFile]));
-
-  const cliEnv = (database: string): NodeJS.ProcessEnv => ({
-    ...ENV,
-    PAYLOAD_BACKUPS_TARGET_URL: withDatabase(database),
-  });
+  const restore = (
+    id: string,
+    targetUrl: string,
+    identityFile?: string,
+    namespace = ENCRYPTED_NS,
+  ) =>
+    capture(
+      "node",
+      [
+        cliBin,
+        "restore",
+        id,
+        "--storage-dir",
+        storageRoot,
+        "--namespace",
+        namespace,
+        "--yes",
+        "--confirm-target",
+        decodeURIComponent(new URL(targetUrl).pathname.slice(1)),
+        "--json",
+        ...(identityFile ? ["--identity", identityFile] : []),
+      ],
+      consumer,
+      { ...ENV, PAYLOAD_BACKUPS_TARGET_URL: targetUrl },
+    );
 
   const newTarget = async (label: string) => {
     const name = `e_pk_${SUFFIX}_${label}`;
@@ -431,7 +443,8 @@ suite("packed package: encryption through the public API and installed CLI", () 
     const target = await newTarget("primary");
     expect(await isEmpty(target)).toBe(true);
     const restored = await restore(encryptedId, target, primaryFile);
-    expect(restored).toEqual({ ok: true, snapshotId: encryptedId });
+    expect(restored.code).toBe(0);
+    expect(JSON.parse(restored.stdout)).toMatchObject({ restored: encryptedId });
     const items = await readItems(target);
     expect(items.count).toBe(ROWS.length);
     expect(items.checksum).toBe(EXPECTED_CHECKSUM);
@@ -454,35 +467,31 @@ suite("packed package: encryption through the public API and installed CLI", () 
 
   test("a missing identity is refused before the target is touched", async () => {
     const target = await newTarget("missing");
-    const refused = await restore(encryptedId, target, "-");
-    expect(refused).toMatchObject({ ok: false, code: "identity-required" });
+    const refused = await restore(encryptedId, target);
+    expect(refused.code).toBe(2);
+    expect(refused.stderr).toContain("is encrypted");
     expect(await isEmpty(target)).toBe(true);
   });
 
   test("a wrong identity is refused before the target is touched", async () => {
     const target = await newTarget("wrong");
     const refused = await restore(encryptedId, target, outsiderFile);
-    expect(refused).toMatchObject({ ok: false, code: "identity-mismatch" });
-    expect(refused.message ?? "").not.toContain(outsider.identity.trim());
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("identity does not match");
+    expect(refused.stderr).not.toContain(outsider.identity.trim());
     expect(await isEmpty(target)).toBe(true);
   });
 
   test("the second recipient (recovery identity) restores into an empty target", async () => {
     const target = await newTarget("recovery");
-    expect(await restore(encryptedId, target, recoveryFile)).toEqual({
-      ok: true,
-      snapshotId: encryptedId,
-    });
+    expect((await restore(encryptedId, target, recoveryFile)).code).toBe(0);
     expect(await readItems(target)).toEqual({ count: ROWS.length, checksum: EXPECTED_CHECKSUM });
   });
 
   test("the recovery identity restores after the primary identity is removed", async () => {
     await rm(primaryFile);
     const target = await newTarget("recovery-only");
-    expect(await restore(encryptedId, target, recoveryFile)).toEqual({
-      ok: true,
-      snapshotId: encryptedId,
-    });
+    expect((await restore(encryptedId, target, recoveryFile)).code).toBe(0);
     expect(await readItems(target)).toEqual({ count: ROWS.length, checksum: EXPECTED_CHECKSUM });
   });
 
@@ -500,55 +509,19 @@ suite("packed package: encryption through the public API and installed CLI", () 
 
     const target = await createDatabase(`e_pk_${SUFFIX}_plain`);
     targets.push(`e_pk_${SUFFIX}_plain`);
-    const restored = result(await flow(["restore", storageRoot, PLAIN_NS, plainId, target, "-"]));
-    expect(restored).toEqual({ ok: true, snapshotId: plainId });
+    const restored = await restore(plainId, target, undefined, PLAIN_NS);
+    expect(restored.code).toBe(0);
     expect(await readItems(target)).toEqual({ count: ROWS.length, checksum: EXPECTED_CHECKSUM });
   });
 
   test("the installed CLI restores with the right identity and refuses the wrong one without key material", async () => {
     const good = await newTarget("cli-good");
-    const restored = await capture(
-      "node",
-      [
-        cliBin,
-        "restore",
-        encryptedId,
-        "--storage-dir",
-        storageRoot,
-        "--namespace",
-        ENCRYPTED_NS,
-        "--identity",
-        recoveryFile,
-        "--yes",
-        "--confirm-target",
-        `e_pk_${SUFFIX}_cli-good`,
-      ],
-      consumer,
-      cliEnv(`e_pk_${SUFFIX}_cli-good`),
-    );
+    const restored = await restore(encryptedId, good, recoveryFile);
     expect(restored.code).toBe(0);
     expect(await readItems(good)).toEqual({ count: ROWS.length, checksum: EXPECTED_CHECKSUM });
 
     const bad = await newTarget("cli-bad");
-    const wrong = await capture(
-      "node",
-      [
-        cliBin,
-        "restore",
-        encryptedId,
-        "--storage-dir",
-        storageRoot,
-        "--namespace",
-        ENCRYPTED_NS,
-        "--identity",
-        outsiderFile,
-        "--yes",
-        "--confirm-target",
-        `e_pk_${SUFFIX}_cli-bad`,
-      ],
-      consumer,
-      cliEnv(`e_pk_${SUFFIX}_cli-bad`),
-    );
+    const wrong = await restore(encryptedId, bad, outsiderFile);
     expect(wrong.code).toBe(1);
     expect(await isEmpty(bad)).toBe(true);
     for (const output of [restored.stdout, restored.stderr, wrong.stdout, wrong.stderr]) {
@@ -564,7 +537,8 @@ suite("packed package: encryption through the public API and installed CLI", () 
 
     const target = await newTarget("corrupt");
     const refused = await restore(encryptedId, target, recoveryFile);
-    expect(refused).toMatchObject({ ok: false, code: "artifact-mismatch" });
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("artifact does not match its manifest");
     expect(await isEmpty(target)).toBe(true);
   });
 });

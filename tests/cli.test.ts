@@ -137,6 +137,38 @@ describe("CLI exit codes and usage", () => {
     expect(result.stderr).toContain("Restore needs confirmation");
   });
 
+  test("restore requires an explicit target URL for one PostgreSQL database", async () => {
+    const args = [
+      "restore",
+      "2026-11-28T02-00-00Z_abcdef12",
+      "--storage-dir",
+      dir,
+      "--namespace",
+      "a/b",
+      "--yes",
+      "--confirm-target",
+      "recovery",
+    ];
+    const missing = await cli(args, {
+      DATABASE_URL: "postgresql://operator@db.example.test/recovery",
+      PAYLOAD_BACKUPS_TARGET_URL: "",
+    });
+    expect(missing.code).toBe(2);
+    expect(missing.stderr).toContain("PAYLOAD_BACKUPS_TARGET_URL is not set");
+
+    for (const target of [
+      "postgresql:///recovery",
+      "postgresql://db.example.test/recovery",
+      "postgresql://operator@db.example.test,other.example.test/recovery",
+    ]) {
+      const result = await cli(args, { PAYLOAD_BACKUPS_TARGET_URL: target });
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(
+        "PAYLOAD_BACKUPS_TARGET_URL must name one host, a user and a database",
+      );
+    }
+  });
+
   test("prune without a terminal and nothing to prune exits 0 and reports no deletion", async () => {
     const result = await cli(["prune", "--json", "--storage-dir", dir, "--namespace", "a/b"]);
     expect(result.code).toBe(0);

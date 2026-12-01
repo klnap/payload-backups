@@ -35,8 +35,6 @@ export {
   checkDeletion,
   type DeleteOptions,
   deleteSnapshot,
-  type RestoreOptions,
-  restoreSnapshot,
   type SnapshotRestoreVerification,
   type SnapshotRestoreVerificationOptions,
   verifySnapshotRestore,

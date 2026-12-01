@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 const run = promisify(execFile);
@@ -166,6 +168,27 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
     );
     expect(wrongName.code).toBe(2);
     expect(wrongName.stderr).toContain("does not match");
+
+    const client = spawn("psql", ["--no-password", "-qtAX", "-v", "ON_ERROR_STOP=1"], {
+      env: { ...process.env, ...libpqEnvironment(target) },
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const closed = once(client, "close");
+    const queryClient = async (label: string) => {
+      const output = once(client.stdout, "data").then(([chunk]) => String(chunk).trim());
+      client.stdin.write(`select '${label}';\n`);
+      return Promise.race([output, closed.then(() => "closed")]);
+    };
+    try {
+      expect(await queryClient("connected")).toBe("connected");
+      const refused = await cli(["restore", id, "--yes", "--confirm-target", "c_cli_dst"], env);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("has other database clients");
+      expect(await queryClient("still connected")).toBe("still connected");
+    } finally {
+      client.stdin.end();
+      await closed;
+    }
 
     const restored = await cli(["restore", id, "--yes", "--confirm-target", "c_cli_dst"], env);
     expect(restored.code).toBe(0);

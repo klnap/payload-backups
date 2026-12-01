@@ -41,7 +41,6 @@ const ROOT_EXPORTS = [
   "payloadBackupSchedule",
   "payloadBackupScheduler",
   "queueBackup",
-  "restoreSnapshot",
   "selectRetention",
   "verifySnapshotRestore",
 ];

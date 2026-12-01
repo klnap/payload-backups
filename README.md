@@ -99,6 +99,11 @@ restore tools use an isolated environment. Move any settings previously supplied
 `sslrootcert`, `sslcert`, `sslkey`, `sslcrl` and `sslcrldir` for TLS files, and `passfile` for an
 explicit PostgreSQL password file. Percentage-encode file paths in URL query values.
 
+For disaster recovery, use the CLI to restore into a newly provisioned, empty PostgreSQL database.
+Keep the target isolated from application traffic until you have verified the restored data and
+manually switched the application's `DATABASE_URL`. See the
+[offline restore procedure](https://github.com/klnap/payload-backups/blob/main/docs/cli.md#offline-restore).
+
 Use `verifySnapshotRestore` to test recovery into a disposable database on a dedicated
 verification server. An optional application check can start Payload and validate the restored
 data. See [verification levels and setup](https://github.com/klnap/payload-backups/blob/main/docs/database-compatibility.md#verification-levels).

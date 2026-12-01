@@ -70,11 +70,23 @@ same R2 adapter and coordination safeguards as the Payload plugin. Set optional
 `create --occurrence-key <id>` records a stable occurrence. Reusing the same identifier skips an
 already completed or in-progress run and refuses an earlier failed or interrupted run. GitHub
 Actions uses this option so workflow retries cannot publish a second snapshot for the same request.
-The `doctor` command currently checks filesystem storage; other snapshot commands accept either
-storage mode.
 
-The restore target comes only from `PAYLOAD_BACKUPS_TARGET_URL`. The CLI never infers a database
-from the source or from the environment of the Payload application.
+## Offline restore
+
+1. Provision an empty PostgreSQL database for recovery, with the extensions needed by the backup.
+   Keep application traffic and other writers away from the target throughout the restore. Use a
+   direct database endpoint, including on managed PostgreSQL.
+2. Set `PAYLOAD_BACKUPS_TARGET_URL` to the target connection URL, with one host, a user and the
+   database name. From an offline recovery runner, run `payload-backups restore <snapshot-id>`
+   with the snapshot's storage settings. Confirm the displayed target and type its database name.
+   In scripts, pass `--yes --confirm-target <database>`. Supply an age identity for encrypted
+   snapshots.
+3. Verify the restored schema and data. When the application is ready to cut over, manually set its
+   `DATABASE_URL` to the restored database.
+
+Preflight refuses user objects and observed client connections. These checks are point-in-time
+observations. Another session can connect between preflight and restore, so the operator must
+maintain isolation for the whole restore window.
 
 ## Doctor checks
 
