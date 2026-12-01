@@ -92,7 +92,10 @@ suite("payload-backups CLI against a real PostgreSQL database", () => {
     const listed = JSON.parse((await cli(["list"])).stdout) as { snapshots: { id: string }[] };
     expect(listed.snapshots.map((s) => s.id)).toEqual([id]);
 
-    expect(JSON.parse((await cli(["verify", id])).stdout).verified).toBe(true);
+    expect(JSON.parse((await cli(["verify", id])).stdout)).toMatchObject({
+      verified: true,
+      verificationLevel: "integrity-verified",
+    });
     expect(JSON.parse((await cli(["prune", "--dry-run"])).stdout)).toEqual({
       delete: [],
       reclaimableBytes: 0,

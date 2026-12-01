@@ -133,7 +133,7 @@ It does not need the source application, the source database, or a Payload insta
 
 ```sh
 $ payload-backups verify 2026-11-28T17-25-26Z_233475d1 --storage-dir ./storage --namespace acme/demo
-Verified 2026-11-28T17-25-26Z_233475d1.
+Snapshot 2026-11-28T17-25-26Z_233475d1 integrity verified.
 ```
 
 `verify` checks the stored ciphertext against the manifest's size and SHA-256. It cannot check archive
@@ -153,7 +153,7 @@ Pass the identity with `--identity <file>`, or name an environment variable that
 $ PAYLOAD_BACKUPS_TARGET_URL=postgres://postgres@localhost:54329/d_doc_tgt payload-backups restore 2026-11-28T17-25-26Z_233475d1 --storage-dir ./storage --namespace acme/demo --identity recovery-identity.txt --yes --confirm-target d_doc_tgt
 Source snapshot: 2026-11-28T17-25-26Z_233475d1 (created 2026-11-28T17:25:26.302Z, 1925 bytes)
 Target: localhost:54329/d_doc_tgt
-Verification: passed
+Integrity check passed.
 Target is empty: yes
 Restored 2026-11-28T17-25-26Z_233475d1 into localhost:54329/d_doc_tgt.
 ```

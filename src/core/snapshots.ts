@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { postgresBackupDatabase } from "../adapters/database/postgres.js";
+import {
+  postgresBackupDatabase,
+  withPostgresVerificationDatabase,
+} from "../adapters/database/postgres.js";
 import {
   isDatabaseConsistency,
   isDatabaseEngine,
@@ -963,16 +966,13 @@ const decryptArtifact = async (
   }
 };
 
-/**
- * Restores a verified snapshot into an explicitly selected, empty database. Read-only on storage.
- * An encrypted snapshot is decrypted into the private work directory before the database is touched.
- */
-export const restoreSnapshot = async (
+/** Materializes, decrypts and validates the archive before a restore can touch a database. */
+const withVerifiedRestoreArtifact = async <T>(
   ctx: SnapshotContext,
   id: string,
-  target: DatabaseSource,
-  options: RestoreOptions = {},
-): Promise<BackupManifest> => {
+  options: RestoreOptions,
+  use: (file: string, manifest: BackupManifest) => Promise<T>,
+): Promise<T> => {
   const { manifest } = await loadCommitted(ctx, id);
   assertManifestEngine(ctx, manifest);
   if (manifest.encryption && !options.identity) {
@@ -991,6 +991,21 @@ export const restoreSnapshot = async (
       file = plain;
     }
     await database.verifyArchive(file);
+    return use(file, manifest);
+  });
+};
+
+/**
+ * Restores a verified snapshot into an explicitly selected, empty database. Read-only on storage.
+ */
+export const restoreSnapshot = (
+  ctx: SnapshotContext,
+  id: string,
+  target: DatabaseSource,
+  options: RestoreOptions = {},
+): Promise<BackupManifest> => {
+  const database = databaseAdapterOf(ctx);
+  return withVerifiedRestoreArtifact(ctx, id, options, async (file, manifest) => {
     // The adapter must still enforce emptiness at the point it restores, since a target can
     // change between this check and the restore operation.
     if (!(await database.isEmpty(target))) {
@@ -1002,6 +1017,43 @@ export const restoreSnapshot = async (
     await database.restore(target, file);
     return manifest;
   });
+};
+
+export type SnapshotRestoreVerificationOptions = RestoreOptions & {
+  /** Maintenance database on a dedicated PostgreSQL verification server. The role needs CREATEDB. */
+  server: DatabaseSource;
+  /** Throw if application-level checks fail. Close any application resources before returning. */
+  checkApplication?: (target: DatabaseSource) => Promise<void>;
+};
+
+export type SnapshotRestoreVerification = {
+  snapshotId: string;
+  level: "restore-verified" | "application-verified";
+};
+
+/** Restore a PostgreSQL snapshot into a database created specifically for this verification. */
+export const verifySnapshotRestore = async (
+  ctx: SnapshotContext,
+  id: string,
+  options: SnapshotRestoreVerificationOptions,
+): Promise<SnapshotRestoreVerification> => {
+  if (databaseAdapterOf(ctx) !== postgresBackupDatabase) {
+    throw new SnapshotError(
+      "database-adapter-error",
+      "Verification restores require the first-party PostgreSQL adapter.",
+    );
+  }
+  const { server, checkApplication } = options;
+  return withVerifiedRestoreArtifact(ctx, id, options, (file, manifest) =>
+    withPostgresVerificationDatabase(server, async (target) => {
+      await postgresBackupDatabase.restore(target, file);
+      await checkApplication?.(target);
+      return {
+        snapshotId: manifest.snapshotId,
+        level: checkApplication ? "application-verified" : "restore-verified",
+      };
+    }),
+  );
 };
 
 export type DeleteOptions = {

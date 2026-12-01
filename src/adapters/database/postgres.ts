@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import type { BackupDatabaseAdapter, DatabaseSource } from "../../core/database.js";
 
@@ -30,8 +31,8 @@ export type PostgresSource = DatabaseSource;
 export class PostgresBackupError extends Error {
   readonly code: "unsupported-url" | "tool-failed" | "target-not-empty" | "archive-invalid";
 
-  constructor(code: PostgresBackupError["code"], message: string) {
-    super(message);
+  constructor(code: PostgresBackupError["code"], message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "PostgresBackupError";
     this.code = code;
   }
@@ -268,6 +269,61 @@ export const postgresToolVersion = async (): Promise<string> => {
     timeout: 10_000,
   });
   return stdout.trim();
+};
+
+/** Provision a new database for a drill. Only a database created by this call is dropped. */
+export const withPostgresVerificationDatabase = async <T>(
+  server: PostgresSource,
+  verify: (target: PostgresSource) => Promise<T>,
+): Promise<T> => {
+  const { connectionString } = server;
+  const connection = libpqEnvironment(connectionString);
+  if (!connection.PGHOST || !connection.PGUSER || !connection.PGDATABASE) {
+    throw new PostgresBackupError(
+      "unsupported-url",
+      "A verification server URL must name its host, user and maintenance database.",
+    );
+  }
+  const name = `pb_verify_${randomUUID().replaceAll("-", "")}`;
+  const url = new URL(connectionString);
+  url.pathname = `/${name}`;
+  const sql = (statement: string) =>
+    exec(
+      "psql",
+      ["--no-password", "-X", "-v", "ON_ERROR_STOP=1", "-c", statement],
+      connectionString,
+    );
+
+  try {
+    await sql(`CREATE DATABASE "${name}" TEMPLATE template0`);
+  } catch (error) {
+    throw new PostgresBackupError(
+      "tool-failed",
+      `Could not confirm creation of verification database "${name}". Inspect it on the verification server.`,
+      { cause: error },
+    );
+  }
+  let outcome: { value: T } | { error: unknown };
+  try {
+    outcome = { value: await verify({ connectionString: url.href }) };
+  } catch (error) {
+    outcome = { error };
+  }
+  try {
+    await sql(`DROP DATABASE "${name}" WITH (FORCE)`);
+  } catch (error) {
+    const cleanup = new PostgresBackupError(
+      "tool-failed",
+      `Could not drop verification database "${name}". Inspect it on the verification server.`,
+      { cause: error },
+    );
+    if ("error" in outcome) {
+      throw new AggregateError([outcome.error, cleanup], cleanup.message);
+    }
+    throw cleanup;
+  }
+  if ("error" in outcome) throw outcome.error;
+  return outcome.value;
 };
 
 /** True when no user-created database objects remain in the target database. */

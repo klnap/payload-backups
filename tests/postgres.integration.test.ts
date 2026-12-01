@@ -20,6 +20,7 @@ import {
   SnapshotError,
   verifySnapshot,
 } from "../src/core/snapshots.js";
+import { verifySnapshotRestore } from "../src/index.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
@@ -177,6 +178,62 @@ suite("PostgreSQL vertical slice (real database)", () => {
       "select count(*) from information_schema.table_constraints where constraint_type='FOREIGN KEY' and table_name='posts'",
     );
     expect(fk.stdout.trim()).toBe("1");
+  });
+
+  test("a verification restore uses a disposable database and runs application checks", async () => {
+    if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
+    const source = await createDatabase("pb_src_restore_verify");
+    await psql(source, FIXTURE_SQL);
+    await psql(source, "create extension pg_trgm");
+    const ctx = ctxFor({ namespace: "rt/restore-verification" });
+    const manifest = await createSnapshot(ctx, { connectionString: source });
+    const server = { connectionString: ADMIN_URL };
+
+    await expect(verifySnapshotRestore(ctx, manifest.snapshotId, { server })).resolves.toEqual({
+      snapshotId: manifest.snapshotId,
+      level: "restore-verified",
+    });
+
+    const restoredDatabases: string[] = [];
+    const result = await verifySnapshotRestore(ctx, manifest.snapshotId, {
+      server,
+      async checkApplication({ connectionString }) {
+        const name = new URL(connectionString).pathname.slice(1);
+        expect(name).toMatch(/^pb_verify_[a-f0-9]{32}$/);
+        restoredDatabases.push(name);
+        const { stdout } = await psql(
+          connectionString,
+          "select posts.title, users.email, posts_locales.title, _posts_v.version->>'title' " +
+            "from posts join users on author_id = users.id " +
+            "join posts_locales on posts_locales._parent_id = posts.id " +
+            "join _posts_v on _posts_v.parent_id = posts.id",
+        );
+        expect(stdout.trim()).toBe("Hello|a@example.test|Witaj|v1");
+        expect((await psql(connectionString, "select nextval('users_id_seq')")).stdout.trim()).toBe(
+          "3",
+        );
+        expect(
+          (await psql(connectionString, "select similarity('same', 'same')")).stdout.trim(),
+        ).toBe("1");
+      },
+    });
+    expect(result).toEqual({ snapshotId: manifest.snapshotId, level: "application-verified" });
+    const rejected = new Error("Application check failed");
+    await expect(
+      verifySnapshotRestore(ctx, manifest.snapshotId, {
+        server,
+        async checkApplication({ connectionString }) {
+          restoredDatabases.push(new URL(connectionString).pathname.slice(1));
+          throw rejected;
+        },
+      }),
+    ).rejects.toBe(rejected);
+    expect(new Set(restoredDatabases).size).toBe(2);
+    const { stdout } = await psql(
+      ADMIN_URL,
+      "select datname from pg_database where starts_with(datname, 'pb_verify_')",
+    );
+    for (const name of restoredDatabases) expect(stdout).not.toContain(name);
   });
 
   test("a missing coordination state refuses listing when an uncommitted artifact exists", async () => {

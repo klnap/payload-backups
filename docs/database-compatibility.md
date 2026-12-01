@@ -21,6 +21,36 @@ non-default extensions, and event triggers. It does not clean an existing databa
 the restored objects are owned by the target role, and original owners and ACLs are not restored. Required extensions
 must be installed on the PostgreSQL server before restoring.
 
+## Verification levels
+
+| Level                  | Evidence                                                                                                                                            |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `completed`            | The backup was committed to storage.                                                                                                                |
+| `integrity-verified`   | The CLI and Admin checked the stored artifact against the committed manifest. For plaintext backups they also read the archive's table of contents. |
+| `restore-verified`     | PostgreSQL successfully restored the archive into a database created for the drill.                                                                 |
+| `application-verified` | The restore succeeded and the application check completed.                                                                                          |
+
+`verifySnapshotRestore` accepts a maintenance database URL on a dedicated PostgreSQL verification
+server. Use a direct endpoint and a role with `CREATEDB`. Install the extensions needed by the
+snapshot on that server. Supply the age identity via `identity` for encrypted snapshots.
+
+```ts
+import { verifySnapshotRestore } from "@klnap/payload-backups";
+
+const result = await verifySnapshotRestore({ storage, namespace }, snapshotId, {
+  server: { connectionString: verificationServerUrl },
+  checkApplication: async ({ connectionString }) => {
+    await checkRestoredPayload(connectionString);
+  },
+});
+```
+
+In this example, `checkRestoredPayload` is application code. Start Payload with schema push disabled,
+read the data you need to recover, throw if a check fails, and close the database pool before
+returning. Omit the callback for a database-only drill. The operation drops the temporary database
+after a successful or failed check and returns the level to the caller. A process or server failure
+can require manual cleanup on the verification server.
+
 ## Custom database adapters
 
 The plugin defaults to PostgreSQL. A custom adapter is configured with an explicit source because Payload's database

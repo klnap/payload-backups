@@ -41,6 +41,10 @@ safety floor, integrity checks, or target checks. Delete refusals also apply wit
 `--confirm-target` is a script check. It is accepted in any mode and must match the target
 database, or the command exits 2.
 
+`verify --json` reports `verificationLevel: "integrity-verified"` alongside `verified: true`.
+For encrypted backups the verification reads the ciphertext. Use the
+[verification restore API](database-compatibility.md#verification-levels) for a recovery drill.
+
 For direct R2 access, set `PAYLOAD_BACKUPS_R2_ACCOUNT_ID`, `PAYLOAD_BACKUPS_R2_BUCKET`,
 `PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID`, and `PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY`. The CLI uses the
 same R2 adapter and coordination safeguards as the Payload plugin. Set optional

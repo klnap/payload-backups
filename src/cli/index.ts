@@ -289,7 +289,7 @@ const commandRestore = async (ctx: SnapshotContext): Promise<number> => {
     [
       `Source snapshot: ${manifest.snapshotId} (created ${manifest.createdAt}, ${manifest.artifact.size} bytes)`,
       `Target: ${targetName}`,
-      "Verification: passed",
+      "Integrity check passed.",
       "Target is empty: yes",
     ].join("\n"),
   );
@@ -621,7 +621,10 @@ const main = async (): Promise<number> => {
     }
     case "verify": {
       const manifest = await verifySnapshot(contextFromOptions(), positional(1, "id"));
-      emit({ id: manifest.snapshotId, verified: true }, `Verified ${manifest.snapshotId}.`);
+      emit(
+        { id: manifest.snapshotId, verified: true, verificationLevel: "integrity-verified" },
+        `Snapshot ${manifest.snapshotId} integrity verified.`,
+      );
       return 0;
     }
     case "prune":

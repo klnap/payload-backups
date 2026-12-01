@@ -41,6 +41,7 @@ type Captured = { code: number; stdout: string; stderr: string };
 type FlowResult = {
   ok: boolean;
   snapshotId?: string;
+  level?: string;
   snapshots?: string[];
   code?: string;
   message?: string;
@@ -63,6 +64,7 @@ import {
   listBackups,
   queueBackup,
   restoreSnapshot,
+  verifySnapshotRestore,
 } from "@klnap/payload-backups";
 import { buildConfig, createLocalReq, getPayload } from "payload";
 
@@ -151,12 +153,20 @@ const emit = (result) => process.stdout.write("RESULT " + JSON.stringify(result)
 const [command, root, namespace, ...args] = process.argv.slice(2);
 const storage = directoryStorage(root);
 
-if (command === "restore") {
+if (command === "restore" || command === "verify-restore") {
   const [id, connectionString, identityFile] = args;
   const identity = identityFile === "-" ? undefined : await readFile(identityFile, "utf8");
   try {
-    const manifest = await restoreSnapshot({ storage, namespace }, id, { connectionString }, { identity });
-    emit({ ok: true, snapshotId: manifest.snapshotId });
+    if (command === "verify-restore") {
+      const verification = await verifySnapshotRestore({ storage, namespace }, id, {
+        server: { connectionString },
+        identity,
+      });
+      emit({ ok: true, ...verification });
+    } else {
+      const manifest = await restoreSnapshot({ storage, namespace }, id, { connectionString }, { identity });
+      emit({ ok: true, snapshotId: manifest.snapshotId });
+    }
   } catch (error) {
     emit({ ok: false, code: error.code ?? "unknown", message: error.message });
   }
@@ -425,6 +435,21 @@ suite("packed package: encryption through the public API and installed CLI", () 
     const items = await readItems(target);
     expect(items.count).toBe(ROWS.length);
     expect(items.checksum).toBe(EXPECTED_CHECKSUM);
+  });
+
+  test("the packed verification API restores an encrypted snapshot after the source is gone", async () => {
+    if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
+    const verification = result(
+      await flow([
+        "verify-restore",
+        storageRoot,
+        ENCRYPTED_NS,
+        encryptedId,
+        ADMIN_URL,
+        primaryFile,
+      ]),
+    );
+    expect(verification).toEqual({ ok: true, snapshotId: encryptedId, level: "restore-verified" });
   });
 
   test("a missing identity is refused before the target is touched", async () => {

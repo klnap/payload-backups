@@ -107,7 +107,11 @@ export const backupEndpoints = (): Endpoint[] => [
     method: "post",
     handler: withSnapshotErrors(async (req) => {
       const manifest = await verifyBackup(req.payload, { req, id: snapshotId(req) });
-      return json({ verified: true, snapshotId: manifest.snapshotId });
+      return json({
+        verified: true,
+        snapshotId: manifest.snapshotId,
+        verificationLevel: "integrity-verified",
+      });
     }),
   },
   {

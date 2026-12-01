@@ -37,6 +37,9 @@ export {
   deleteSnapshot,
   type RestoreOptions,
   restoreSnapshot,
+  type SnapshotRestoreVerification,
+  type SnapshotRestoreVerificationOptions,
+  verifySnapshotRestore,
 } from "./core/snapshots.js";
 export type { BackupStorageAdapter, StoredObjectInfo } from "./core/storage.js";
 export { BackupStorageError, type BackupStorageErrorCode } from "./core/storage.js";

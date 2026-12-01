@@ -371,7 +371,7 @@ export const BackupsClient = () => {
     act(
       "Verify",
       () => request("POST", `/payload-backups/snapshots/${id}/verify`),
-      `Snapshot ${id} verified.`,
+      `Snapshot ${id} integrity verified.`,
     );
 
   const setPinned = (id: string, pinned: boolean) =>

@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { createLocalReq, getPayload, type Payload, type PayloadRequest } from "payload";
 import { libpqEnvironment } from "../../src/adapters/database/postgres.js";
 import { listSnapshots, restoreSnapshot, verifySnapshot } from "../../src/core/snapshots.js";
+import { verifySnapshotRestore } from "../../src/index.js";
 import { backups } from "../../src/plugin/backups.js";
 import { listBackups, queueBackup } from "../../src/plugin/operations.js";
 import { BACKUP_QUEUE, BACKUP_TASK_SLUG } from "../../src/plugin/options.js";
@@ -295,6 +296,30 @@ suite("Payload 3.94.2 application: backup, restore, and reopen", () => {
     expect(login.user?.roles).toEqual(["admin"]);
     comparisons.push("auth login with the source password succeeds");
     expect(comparisons).toHaveLength(9);
+  });
+
+  test("a verification restore opens a real Payload instance and compares restored state", async () => {
+    if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
+    const result = await verifySnapshotRestore(
+      { storage, namespace: NAMESPACE },
+      manualSnapshotId,
+      {
+        server: { connectionString: ADMIN_URL },
+        async checkApplication({ connectionString }) {
+          const verification = await getPayload({
+            config: buildTestConfig({ connectionString, plugins: [accessPlugin()], push: false }),
+            key: `verification:${suffix}`,
+          });
+          try {
+            expect(await readState(verification)).toEqual(await readState(source));
+          } finally {
+            await (verification.db as { pool?: { end(): Promise<void> } }).pool?.end();
+            await verification.destroy();
+          }
+        },
+      },
+    );
+    expect(result).toEqual({ snapshotId: manualSnapshotId, level: "application-verified" });
   });
 
   test("restored schema matches the source and the Local API can write", async () => {

@@ -43,6 +43,7 @@ const ROOT_EXPORTS = [
   "queueBackup",
   "restoreSnapshot",
   "selectRetention",
+  "verifySnapshotRestore",
 ];
 
 let tmp: string;
