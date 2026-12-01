@@ -3,11 +3,11 @@ import { BACKUPS_NAV_LINK, BACKUPS_VIEW, BACKUPS_VIEW_KEY } from "../admin/const
 import { backupEndpoints } from "../admin/endpoints.js";
 import { BACKUP_SETTINGS_SLUG, backupSettingsGlobal } from "../notifications/settings.js";
 import { handleBackupDispatch } from "../scheduler/dispatch.js";
+import { BACKUP_JOB_QUEUE } from "../scheduler/payload.js";
 import { DISPATCH_PATH } from "../scheduler/protocol.js";
 import { assertSecret } from "../scheduler/signing.js";
 import { acceptDispatch, CUSTOM_KEY, executeBackup } from "./operations.js";
 import {
-  BACKUP_QUEUE,
   BACKUP_TASK_SLUG,
   type BackupsPluginOptions,
   type ResolvedBackupsOptions,
@@ -65,7 +65,7 @@ export const backups = (options: BackupsPluginOptions): Plugin => {
         schedule: [
           {
             cron: resolved.schedule.cron,
-            queue: BACKUP_QUEUE,
+            queue: BACKUP_JOB_QUEUE,
             hooks: {
               // Keeps Payload's default constraints and gives each scheduled slot a stable occurrence key.
               beforeSchedule: async (args) => {

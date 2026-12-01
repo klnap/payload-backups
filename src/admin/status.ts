@@ -9,7 +9,7 @@ import {
   SnapshotError,
   type SnapshotRecord,
 } from "../core/snapshots.js";
-import { SNAPSHOT_MAX_AGE_MS } from "../doctor/doctor.js";
+import { SNAPSHOT_MAX_AGE_MS } from "../core/health.js";
 import { reportIncident, resolveIncident } from "../notifications/send.js";
 import {
   assertAllowed,
@@ -20,7 +20,7 @@ import {
 import { BACKUP_TASK_SLUG, type ResolvedBackupsOptions } from "../plugin/options.js";
 import { payloadBackupScheduler } from "../scheduler/payload.js";
 
-export type BackupHealth = "healthy" | "degraded" | "failing" | "unknown";
+type BackupHealth = "healthy" | "degraded" | "failing" | "unknown";
 
 type LastAttempt = {
   status: "queued" | "processing" | "accepted" | "running" | "completed" | "failed" | "unknown";

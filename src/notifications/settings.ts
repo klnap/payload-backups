@@ -21,7 +21,7 @@ const MAX_RECIPIENTS = 20;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** Server-owned rate-limit state. Incident dedup lives in namespace storage, not in this global. */
-export type DedupState = {
+type DedupState = {
   /** Keyed by namespace: instant of the last test email. */
   testEmailAt: Record<string, number>;
 };

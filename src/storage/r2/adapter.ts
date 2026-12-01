@@ -38,8 +38,8 @@ const BASE_BACKOFF_MS = 200;
 const ABORT_ROUNDS = 3;
 const WRITE_ID = "write-id";
 
-/** The only SDK surface the adapter uses. Tests inject a fake through `client`. */
-export type R2SendClient = {
+/** The only SDK surface the adapter uses. */
+type R2SendClient = {
   send(command: object, options?: { abortSignal?: AbortSignal }): Promise<unknown>;
 };
 
@@ -48,12 +48,10 @@ export type CloudflareR2Options = {
   bucket: string;
   accessKeyId: string;
   secretAccessKey: string;
-  /** Replaces the SDK client. Only `send` is used. Intended for tests. */
+};
+
+type R2AdapterOptions = CloudflareR2Options & {
   client?: R2SendClient;
-  /**
-   * Upload sizes for the single-PutObject and part paths. Defaults are the R2 limits. Intended for tests, which
-   * cannot write gigabytes. Production code must not set them.
-   */
   limits?: { singlePutBytes?: number; partBytes?: number };
 };
 
@@ -83,7 +81,9 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * Cloudflare R2 over the S3 API. Writes use `If-None-Match: *` so the object is created only if
  * the key is absent. An ambiguous write is reconciled by HEAD and the `write-id` metadata.
  */
-export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupStorageAdapter => {
+export const createR2BackupStorageForTesting = (
+  options: R2AdapterOptions,
+): BackupStorageAdapter => {
   const sdk: R2SendClient =
     options.client ??
     new S3Client({
@@ -485,3 +485,6 @@ export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupS
     },
   };
 };
+
+export const cloudflareR2BackupStorage = (options: CloudflareR2Options): BackupStorageAdapter =>
+  createR2BackupStorageForTesting(options);

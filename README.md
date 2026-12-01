@@ -1,6 +1,6 @@
 # @klnap/payload-backups
 
-Back up PostgreSQL databases from Payload CMS to Cloudflare R2, with verified snapshots and guarded restore. Initial release `0.1.0` is prepared but unpublished.
+Back up PostgreSQL databases from Payload CMS to Cloudflare R2, with verified snapshots and guarded restore.
 
 ## Quick start
 
@@ -22,7 +22,7 @@ plugins: [
 ],
 ```
 
-## Status
+## Features
 
 The package provides:
 
@@ -47,13 +47,13 @@ The package provides:
   `cleanup`, `delete`, `restore`, `reconcile`, `doctor`, `init cloudflare` and `init github-actions`. See
   [the CLI guide](https://github.com/klnap/payload-backups/blob/main/docs/cli.md).
 
-Initial first-party support: PostgreSQL (including Neon) and Cloudflare R2. Payload Jobs and Cloudflare Workers
-are supported schedulers. MongoDB, SQLite, libSQL/Turso and D1 are deferred. The plugin uses PostgreSQL dump and
-restore for its first-party database path; `BackupDatabaseAdapter`, `BackupStorageAdapter` and
-`BackupSchedulerAdapter` remain public extension contracts.
+First-party integrations support PostgreSQL (including Neon), Cloudflare R2, Payload Jobs and Cloudflare Workers.
+The plugin uses PostgreSQL dump and restore for its first-party database path. `BackupDatabaseAdapter`,
+`BackupStorageAdapter` and `BackupExecutorAdapter` are public extension contracts.
 
-Database, storage, scheduler and executor adapter contracts remain public extension points. The
-CLI also generates a GitHub Actions workflow for applications that need independent execution.
+The CLI can generate a GitHub Actions workflow for applications that need independent execution. See
+[the 0.2 migration guide](https://github.com/klnap/payload-backups/blob/main/docs/migration-0.2.md) for
+the intentional public API changes in that version.
 
 ## Installation
 

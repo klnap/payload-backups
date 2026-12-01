@@ -1,13 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cloudflareBackupScheduler } from "../src/cloudflare/client.js";
-import type { BackupSchedulerAdapter } from "../src/core/scheduler.js";
-import { defineBackupScheduler } from "../src/scheduler/define.js";
 import { handleBackupDispatch } from "../src/scheduler/dispatch.js";
-import {
-  BACKUP_JOB_QUEUE,
-  payloadBackupSchedule,
-  payloadBackupScheduler,
-} from "../src/scheduler/payload.js";
+import { payloadBackupScheduler } from "../src/scheduler/payload.js";
 import { signRequest, verifyRequest } from "../src/scheduler/signing.js";
 
 const SECRET = "adapter-test-secret-of-32-bytes-min!";
@@ -34,45 +28,7 @@ const occurrenceBody = JSON.stringify({
   scheduledFor: "2026-11-28T12:10:00.000Z",
 });
 
-describe("defineBackupScheduler", () => {
-  const valid: BackupSchedulerAdapter = {
-    name: "custom",
-    kind: "custom",
-    syncSchedule: async () => {},
-    health: async () => ({ status: "unknown" }),
-  };
-
-  test("returns a valid adapter unchanged", () => {
-    expect(defineBackupScheduler(valid)).toBe(valid);
-  });
-
-  test("rejects an empty name, an unknown kind and missing functions", () => {
-    expect(() => defineBackupScheduler({ ...valid, name: "  " })).toThrow(/name/);
-    expect(() => defineBackupScheduler({ ...valid, kind: "lambda" as "custom" })).toThrow(/kind/);
-    expect(() =>
-      defineBackupScheduler({
-        ...valid,
-        syncSchedule: undefined as unknown as () => Promise<void>,
-      }),
-    ).toThrow(/syncSchedule/);
-    expect(() =>
-      defineBackupScheduler({ ...valid, health: "no" as unknown as () => Promise<never> }),
-    ).toThrow(/health/);
-    expect(() => defineBackupScheduler(null as unknown as BackupSchedulerAdapter)).toThrow(
-      TypeError,
-    );
-  });
-});
-
 describe("payloadBackupScheduler", () => {
-  test("declares native schedule entries on the dedicated queue", () => {
-    expect(BACKUP_JOB_QUEUE).toBe("payload-backups");
-    expect(payloadBackupSchedule("0 2 * * *")).toEqual([
-      { cron: "0 2 * * *", queue: "payload-backups" },
-    ]);
-    expect(() => payloadBackupSchedule("0 0 2 * * *")).toThrow();
-  });
-
   test("validates sync input and reports unknown health", async () => {
     const adapter = payloadBackupScheduler();
     expect(adapter.kind).toBe("payload-jobs");

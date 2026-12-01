@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { access, constants, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { namespaceLeaseHeld, readState } from "../core/coordination.js";
+import { SNAPSHOT_MAX_AGE_MS } from "../core/health.js";
 import type { ManifestSigningOptions } from "../core/manifest.js";
 import { planReconcile } from "../core/reconcile.js";
 import { listSnapshots } from "../core/snapshots.js";
@@ -9,12 +10,10 @@ import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
 
 const run = promisify(execFile);
 
-/** A committed snapshot older than this is reported. Daily schedules leave a margin beyond 24 hours. */
-export const SNAPSHOT_MAX_AGE_MS = 26 * 60 * 60 * 1000;
 /** Capacity warning threshold, matching the 80% notification. */
-export const CAPACITY_WARN_RATIO = 0.8;
+const CAPACITY_WARN_RATIO = 0.8;
 
-export type CheckStatus = "ok" | "warn" | "fail";
+type CheckStatus = "ok" | "warn" | "fail";
 
 export type DoctorCheck = {
   name: string;

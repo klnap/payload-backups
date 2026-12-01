@@ -973,7 +973,7 @@ export const verifySnapshot = async (ctx: SnapshotContext, id: string): Promise<
   });
 };
 
-export type RestoreOptions = {
+type RestoreOptions = {
   /**
    * age identity file content (AGE-SECRET-KEY-1...). Required for encrypted snapshots. The caller
    * supplies it from an operator-chosen source; the backup runner never has one.
@@ -1119,7 +1119,9 @@ export const restoreSnapshot = (
   );
 };
 
-export type SnapshotRestoreVerificationOptions = RestoreOptions & {
+export type SnapshotRestoreVerificationOptions = {
+  /** age identity file content (AGE-SECRET-KEY-1...). Required for encrypted snapshots. */
+  identity?: string;
   /** Maintenance database on a dedicated PostgreSQL verification server. The role needs CREATEDB. */
   server: DatabaseSource;
   /** Throw if application-level checks fail. Close any application resources before returning. */
@@ -1156,7 +1158,7 @@ export const verifySnapshotRestore = async (
   );
 };
 
-export type DeleteOptions = {
+type DeleteOptions = {
   /** Library-only override for pinned snapshots. The CLI and Admin never pass it. */
   allowPinned?: boolean;
 };

@@ -15,31 +15,18 @@ const ENV = { ...process.env, CI: "1" };
 
 /** Runtime exports of src/index.ts. Types are erased, so they are not listed. */
 const ROOT_EXPORTS = [
-  "BACKUP_JOB_QUEUE",
   "BackupExecutorError",
   "BackupStorageError",
-  "CronError",
+  "BACKUP_JOB_QUEUE",
   "DEFAULT_RETENTION_POLICY",
-  "DISPATCH_PATH",
   "EncryptionError",
   "GitHubActionsExecutorError",
   "PROTECTED_RECENT_SNAPSHOTS",
   "backups",
-  "checkDeletion",
   "cloudflareBackupScheduler",
   "cloudflareR2BackupStorage",
-  "defineBackupExecutor",
-  "defineBackupScheduler",
-  "deleteSnapshot",
-  "generateCloudflareProject",
-  "generateGitHubActionsWorkflow",
   "githubActionsBackupExecutor",
-  "handleBackupDispatch",
   "listBackups",
-  "localBackupExecutor",
-  "parseCron",
-  "payloadBackupSchedule",
-  "payloadBackupScheduler",
   "queueBackup",
   "selectRetention",
   "verifySnapshotRestore",
@@ -85,6 +72,79 @@ describe("packed consumer", () => {
     const parsed = JSON.parse(stdout) as { root: string[]; worker: string[] };
     expect(parsed.root).toEqual([...ROOT_EXPORTS].sort());
     expect(parsed.worker).toEqual(["BackupScheduler", "default"]);
+  }, 600_000);
+
+  test("the installed declarations reject removed internals and test-only R2 options", async () => {
+    await writeFile(
+      join(app, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2022",
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+        },
+        include: ["consumer.mts"],
+      }),
+    );
+    await writeFile(
+      join(app, "consumer.mts"),
+      `import type { CloudflareR2Options } from "@klnap/payload-backups";
+// @ts-expect-error manifest internals are not a root extension contract
+import type { ManifestEncryption } from "@klnap/payload-backups";
+// @ts-expect-error the plugin owns its scheduler integration
+import type { BackupSchedulerAdapter } from "@klnap/payload-backups";
+// @ts-expect-error scheduler health is not a root extension contract
+import type { SchedulerHealth } from "@klnap/payload-backups";
+// @ts-expect-error scheduler specs are not configured through the plugin
+import type { ScheduleSpec } from "@klnap/payload-backups";
+// @ts-expect-error low-level deletion is not a consumer API
+import { deleteSnapshot } from "@klnap/payload-backups";
+// @ts-expect-error deletion options are not public
+import type { DeleteOptions } from "@klnap/payload-backups";
+// @ts-expect-error deletion previews use the CLI and Payload operations
+import { checkDeletion } from "@klnap/payload-backups";
+// @ts-expect-error scaffolding uses the CLI
+import { generateCloudflareProject } from "@klnap/payload-backups";
+// @ts-expect-error scaffolding uses the CLI
+import { generateGitHubActionsWorkflow } from "@klnap/payload-backups";
+// @ts-expect-error the plugin validates executor adapters
+import { defineBackupExecutor } from "@klnap/payload-backups";
+// @ts-expect-error scheduler instances are owned by the plugin
+import { defineBackupScheduler } from "@klnap/payload-backups";
+// @ts-expect-error cron parsing is an implementation utility; plugin configuration validates it
+import { parseCron } from "@klnap/payload-backups";
+// @ts-expect-error the plugin owns its signed dispatch endpoint
+import { handleBackupDispatch } from "@klnap/payload-backups";
+// @ts-expect-error the dispatch route is an implementation detail
+import { DISPATCH_PATH } from "@klnap/payload-backups";
+// @ts-expect-error local execution is the plugin default
+import { localBackupExecutor } from "@klnap/payload-backups";
+const options: CloudflareR2Options = {
+  accountId: "account",
+  bucket: "bucket",
+  accessKeyId: "key",
+  secretAccessKey: "secret",
+  // @ts-expect-error test clients are private to the package tests
+  client: { send: async () => ({}) },
+};
+const optionsWithLimits: CloudflareR2Options = {
+  accountId: "account",
+  bucket: "bucket",
+  accessKeyId: "key",
+  secretAccessKey: "secret",
+  // @ts-expect-error reduced upload limits are private to the package tests
+  limits: { singlePutBytes: 10, partBytes: 5 },
+};
+void [deleteSnapshot, checkDeletion, generateCloudflareProject,
+  generateGitHubActionsWorkflow, defineBackupExecutor, defineBackupScheduler, localBackupExecutor,
+  parseCron, handleBackupDispatch, DISPATCH_PATH, options, optionsWithLimits];
+`,
+    );
+    await exec(join(REPO, "node_modules/.bin/tsc"), ["--project", "tsconfig.json"], app);
   }, 600_000);
 
   test("the installed CLI prints help, lists an empty filesystem namespace, and runs doctor", async () => {

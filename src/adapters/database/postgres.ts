@@ -28,7 +28,7 @@ const toolEnvironment = (): NodeJS.ProcessEnv => ({
 
 export type PostgresSource = DatabaseSource;
 
-export class PostgresBackupError extends Error {
+class PostgresBackupError extends Error {
   readonly code:
     | "unsupported-url"
     | "tool-failed"
@@ -124,7 +124,7 @@ const exec = async (
  * Creates a custom-format archive of the whole database. Use `schema` to narrow the scope when
  * several applications share one database. The dump is one repeatable-read transaction.
  */
-export const dumpPostgres = async (
+const dumpPostgres = async (
   source: PostgresSource,
   outputFile: string,
   options: { schema?: string; signal?: AbortSignal } = {},
@@ -262,7 +262,7 @@ export const listPostgresArchive = async (archiveFile: string): Promise<number> 
   });
 };
 
-export const postgresServerVersion = async (source: PostgresSource): Promise<string> => {
+const postgresServerVersion = async (source: PostgresSource): Promise<string> => {
   const { stdout } = await exec(
     "psql",
     ["--no-password", "-tAX", "-c", "show server_version"],
@@ -275,7 +275,7 @@ export const postgresServerVersion = async (source: PostgresSource): Promise<str
   return version;
 };
 
-export const postgresToolVersion = async (): Promise<string> => {
+const postgresToolVersion = async (): Promise<string> => {
   const { stdout } = await run("pg_dump", ["--version"], {
     env: toolEnvironment(),
     timeout: 10_000,

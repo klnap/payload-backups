@@ -47,7 +47,7 @@ export class LeaseError extends Error {
   }
 }
 
-export type LeaseRecord = {
+type LeaseRecord = {
   owner: string;
   token: string;
   acquiredAt: number;

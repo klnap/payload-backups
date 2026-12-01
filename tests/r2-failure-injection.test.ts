@@ -3,7 +3,7 @@ import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BackupStorageError } from "../src/core/storage.js";
-import { cloudflareR2BackupStorage } from "../src/storage/r2.js";
+import { createR2BackupStorageForTesting } from "../src/storage/r2/adapter.js";
 
 // These tests use a fake SDK client. They prove error mapping, retry and reconciliation logic only.
 // They do not prove R2 compatibility; see tests/storage-contract/r2.test.ts for that.
@@ -137,7 +137,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
     fake.queue("PutObjectCommand", () => {
       throw sdkError("PreconditionFailed", 412);
     });
-    const adapter = cloudflareR2BackupStorage({
+    const adapter = createR2BackupStorageForTesting({
       accountId: "a",
       bucket: "b",
       accessKeyId: "k",
@@ -154,7 +154,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
     fake.queue("PutObjectCommand", () => {
       throw sdkError("ObjectLockedByBucketPolicy", 409);
     });
-    const adapter = cloudflareR2BackupStorage({
+    const adapter = createR2BackupStorageForTesting({
       accountId: "a",
       bucket: "b",
       accessKeyId: "k",
@@ -172,7 +172,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       fake.commit(command.input);
       throw sdkError("TimeoutError");
     });
-    const adapter = cloudflareR2BackupStorage({
+    const adapter = createR2BackupStorageForTesting({
       accountId: "a",
       bucket: "b",
       accessKeyId: "k",
@@ -198,7 +198,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
         throw sdkError("TimeoutError");
       },
     );
-    const adapter = cloudflareR2BackupStorage({
+    const adapter = createR2BackupStorageForTesting({
       accountId: "a",
       bucket: "b",
       accessKeyId: "k",
@@ -216,7 +216,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       fake.commit(command.input);
       throw sdkError("ServiceUnavailable", 503);
     });
-    const adapter = cloudflareR2BackupStorage({
+    const adapter = createR2BackupStorageForTesting({
       accountId: "a",
       bucket: "b",
       accessKeyId: "k",
@@ -233,7 +233,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
     fake.queue("PutObjectCommand", () => {
       throw sdkError("ServiceUnavailable", 503);
     });
-    const adapter = cloudflareR2BackupStorage({
+    const adapter = createR2BackupStorageForTesting({
       accountId: "a",
       bucket: "b",
       accessKeyId: "k",
@@ -252,12 +252,12 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
     return big;
   };
   const adapterFor = (client: object) =>
-    cloudflareR2BackupStorage({
+    createR2BackupStorageForTesting({
       accountId: "a",
       bucket: "b",
       accessKeyId: "k",
       secretAccessKey: "s",
-      client: client as Parameters<typeof cloudflareR2BackupStorage>[0]["client"],
+      client: client as Parameters<typeof createR2BackupStorageForTesting>[0]["client"],
     });
 
   test("an object above a single PutObject uses multipart: 128 MiB parts, then one conditional completion, no PutObject", async () => {

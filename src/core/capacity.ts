@@ -4,7 +4,7 @@
  */
 
 /** Initial heuristic: reserve 150% of the largest of the most recent successful snapshots. */
-export const RESERVE_WINDOW = 7;
+const RESERVE_WINDOW = 7;
 
 /** Integer arithmetic, rounded up: reserve = ceil(max * 3 / 2). */
 export const reserveBytesFor = (recentSuccessfulBytes: readonly number[]): number => {

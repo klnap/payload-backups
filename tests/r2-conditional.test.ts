@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { BackupStorageError } from "../src/core/storage.js";
-import { cloudflareR2BackupStorage } from "../src/storage/r2.js";
+import { createR2BackupStorageForTesting } from "../src/storage/r2/adapter.js";
 
 // Fake SDK client: proves the conditional-write mapping and the request count only. Live R2 behavior is
 // covered by tests/storage-contract/r2.test.ts, which does not run without credentials.
@@ -32,7 +32,7 @@ describe("R2 conditional replacement of coordination state", () => {
 
   const adapterWith = (respond: (command: Command) => unknown) => {
     const sent: Command[] = [];
-    const storage = cloudflareR2BackupStorage({
+    const storage = createR2BackupStorageForTesting({
       accountId: "account",
       bucket: "bucket",
       accessKeyId: "key",

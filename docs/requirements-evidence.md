@@ -86,10 +86,11 @@ Review status records the independent reviews performed so far. Findings are cla
 - The 350 MB scenario is simulated at 350 kB with budgets scaled by the same ratio. This preserves
   arithmetic, not real storage behavior.
 
-## Integration status (latest)
+## Integration status captured on 2026-11-29
 
-Each row names the workstream, the state on `main`, and the tests or reviews that back it. "Blocked"
-means live verification needs credentials or infrastructure that is not available here.
+This evidence snapshot covers the 0.1.1 implementation on `main` at that date. It is historical and
+was not rerun as part of later codebase cleanup. Each row names the workstream and supporting tests or
+reviews. "Blocked" means live verification needs credentials or infrastructure that is not available.
 
 | Area                                                | Status                                                                                                             | Evidence                                                                                                                                                                                                                        | Open limitation                                                                                                                                                                                                                                                                                                                           |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

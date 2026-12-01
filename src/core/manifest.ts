@@ -15,7 +15,7 @@ import {
 } from "./database.js";
 
 /** Independent of the npm version. Bump only for incompatible changes to the stored format. */
-export const MANIFEST_FORMAT_VERSION = 1;
+const MANIFEST_FORMAT_VERSION = 1;
 
 export type ManifestSigningOptions = {
   /** Trusted Ed25519 SPKI public key in PEM form. Makes signatures mandatory on read. */
@@ -51,15 +51,7 @@ export type ManifestEncryption = {
   recipientFingerprints: string[];
 };
 
-/** Written last. A snapshot without a valid commit marker is not advertised. */
-export type SnapshotCommit = {
-  formatVersion: 1;
-  snapshotId: string;
-  manifestSha256: string;
-  committedAt: string;
-};
-
-export class ManifestError extends Error {
+class ManifestError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ManifestError";
@@ -206,24 +198,6 @@ const parseEncryption = (value: unknown): ManifestEncryption => {
     format: "age-v1",
     recipientCount: fingerprints.length,
     recipientFingerprints: fingerprints as string[],
-  };
-};
-
-export const parseCommit = (text: string): SnapshotCommit => {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    throw new ManifestError("Commit marker is not valid JSON.");
-  }
-  if (!isRecord(value) || value.formatVersion !== MANIFEST_FORMAT_VERSION) {
-    throw new ManifestError("Commit marker has an unsupported format.");
-  }
-  return {
-    formatVersion: 1,
-    snapshotId: requireString(value, "snapshotId"),
-    manifestSha256: requireString(value, "manifestSha256"),
-    committedAt: requireString(value, "committedAt"),
   };
 };
 

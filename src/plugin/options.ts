@@ -13,9 +13,10 @@ import {
 import type { ManifestSigningOptions } from "../core/manifest.js";
 import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
 import { parseRecipients } from "../encryption/age.js";
+import { BACKUP_JOB_QUEUE } from "../scheduler/payload.js";
 
 export const BACKUP_TASK_SLUG = "payload-backups-run";
-export const BACKUP_QUEUE = "payload-backups";
+export const BACKUP_QUEUE = BACKUP_JOB_QUEUE;
 
 /** Payload-style access function. Only a strict `true` grants access. */
 export type BackupAccessFunction = (args: { req: PayloadRequest }) => boolean | Promise<boolean>;
@@ -158,7 +159,7 @@ export const resolveBackupsOptions = (
 ): ResolvedBackupsOptions => {
   if (!options.storage) {
     throw new Error(
-      "payload-backups: storage is required when the plugin is enabled. Pass a storage adapter, for example createFilesystemStorage(dir), or set enabled: false.",
+      "payload-backups: storage is required when the plugin is enabled. Pass a storage adapter, for example cloudflareR2BackupStorage(...), or set enabled: false.",
     );
   }
   if (!options.namespace) {

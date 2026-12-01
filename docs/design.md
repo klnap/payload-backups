@@ -1,4 +1,4 @@
-# Initial release design status
+# Supported integration scope
 
 This status document records the first-party integration scope. Implementation details and operator procedures live in
 the linked guides.
@@ -14,11 +14,6 @@ The package keeps generic database, storage, scheduler and executor adapter cont
 management, encryption, notifications, Admin UI, CLI and restore safeguards are included. See
 [requirements evidence](requirements-evidence.md), [database compatibility](database-compatibility.md),
 [R2 verification](r2.md), and [Cloudflare deployment](cloudflare-deployment.md).
-
-## Deferred
-
-MongoDB, SQLite, libSQL/Turso and D1 are outside the initial release support scope and release gates. Their implementations
-remain in Git history.
 
 ## Live verification limits
 
