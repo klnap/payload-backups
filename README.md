@@ -149,7 +149,7 @@ decision.prune; // snapshot IDs outside every rule, newest first
 
 ## Development
 
-Bun is the development runtime. `package.json` declares `"node": "^22.23.5 || ^24.22.3 || >=26.13.1"` and Payload `~3.94.2`.
+Bun is the development runtime. The [local Payload playground](example/README.md) runs with `bun run dev`; `bun run db:down` stops PostgreSQL while preserving its named data volume. `package.json` declares `"node": "^22.23.5 || ^24.22.3 || >=26.13.1"` and Payload `~3.94.2`.
 
 ```sh
 bun install --frozen-lockfile
