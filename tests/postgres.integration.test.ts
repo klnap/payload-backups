@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -234,6 +235,59 @@ suite("PostgreSQL vertical slice (real database)", () => {
       "select datname from pg_database where starts_with(datname, 'pb_verify_')",
     );
     for (const name of restoredDatabases) expect(stdout).not.toContain(name);
+  });
+
+  test("a blocked pg_dump excludes a concurrent backup and an interrupted dump can retry", async () => {
+    if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
+    const database = `pb_dump_interrupt_${randomUUID().replaceAll("-", "")}`;
+    const source = await createDatabase(database);
+    const ctx = ctxFor({ namespace: "rt/interrupted-dump" });
+    const connection = { connectionString: source };
+
+    try {
+      await psql(source, "create table items (name text); insert into items values ('example')");
+      const blocker = spawn("psql", ["--no-password", "-qtAX", "-v", "ON_ERROR_STOP=1"], {
+        env: { ...process.env, ...libpqEnvironment(source) },
+        stdio: ["pipe", "pipe", "inherit"],
+      });
+      const exited = once(blocker, "close");
+      try {
+        const locked = once(blocker.stdout, "data").then(([chunk]) => String(chunk).trim());
+        blocker.stdin.write("begin; lock table items in access exclusive mode; select 'locked';\n");
+        expect(await Promise.race([locked, exited.then(() => "exited")])).toBe("locked");
+
+        const result = createSnapshot(ctx, connection).catch((error: unknown) => error);
+        const deadline = Date.now() + 5_000;
+        const blockedDump =
+          "from pg_stat_activity where datname = current_database() " +
+          "and application_name = 'pg_dump' and wait_event_type = 'Lock'";
+        let blocked = false;
+        while (Date.now() < deadline && !blocked) {
+          const { stdout } = await psql(source, `select exists (select 1 ${blockedDump})`);
+          blocked = stdout.trim() === "t";
+          if (!blocked) await Bun.sleep(25);
+        }
+        expect(blocked).toBe(true);
+        await expect(createSnapshot(ctx, connection)).rejects.toMatchObject({ code: "busy" });
+        const { stdout } = await psql(source, `select pg_terminate_backend(pid) ${blockedDump}`);
+        expect(stdout.trim()).toBe("t");
+        expect(await result).toMatchObject({
+          code: "tool-failed",
+          message: expect.stringMatching(/^pg_dump failed/),
+        });
+        expect(await listSnapshots(ctx)).toMatchObject({ completed: [], incomplete: [] });
+      } finally {
+        blocker.stdin.end();
+        await exited;
+      }
+
+      const saved = await createSnapshot(ctx, connection);
+      expect(
+        (await listSnapshots(ctx)).completed.map(({ manifest }) => manifest.snapshotId),
+      ).toEqual([saved.snapshotId]);
+    } finally {
+      await psql(ADMIN_URL, `drop database "${database}" with (force)`);
+    }
   });
 
   test("a missing coordination state refuses listing when an uncommitted artifact exists", async () => {
