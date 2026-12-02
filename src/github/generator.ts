@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { access, lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { normalizeCronExpression } from "../scheduler/cron.js";
 
 const exec = promisify(execFile);
 const CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1";
@@ -12,6 +13,7 @@ export type GenerateGitHubActionsWorkflowOptions = {
   applicationDirectory?: string;
   workflowName?: string;
   workflowPath?: string;
+  scheduleCron?: string;
 };
 
 export type GenerateGitHubActionsWorkflowResult = {
@@ -51,7 +53,7 @@ const gitRoot = async (start: string) => {
   }
 };
 
-const workflowContents = (appDirectory: string, installDirectory: string) => {
+const workflowContents = (appDirectory: string, installDirectory: string, scheduleCron: string) => {
   const workdir = appDirectory === "." ? "." : "./" + appDirectory;
   const installDir = installDirectory === "." ? "." : "./" + installDirectory;
   return [
@@ -60,7 +62,7 @@ const workflowContents = (appDirectory: string, installDirectory: string) => {
     "",
     "on:",
     "  schedule:",
-    "    - cron: '17 3 * * *'",
+    `    - cron: '${scheduleCron}'`,
     "  workflow_dispatch:",
     "    inputs:",
     "      request_id:",
@@ -174,7 +176,8 @@ export const generateGitHubActionsWorkflow = async (
   }
   const destination = assertInside(root, normalized, "Workflow path");
   await assertNoSymlink(root, destination);
-  const content = workflowContents(appRelative, installDirectory);
+  const scheduleCron = normalizeCronExpression(options.scheduleCron ?? "17 3 * * *");
+  const content = workflowContents(appRelative, installDirectory, scheduleCron);
   await mkdir(dirname(destination), { recursive: true });
   try {
     await writeFile(destination, content, { encoding: "utf8", flag: "wx", mode: 0o644 });

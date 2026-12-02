@@ -36,20 +36,20 @@ The package provides:
 - Local execution by default, or independent GitHub Actions execution for Vercel-hosted Payload.
   Custom executors use the same execution adapter contract. See
   [the GitHub Actions guide](https://github.com/klnap/payload-backups/blob/main/docs/github-actions.md).
-- Native Payload Jobs and Cloudflare Worker scheduling, with GitHub Actions as an independent
-  schedule source. See [the Cloudflare deployment guide](https://github.com/klnap/payload-backups/blob/main/docs/cloudflare-deployment.md) and
-  [the GitHub Actions guide](https://github.com/klnap/payload-backups/blob/main/docs/github-actions.md).
+- Native local cron and GitHub Actions scheduling, with Payload Jobs retained for existing
+  installations. The Cloudflare Worker trigger remains compatible. See the [provider guide](docs/providers.md),
+  [Cloudflare deployment guide](docs/cloudflare-deployment.md) and [GitHub Actions guide](docs/github-actions.md).
 - Coordination of snapshot mutations under a namespace lease. See
   [the coordination guide](https://github.com/klnap/payload-backups/blob/main/docs/coordination.md).
 - Admin view for status, snapshot history and snapshot delete. See [the Admin guide](https://github.com/klnap/payload-backups/blob/main/docs/admin.md).
 - Notifications through Payload's email adapter. See [the notifications guide](https://github.com/klnap/payload-backups/blob/main/docs/notifications.md).
 - The `payload-backups` CLI: `list`, `create`, `download`, `verify`, `pin`, `unpin`, `prune`,
-  `cleanup`, `delete`, `restore`, `reconcile`, `doctor`, `init cloudflare` and `init github-actions`. See
+  `cleanup`, `delete`, `restore`, `reconcile`, `doctor`, `init local`, `init cloudflare` and `init github-actions`. See
   [the CLI guide](https://github.com/klnap/payload-backups/blob/main/docs/cli.md).
 
-First-party integrations support PostgreSQL (including Neon), Cloudflare R2, Payload Jobs and Cloudflare Workers.
+First-party integrations support PostgreSQL (including Neon), Cloudflare R2, local cron, GitHub Actions, Payload Jobs and Cloudflare Workers.
 The plugin uses PostgreSQL dump and restore for its first-party database path. `BackupDatabaseAdapter`,
-`BackupStorageAdapter` and `BackupExecutorAdapter` are public extension contracts.
+`BackupStorageAdapter`, `BackupExecutorAdapter` and `BackupTriggerProvider` are public extension contracts.
 
 The CLI can generate a GitHub Actions workflow for applications that need independent execution. See
 [the 0.2 migration guide](https://github.com/klnap/payload-backups/blob/main/docs/migration-0.2.md) for

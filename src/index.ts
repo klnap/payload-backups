@@ -17,6 +17,10 @@ export {
   type BackupExecutorAdapter,
   BackupExecutorError,
 } from "./core/executor.js";
+export {
+  type BackupTriggerProvider,
+  defineBackupTriggerProvider,
+} from "./core/scheduler.js";
 export type { ManifestSigningOptions } from "./core/manifest.js";
 export {
   DEFAULT_RETENTION_POLICY,
@@ -44,4 +48,5 @@ export { backups } from "./plugin/backups.js";
 export { listBackups, queueBackup } from "./plugin/operations.js";
 export type { BackupAccessFunction, BackupsPluginOptions } from "./plugin/options.js";
 export { BACKUP_JOB_QUEUE } from "./scheduler/payload.js";
+export { githubActionsBackupTrigger, localCronBackupTrigger } from "./scheduler/providers.js";
 export { type CloudflareR2Options, cloudflareR2BackupStorage } from "./storage/r2.js";

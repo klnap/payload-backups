@@ -355,6 +355,7 @@ describe("GitHub workflow scaffold", () => {
           repositoryRoot: root,
           applicationDirectory: "apps/admin",
           workflowName: "nightly",
+          scheduleCron: "0 */6 * * *",
         });
       };
       const first = await init();
@@ -362,6 +363,7 @@ describe("GitHub workflow scaffold", () => {
         repositoryRoot: root,
         applicationDirectory: "apps/admin",
         workflowName: "nightly",
+        scheduleCron: "0 */6 * * *",
       });
       expect(first.unchanged).toBe(false);
       expect(second.unchanged).toBe(true);
@@ -369,6 +371,7 @@ describe("GitHub workflow scaffold", () => {
       expect(workflow).toContain('working-directory: "./apps/admin"');
       expect(workflow).toContain("workflow_dispatch:");
       expect(workflow).toContain("schedule:");
+      expect(workflow).toContain("cron: '0 */6 * * *'");
       expect(workflow).not.toContain("pull_request");
       expect(workflow).toContain("persist-credentials: false");
       expect(workflow).toContain('echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"');

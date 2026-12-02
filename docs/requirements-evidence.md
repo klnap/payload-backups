@@ -243,3 +243,139 @@ published 0.2 artifact.
   `payload.jobs.run`, so applications can schedule a dedicated backup queue without duplicating its name. The
   README now shows this consumer use; the installed Payload 3.94.2 types expose the queue filter, and the packed
   Payload consumer integration test exercises `payload.jobs.run({ queue: BACKUP_JOB_QUEUE })`.
+
+## Reference-grade review (2026-12-01)
+
+Source base: `ef367d4940d31149a89213d04f5af9954215d954` (`0.2.0`). The working changes for this review are the
+age version check and regression test, a scoped development dependency override, and this evidence update. No
+package version, release workflow, or production storage was changed.
+
+### Findings and classification
+
+- **Confirmed defect, fixed:** `src/encryption/age.ts` accepted only `v1.x.y`, although valid distro builds can
+  report `1.x.y`. Ubuntu age 1.2.1 reported `1.2.1`; encrypted operations failed before invoking encryption.
+  The check now accepts either prefix form while rejecting other major versions. A regression test runs the real
+  age binary through a wrapper that reports the distro-style version.
+- **Confirmed dependency advisory, fixed in the repository lock:** `bun audit` found vulnerable `ws@8.21.0`
+  under Wrangler's Miniflare dependency. The root Payload copy was already `8.23.0`. A scoped
+  `miniflare > ws` override selects the already-resolved `8.23.0`; frozen installation and Worker runtime tests
+  passed afterward. This is a development-tooling fix; the package does not add `ws` as a runtime dependency.
+- **Development-tool advisories remain:** full `bun audit` reports four moderate advisories in nested
+  `esbuild`, `glob`, and `minimatch` versions used by pinned development tools. `bun audit fix --dry-run` found
+  no safe update within their declared ranges (esbuild is held by `@esbuild-kit/core-utils`; npm bundles glob and
+  minimatch). No versions were forced across those boundaries. A current high advisory also affects the pinned
+  npm 12.2.3 development CLI's bundled `tar`; 12.2.3 is the latest npm CLI version available in the registry
+  during this review. A compatible upstream fix is not yet available. This CLI is not a package runtime dependency.
+- **Intentional limitations:** logical PostgreSQL dumps do not provide WAL/PITR; restores require a trusted
+  archive and an explicitly selected, isolated empty target; retention preserves policy-selected completed
+  snapshots, not snapshots proven recoverable by restoring each one; signing does not prevent deletion or
+  rollback; unresolved ambiguous uploads can remain charged for operator intervention.
+- **Insufficient evidence / blocked:** R2 provider contracts were not re-run because no `R2_TEST_*` credentials
+  were available. Compatibility across the advertised Node, PostgreSQL, age, and operating-system ranges was not
+  matrix-tested. The full transitive license inventory was not verified. Signing-key rotation, peak resource
+  measurements, and PostgreSQL versions other than the stated test environment remain unverified in this run.
+- **Unsupported assumption rejected:** a historical R2 result or a storage mock is not evidence of a current live
+  R2 contract; prior live results above remain historical and are not upgraded to current verification.
+
+### Executed evidence
+
+Environment: Node `v26.13.1`, Bun `1.4.4`, Payload `3.94.2`, PostgreSQL servers `18.7` in two disposable
+loopback-only containers, host `pg_dump`/`psql` `18.6`, and Ubuntu age `1.2.1`. The age test output was
+`1.2.1` without a leading `v`. The repository declares Node `^22.23.5 || ^24.22.3 || >=26.13.1`; this run
+exercised only Node 26.
+
+- Reproduced the age failure before the fix with
+  `bun test --test-name-pattern 'accepts age 1.x version output without a v prefix' tests/encryption.test.ts`:
+  failed with `age-unavailable`. After the fix, `tests/encryption.test.ts` passed 11 tests, including actual
+  age 1.2.1 encryption/decryption of a 200 MiB file and ciphertext tamper rejection.
+- Against two distinct PostgreSQL 18.7 servers (`127.0.0.1:55432` and `127.0.0.2:55432`),
+  `bun test --timeout 120000 tests/postgres.integration.test.ts tests/fencing.integration.test.ts` passed 24
+  tests. This includes the conflicting inherited `PGHOSTADDR` backup and restore, explicit target refusal,
+  transaction-snapshot data/sequence recovery, application checks, dump interruption, and cross-process fencing.
+- `bun test --timeout 120000 tests/packed-consumer.test.ts tests/packed-encryption.test.ts` passed 13 tests
+  with 46 assertions. The packed consumer imported public exports, compiled declarations, invoked the installed
+  CLI, encrypted through the installed API, restored into an isolated PostgreSQL database, and recovered after
+  dropping the source database. The Payload application integration suite also opened a Payload instance on a
+  recovered database and performed a Local API write.
+- `bun install --frozen-lockfile` completed with no changes. The high threshold audit currently reports the
+  bundled `tar` advisory in the pinned npm development tool, in addition to four moderate development-only
+  advisories. `npm pack --dry-run --json` succeeds with the npm-compatible nested `miniflare.ws` override.
+- `bun run test:worker` passed all 7 Node/Wrangler runtime tests, including scheduled dispatch, duplicate
+  delivery, retry, and reconciliation after the scoped `ws` override.
+- A baseline `bun run check` run passed before the final dependency and trigger changes (472 tests, 16 R2
+  skips). The final prerequisite-enabled `bun run check` passed format, typecheck, 476 tests, build,
+  `publint --strict`, and `attw --profile esm-only --pack .`; 16 live R2 tests were skipped without credentials.
+  Biome lint exited successfully with existing style and non-null-assertion warnings; unrelated findings were
+  not broadened into this change.
+- The release workflows were inspected statically: least-privilege job permissions, SHA-pinned actions,
+  `persist-credentials: false` on checkout, and npm trusted publishing with `id-token: write` only on the publish
+  job. No workflow run, package publication, or provenance verification was performed for this local branch.
+
+### Guarantee boundaries and gates
+
+| Invariant or gate                                                                          | Result  | Evidence and boundary                                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------------------ | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A failed backup is never reported as successful; only a committed state entry publishes it | PASS    | Real PostgreSQL lifecycle and interruption tests; storage upload success alone is not publication.                                                                                                                    |
+| Incomplete artifacts are ineligible for normal recovery                                    | PASS    | Commit-boundary, corruption, and process-interruption tests; ambiguous reservations may remain charged.                                                                                                               |
+| Backup uses the intended source; restore uses an explicit destination                      | PASS    | Two-server `PGHOSTADDR` regression and database-name/target checks.                                                                                                                                                   |
+| Recovery drills do not modify source data                                                  | PASS    | Disposable database on the supplied verification server; the operator must supply a dedicated server.                                                                                                                 |
+| Restore never overwrites populated targets and late failures roll back                     | PASS    | Empty-target preflight, `--single-transaction`, `--exit-on-error`, and real restore checks. Target isolation through restore remains an operator requirement because new connections can race preflight.              |
+| Active restore/lease ownership protects snapshots from retention                           | PASS    | Restore-hold, real PostgreSQL process tests, and deterministic 300-schedule R2 semantics model.                                                                                                                       |
+| Verification failures remain failures                                                      | PASS    | Corruption, invalid identity/signature, restore failure, and application-check failure tests.                                                                                                                         |
+| Encrypted recovery material remains usable after key rotation                              | PASS    | Real age and packed recipient-rotation/recovery tests; signing-key rotation is not equivalently verified.                                                                                                             |
+| Manifest authenticity is separate from checksums                                           | PASS    | Ed25519 tests reject changed artifact+manifest+coordination under a trusted key; signatures are optional and do not prevent rollback.                                                                                 |
+| Concurrent operations preserve state                                                       | PASS    | Separate-process PostgreSQL tests plus deterministic conditional-write model; live R2 semantics were not repeated.                                                                                                    |
+| Interrupted operations are predictable                                                     | PASS    | SIGKILL model tests and stale plaintext work-directory cleanup; ambiguous storage outcomes can require operator action.                                                                                               |
+| Resource use is bounded in documented operating conditions                                 | PARTIAL | Age streams a 200 MiB file and archive listing streams output; current peak RSS, disk, descriptors, and prolonged-network failure were not measured. See historical measurements in [performance.md](performance.md). |
+| Real Cloudflare R2 assumptions are verified for this review                                | BLOCKED | No credentials; 16 live-provider tests skipped. Historical 2026-11-29 evidence remains historical.                                                                                                                    |
+| Operational diagnostics and tested output paths protect credentials                        | PASS    | Doctor, CLI, and error-redaction tests passed; not every deployment-specific log sink is observable here.                                                                                                             |
+| Advertised compatibility and historical snapshot restore matrix                            | PARTIAL | Node 26.13.1, Payload 3.94.2, PostgreSQL 18.7/client 18.6, age 1.2.1 exercised; other matrix entries and old-format restore were not re-run.                                                                          |
+| Installed npm artifact performs backup and recovery                                        | PASS    | Isolated tarball consumer and packed CLI/API restore tests passed; npm registry release comparison was not performed.                                                                                                 |
+| Documentation matches verified guarantees and limitations                                  | PASS    | Encryption prefix behavior corrected; recovery, target-isolation, authenticity, and R2 boundaries are recorded above.                                                                                                 |
+| No unresolved critical/high defects                                                        | PARTIAL | No application-code critical/high defect found; npm 12.2.3 has a high advisory in bundled development tooling, with no compatible upstream fix available at review time.                                              |
+| No unnecessary infrastructure, runtime dependency, or architecture added                   | PASS    | Fixes add no runtime dependency or infrastructure; one scoped development override addresses the high advisory.                                                                                                       |
+
+### Evidence-based score
+
+| Criterion                                      | Score | Evidence and reason below 10                                                                                            |
+| ---------------------------------------------- | ----: | ----------------------------------------------------------------------------------------------------------------------- |
+| Recoverability and data integrity (25%)        |  9/10 | Real PostgreSQL and Payload recovery, plus packed restore. No full version/extension matrix or live R2 run.             |
+| Concurrency and retention correctness (15%)    |  9/10 | Process tests and deterministic fault schedules. R2 contract is modeled, not re-run against the provider.               |
+| Failure handling and resource management (15%) |  8/10 | Crash recovery, aborts, and streaming verified; peak resource and prolonged outage measurements absent.                 |
+| Security and cryptographic correctness (15%)   |  9/10 | Age encryption and Ed25519 authenticity verified; signing rotation and complete license/security inventory remain open. |
+| Architectural simplicity (10%)                 |  9/10 | Existing snapshot protocol retained; no new runtime service or abstraction.                                             |
+| Test quality and reproducibility (10%)         |  9/10 | Real DB, Payload app, package artifact, deterministic schedules; provider-only R2 remains blocked.                      |
+| Compatibility and distribution integrity (5%)  |  8/10 | Tarball and Node 26 validated; minimum/current version matrix and historical artifact restore remain partial.           |
+| Operational experience and documentation (5%)  |  8/10 | Recovery and key-loss procedures are explicit; full transitive license inventory and fresh R2 evidence are missing.     |
+
+Weighted baseline score before the architecture amendment: **8.75/10**. It is not a final score for the amended provider architecture.
+
+### Architecture amendment verification (2026-12-02)
+
+Source under review remains based on `ef367d4940d31149a89213d04f5af9954215d954`; all changes below
+are working-tree changes and have not been released. The local trigger addition generates an
+operator-reviewed crontab entry and does not edit the user's crontab. The GitHub workflow generator
+now accepts a validated UTC cron while preserving `schedule` and `workflow_dispatch`. The new
+`BackupTriggerProvider` is publicly exported with open names and capability strings. Existing
+`BackupExecutorAdapter` and `BackupStorageAdapter` remain the execution and storage contracts.
+
+Verification executed in this working tree:
+
+| Requirement                                                             | Command                                                                                                          | Environment and result                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native local/GitHub trigger generation and custom open trigger contract | `bun test --timeout 120000 tests/executor.test.ts tests/packed-consumer.test.ts tests/trigger-providers.test.ts` | Bun 1.4.4, Node 26.13.1; final focused run: 22 passed. Covers packed declaration/runtime fixtures, cron escaping, newline rejection and absolute CLI path output.                                                          |
+| Type safety                                                             | `bun run typecheck`                                                                                              | Passed.                                                                                                                                                                                                                    |
+| Build and npm package parsing                                           | `bun run build`, `npm pack --dry-run --json`                                                                     | Build passed; npm packed 145 files. A Bun-only override syntax was rejected by npm during the first check and was replaced with npm-compatible nested override syntax.                                                     |
+| Package lint and ESM types                                              | `bun run verify:package`                                                                                         | Passed after changing to npm-compatible nested override syntax.                                                                                                                                                            |
+| Full source, integration and artifact checks                            | `bun run check` with `PAYLOAD_BACKUPS_TEST_POSTGRES_URL` and age on `PATH`                                       | Before the final local trigger safety amendments: 476 passed, 16 R2 tests skipped, 0 failed; PostgreSQL 18 and Payload recovery included. Build, publint and attw passed. Final amendments passed the focused suite above. |
+| Existing Cloudflare Worker compatibility                                | `bun run test:worker`                                                                                            | 7 passed in Wrangler local runtime, including scheduled dispatch, retry and reconciliation.                                                                                                                                |
+| Current dependency advisory check                                       | `bun audit --audit-level=high`                                                                                   | BLOCKED/FAIL: high advisory in pinned npm 12.2.3 bundled `tar`; the package runtime does not include npm.                                                                                                                  |
+
+The provider fixture proves public typing and method invocation from the installed tarball. It does
+not exercise all three providers through a single `backups({ trigger, execution, storage })` plugin
+composition: current plugin configuration still composes storage and executor, while trigger
+configuration is generated independently by the CLI/provider helper. No provider registration or
+Payload Admin functionality was added. This remains a gap against the amendment's suggested unified
+composition shape and should not be treated as PASS. The local cron helper and generated workflow
+were not installed into an actual user's crontab or GitHub repository. Live GitHub schedule delivery
+and R2 contract tests remain unexecuted.

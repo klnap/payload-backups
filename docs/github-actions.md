@@ -20,7 +20,7 @@ For a monorepo, point `--dir` at the application package while workflow output s
 root:
 
 ```sh
-bunx payload-backups init github-actions --dir apps/cms
+bunx payload-backups init github-actions --dir apps/cms --cron '17 3 * * *'
 ```
 
 `--root` selects a repository from elsewhere in the working tree. `--name` selects a simple
@@ -29,8 +29,8 @@ directory must be inside the repository and contain `package.json`. A root Bun l
 for a workspace; otherwise the application directory must contain its own Bun lockfile. Commit
 `bun.lock` (or legacy `bun.lockb`) so the runner can install with `--frozen-lockfile`.
 
-The scaffold has a daily 03:17 UTC schedule and `workflow_dispatch`. Edit the cron in the generated
-file to choose the cadence. Scheduled workflows run from the repository's default branch. A cron
+The scaffold has a daily 03:17 UTC schedule and `workflow_dispatch`. Pass `--cron` to select another
+five-field numeric UTC cron expression. Scheduled workflows run from the repository's default branch. A cron
 event creates a backup only when the `PAYLOAD_BACKUPS_GITHUB_SCHEDULE` Actions variable is set to
 `enabled`. This makes the schedule opt-in and prevents it from duplicating an existing Payload or
 Worker schedule by default. Set the variable only when `scheduleSource: "github-actions"` owns the

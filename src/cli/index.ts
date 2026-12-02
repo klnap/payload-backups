@@ -42,6 +42,7 @@ import {
   type GenerateGitHubActionsWorkflowResult,
   generateGitHubActionsWorkflow,
 } from "../github/generator.js";
+import { localCronBackupTrigger } from "../scheduler/providers.js";
 import { createFilesystemStorage } from "../storage/filesystem.js";
 import { cloudflareR2BackupStorage } from "../storage/r2/adapter.js";
 import { confirmAction, isInteractive, UsageError } from "./prompt.js";
@@ -69,8 +70,10 @@ Commands:
   init cloudflare [--name <name>] [--dir <dir>] [--overwrite]
                               Generate the Cloudflare scheduler Worker project (default name
                               payload-backups, default dir workers/payload-backups)
-  init github-actions [--root <repo>] [--dir <app-path>] [--name <file>] [--path <workflow-path>]
+  init github-actions [--root <repo>] [--dir <app-path>] [--name <file>] [--path <workflow-path>] [--cron <expression>]
                               Generate a non-destructive GitHub Actions workflow
+  init local --cron <expression> --namespace <name>
+                              Print a native crontab entry; does not edit your crontab
 
 Options:
   --storage-dir <path>      Filesystem storage root (env: PAYLOAD_BACKUPS_STORAGE_DIR)
@@ -118,6 +121,7 @@ const parsed = (() => {
         "target-dir": { type: "string" },
         root: { type: "string" },
         path: { type: "string" },
+        cron: { type: "string" },
         name: { type: "string" },
         overwrite: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
@@ -502,6 +506,27 @@ const commandDoctor = async (): Promise<number> => {
 
 const commandInit = async (): Promise<number> => {
   const kind = positional(1, "generator");
+  if (kind === "local") {
+    if (!values.cron || !values.namespace) {
+      throw new UsageError("init local requires --cron and --namespace.");
+    }
+    const generated = localCronBackupTrigger().generate({
+      cron: values.cron,
+      namespace: values.namespace,
+      command: [
+        process.execPath,
+        resolve(process.cwd(), "node_modules/.bin/payload-backups"),
+        "create",
+        "--namespace",
+        values.namespace,
+      ],
+    });
+    emit(
+      generated,
+      `${generated.configuration}\n\n${generated.instructions.map((line) => `- ${line}`).join("\n")}`,
+    );
+    return 0;
+  }
   if (kind === "github-actions") {
     let result: GenerateGitHubActionsWorkflowResult;
     try {
@@ -510,6 +535,7 @@ const commandInit = async (): Promise<number> => {
         applicationDirectory: values.dir ?? values["target-dir"],
         workflowName: values.name,
         workflowPath: values.path,
+        scheduleCron: values.cron,
       });
     } catch (error) {
       throw new UsageError(

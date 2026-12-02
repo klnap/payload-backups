@@ -101,6 +101,19 @@ export const parseCron = (expression: string): CronSpec => {
   };
 };
 
+/** Validates and canonicalizes a single-line five-field cron expression for generated config. */
+export const normalizeCronExpression = (expression: string): string => {
+  if (/[\r\n\0\v\f\u0085\u2028\u2029]/.test(expression)) {
+    throw new CronError("Cron expression must be a single line.");
+  }
+  const normalized = expression
+    .trim()
+    .split(/[ \t]+/)
+    .join(" ");
+  parseCron(normalized);
+  return normalized;
+};
+
 const dayMatches = (spec: CronSpec, date: Date): boolean => {
   const domOk = spec.daysOfMonth.includes(date.getUTCDate());
   const dowOk = spec.daysOfWeek.includes(date.getUTCDay());

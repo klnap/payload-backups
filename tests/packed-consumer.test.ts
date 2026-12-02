@@ -25,7 +25,10 @@ const ROOT_EXPORTS = [
   "backups",
   "cloudflareBackupScheduler",
   "cloudflareR2BackupStorage",
+  "defineBackupTriggerProvider",
+  "githubActionsBackupTrigger",
   "githubActionsBackupExecutor",
+  "localCronBackupTrigger",
   "listBackups",
   "queueBackup",
   "selectRetention",
@@ -93,6 +96,8 @@ describe("packed consumer", () => {
     await writeFile(
       join(app, "consumer.mts"),
       `import type { CloudflareR2Options } from "@klnap/payload-backups";
+import type { BackupTriggerProvider, BackupExecutorAdapter, BackupStorageAdapter } from "@klnap/payload-backups";
+import { defineBackupTriggerProvider } from "@klnap/payload-backups";
 // @ts-expect-error manifest internals are not a root extension contract
 import type { ManifestEncryption } from "@klnap/payload-backups";
 // @ts-expect-error the plugin owns its scheduler integration
@@ -139,6 +144,27 @@ const optionsWithLimits: CloudflareR2Options = {
   // @ts-expect-error reduced upload limits are private to the package tests
   limits: { singlePutBytes: 10, partBytes: 5 },
 };
+const trigger: BackupTriggerProvider = defineBackupTriggerProvider({
+  name: "consumer-trigger",
+  capabilities: ["recurring"],
+  generate: ({ cron }) => ({ configuration: cron, instructions: [] }),
+});
+const executor: BackupExecutorAdapter = {
+  name: "consumer-executor", mode: "local",
+  async execute(request, runLocally) {
+    const result = await runLocally();
+    return { requestId: request.requestId, state: result.status === "completed" ? "completed" : "failed" };
+  },
+};
+const storage: BackupStorageAdapter = {
+  name: "consumer-storage",
+  async put(key) { return { key, size: 0 }; },
+  async get(key) { return { key, size: 0 }; },
+  async stat() { return null; },
+  async *list() {},
+  async delete() {},
+};
+void [trigger, executor, storage];
 void [deleteSnapshot, checkDeletion, generateCloudflareProject,
   generateGitHubActionsWorkflow, defineBackupExecutor, defineBackupScheduler, localBackupExecutor,
   parseCron, handleBackupDispatch, DISPATCH_PATH, options, optionsWithLimits];
@@ -151,6 +177,15 @@ void [deleteSnapshot, checkDeletion, generateCloudflareProject,
     const bin = join(app, "node_modules", ".bin", "payload-backups");
     const help = await exec("node", [bin, "--help"], app);
     expect(help.stdout).toContain("Usage: payload-backups <command>");
+    expect(help.stdout).toContain("init local --cron");
+    const localTrigger = await exec(
+      "node",
+      [bin, "init", "local", "--cron", "17 3 * * *", "--namespace", "consumer/test"],
+      app,
+    );
+    expect(localTrigger.stdout).toContain("17 3 * * *");
+    expect(localTrigger.stdout).toContain("crontab -e");
+    expect(localTrigger.stdout).toContain(join(app, "node_modules/.bin/payload-backups"));
 
     // doctor reports a missing storage directory as a failure, so the directory must exist first.
     const storage = join(app, "storage");
@@ -161,5 +196,34 @@ void [deleteSnapshot, checkDeletion, generateCloudflareProject,
 
     const doctor = await exec("node", [bin, "doctor", ...flags], app);
     expect(JSON.parse(doctor.stdout).healthy).toBe(true);
+  }, 600_000);
+
+  test("packed third-party trigger and executor contracts can be invoked", async () => {
+    await writeFile(
+      join(app, "providers.mjs"),
+      `import { defineBackupTriggerProvider, localCronBackupTrigger, githubActionsBackupTrigger } from "@klnap/payload-backups";
+const custom = defineBackupTriggerProvider({
+  name: "consumer-trigger", capabilities: ["recurring"],
+  generate: ({ cron }) => ({ configuration: cron, instructions: [] }),
+});
+const spec = { cron: "17 3 * * *", namespace: "consumer/test", command: ["payload-backups", "create"] };
+const generated = custom.generate(spec);
+const local = localCronBackupTrigger().generate(spec);
+const github = githubActionsBackupTrigger().generate(spec);
+let invoked = false;
+const executor = { name: "consumer-executor", mode: "local", async execute(request, run) {
+  invoked = true;
+  const result = await run();
+  return { requestId: request.requestId, state: result.state };
+} };
+const result = await executor.execute({ requestId: "consumer-run", trigger: "manual" }, async () => ({ state: "completed" }));
+const objects = new Map();
+const storage = { name: "consumer-storage", async put(key, source) { objects.set(key, source); return { key, size: 1 }; }, async get(key) { return { key, size: 1 }; }, async stat(key) { return objects.has(key) ? { key, size: 1 } : null; }, async *list() { for (const key of objects.keys()) yield { key, size: 1 }; }, async delete(key) { objects.delete(key); } };
+const providers = { trigger: custom, execution: executor, storage };
+await providers.storage.put("consumer/object", "data");
+if (!invoked || result.state !== "completed" || generated.configuration !== spec.cron || !local.configuration || !github.configuration.includes("workflow_dispatch" ) || !(await providers.storage.stat("consumer/object"))) process.exit(1);
+`,
+    );
+    await exec("node", ["providers.mjs"], app);
   }, 600_000);
 });
