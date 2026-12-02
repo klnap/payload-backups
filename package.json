@@ -105,5 +105,10 @@
   "peerDependenciesMeta": {},
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1177.0"
+  },
+  "overrides": {
+    "miniflare": {
+      "ws": "8.23.0"
+    }
   }
 }
