@@ -3,12 +3,13 @@
 Encryption is optional and off by default. When enabled, each database dump is encrypted with
 [age](https://age-encryption.org/v1) before upload. The format is specified in
 [C2SP age.md](https://github.com/C2SP/C2SP/blob/main/age.md). The package does not implement any
-cryptography itself: it runs the reference `age` CLI, pinned to v1.3.2, and streams the file through it.
+cryptography itself: it runs the reference `age` CLI, tested with v1.3.2, and streams the file through it.
 
 ## Requirements
 
 - Install `age` v1.3.2 on every host that creates or restores encrypted backups, and put it on `PATH`.
-  The package refuses to run encryption when `age --version` does not report a v1 release.
+  The package accepts age 1.x version output with or without a leading `v`; some distribution builds
+  omit that prefix. Other age major versions are refused.
 - Tested artifact: `age-v1.3.2-linux-amd64.tar.gz`, SHA-256
   `cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10` (the digest GitHub publishes for the
   release asset). Other platforms: use the matching release asset and check its digest the same way.

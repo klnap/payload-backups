@@ -139,7 +139,7 @@ const runAge = (
 const assertAgeAvailable = (): Promise<void> =>
   new Promise((resolve, reject) => {
     execFile("age", ["--version"], { timeout: 10_000 }, (error, stdout) => {
-      if (error || !/^v1\.\d+\.\d+$/.test(stdout.trim())) {
+      if (error || !/^v?1\.\d+\.\d+$/.test(stdout.trim())) {
         reject(
           new EncryptionError(
             "age-unavailable",
