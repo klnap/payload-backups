@@ -1,7 +1,7 @@
 import { backups } from "@klnap/payload-backups";
 import { postgresAdapter } from "@payloadcms/db-postgres";
 import { lexicalEditor } from "@payloadcms/richtext-lexical";
-import { buildConfig, type PayloadRequest } from "payload";
+import { buildConfig } from "payload";
 import { resolve } from "node:path";
 import { Authors } from "./collections/Authors";
 import { Entries } from "./collections/Entries";
@@ -16,8 +16,6 @@ if (!databaseUrl)
   throw new Error(
     "DATABASE_URL is required. Start the local PostgreSQL service with bun run db:up.",
   );
-const isAdmin = ({ req }: { req: PayloadRequest }) =>
-  (req.user as { role?: string } | null)?.role === "admin";
 const localData = resolve(process.cwd(), "data");
 
 export default buildConfig({
@@ -40,7 +38,10 @@ export default buildConfig({
         process.env.AGE_RECIPIENT && !process.env.AGE_RECIPIENT.startsWith("replace-")
           ? { recipients: [process.env.AGE_RECIPIENT] }
           : undefined,
-      access: { manage: isAdmin, download: isAdmin },
+      notifications: {
+        recipients: process.env.BACKUP_NOTIFICATION_RECIPIENTS?.split(",").filter(Boolean),
+      },
+      schedule: { cron: "*/5 * * * *" },
     }),
   ],
   jobs: { autoRun: [{ cron: "* * * * *", queue: "payload-backups", limit: 10 }] },

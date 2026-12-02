@@ -1,13 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
-  canSendTestEmail,
   INCIDENT_TYPES,
   type IncidentAction,
   type IncidentState,
   observeFailure,
   observeRecovery,
   REMINDER_INTERVAL_MS,
-  TEST_EMAIL_INTERVAL_MS,
 } from "../src/notifications/state.js";
 
 const HOUR = 60 * 60 * 1000;
@@ -134,13 +132,5 @@ describe("incident state machine", () => {
         expect(between.some((e) => e.action === "recovery")).toBe(true);
       }
     }
-  });
-});
-
-describe("test email rate limit", () => {
-  test("allows one test email per namespace every 10 minutes", () => {
-    expect(canSendTestEmail(undefined, 0)).toBe(true);
-    expect(canSendTestEmail(0, TEST_EMAIL_INTERVAL_MS - 1)).toBe(false);
-    expect(canSendTestEmail(0, TEST_EMAIL_INTERVAL_MS)).toBe(true);
   });
 });

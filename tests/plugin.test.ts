@@ -33,6 +33,37 @@ describe("backups() plugin config", () => {
     expect(config.jobs?.tasks?.map((t) => t.slug)).toEqual(["host-task", BACKUP_TASK_SLUG]);
   });
 
+  test("registers no backup Admin UI, routes, or globals", () => {
+    const admin = {
+      components: {
+        afterNavLinks: ["host/navigation"],
+        views: { dashboard: { Component: "host/dashboard" } },
+      },
+    };
+    const global = { slug: "host-global", fields: [] };
+    const input = {
+      ...baseConfig,
+      admin,
+      endpoints: [{ path: "/host", method: "get", handler: () => new Response() }],
+      globals: [global],
+    } as unknown as Config;
+    const result = backups(options)(input) as Config;
+    expect(result.admin).toBe(admin);
+    expect(result.endpoints?.map((endpoint) => endpoint.path)).toEqual(["/host"]);
+    expect(result.globals).toEqual([global]);
+  });
+
+  test("retains only the authenticated signed scheduler dispatch endpoint", () => {
+    const input = { ...baseConfig, endpoints: [] } as unknown as Config;
+    const result = backups({
+      ...options,
+      scheduler: { secret: "a-secret-that-is-long-enough-for-the-scheduler" },
+    })(input) as Config;
+    expect(result.endpoints?.map((endpoint) => `${endpoint.method} ${endpoint.path}`)).toEqual([
+      "post /payload-backups/dispatch",
+    ]);
+  });
+
   test("returns the config unchanged when disabled", () => {
     const input = { ...baseConfig } as Config;
     expect(backups({ enabled: false })(input)).toBe(input);

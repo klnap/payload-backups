@@ -1,6 +1,6 @@
 # Migrating from 0.2.0
 
-This guide covers the unreleased repository candidate intended for the next release. Published `0.2.0` remains unchanged. The candidate still declares `0.2.0` locally and must not be published under that version; `0.3.0` is proposed because the namespace move is a breaking configuration change.
+The repository candidate targets `0.3.0`; its package metadata remains `0.2.0` until a reviewed release. Published `0.2.0` is unchanged. The next release is breaking because namespace ownership moves to storage and the Admin backup interface is removed. Do not publish this candidate as `0.2.0`.
 
 ## Move namespace into storage
 
@@ -46,6 +46,24 @@ Adoption writes a normalized policy, revision 1, and a versioned coordination ma
 Every independent runner must use the adopted policy. A mismatch fails closed before policy-driven pruning or capacity deletion. To change it deliberately, stop the runners, use `show` to inspect the revision, update runner configuration, and run `retention-policy set --from-revision <shown-revision> --yes` with the selected JSON policy in `PAYLOAD_BACKUPS_RETENTION`. The command increments the revision and does not itself prune. Resume only runners configured with the new policy.
 
 Other root API removals in the 0.2.0 changelog were already part of the published 0.2.0 package; they are not new in this candidate.
+
+## Admin and notifications
+
+The `0.3.0` candidate no longer registers the Backups Admin view, navigation entry, backup REST routes, or notification settings global. Remove generated import-map entries for `@klnap/payload-backups/admin`; the `./admin` package export is removed. The plugin continues to register its Payload Job and optional signed scheduler dispatch endpoint.
+
+Move notification settings from the old `backup-settings` Payload global to server-side plugin configuration:
+
+```ts
+backups({
+  storage,
+  notifications: {
+    recipients: ["ops@example.com"],
+    events: { "backup-completed": true, "capacity-warning": true },
+  },
+});
+```
+
+The package no longer reads or updates the old global; keep its historical application data only if your application still needs it. `queueBackup` and `listBackups` remain programmatic helpers and retain their configured application access checks. Use the CLI or your own authenticated server code for manual operations; the package provides no replacement HTTP endpoints.
 
 ## Retention
 

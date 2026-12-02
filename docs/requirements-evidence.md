@@ -1,5 +1,8 @@
 # Requirements-to-evidence matrix
 
+Historical Admin rows below describe the implementation preserved on the `archive/admin-integration`
+branch. The active 0.3.0 candidate is headless and does not ship backup Admin UI or routes.
+
 Status values:
 
 - **Not started**: no code.

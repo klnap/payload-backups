@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -75,6 +75,32 @@ afterAll(async () => {
 });
 
 describe("packed consumer", () => {
+  test("the published artifact has no Admin entrypoint or frontend peer dependencies", async () => {
+    const manifest = JSON.parse(
+      await readFile(join(app, "node_modules/@klnap/payload-backups/package.json"), "utf8"),
+    ) as {
+      exports: Record<string, unknown>;
+      peerDependencies: Record<string, string>;
+      dependencies: Record<string, string>;
+    };
+    expect(manifest.exports).not.toHaveProperty("./admin");
+    expect(manifest.peerDependencies).toEqual({ payload: "~3.94.2" });
+    expect(manifest.dependencies).not.toHaveProperty("react");
+    expect(manifest.dependencies).not.toHaveProperty("@payloadcms/ui");
+
+    await writeFile(join(app, "admin-entry.mjs"), 'import "@klnap/payload-backups/admin";\n');
+    const result = await run("node", ["admin-entry.mjs"], {
+      cwd: app,
+      env: ENV,
+      timeout: 600_000,
+      maxBuffer: 16 * 1024 * 1024,
+    }).then(
+      () => undefined,
+      (error: { stderr?: string }) => error.stderr,
+    );
+    expect(result).toContain("ERR_PACKAGE_PATH_NOT_EXPORTED");
+  });
+
   test("root and cloudflare-worker entries export exactly the documented runtime names", async () => {
     await writeFile(
       join(app, "exports.mjs"),

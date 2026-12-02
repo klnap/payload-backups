@@ -1,7 +1,4 @@
 import type { Config, Endpoint, Plugin, TaskConfig } from "payload";
-import { BACKUPS_NAV_LINK, BACKUPS_VIEW, BACKUPS_VIEW_KEY } from "../admin/constants.js";
-import { backupEndpoints } from "../admin/endpoints.js";
-import { BACKUP_SETTINGS_SLUG, backupSettingsGlobal } from "../notifications/settings.js";
 import { handleBackupDispatch } from "../scheduler/dispatch.js";
 import { BACKUP_JOB_QUEUE } from "../scheduler/payload.js";
 import { DISPATCH_PATH } from "../scheduler/protocol.js";
@@ -83,45 +80,15 @@ export const backups = (options: BackupsPluginOptions): Plugin => {
       }),
     };
 
-    if (config.globals?.some((global) => global.slug === BACKUP_SETTINGS_SLUG)) {
-      throw new Error(
-        `payload-backups: a global named "${BACKUP_SETTINGS_SLUG}" already exists. Rename the host global.`,
-      );
-    }
-    if (config.admin?.components?.views?.[BACKUPS_VIEW_KEY]) {
-      throw new Error(
-        `payload-backups: an admin view named "${BACKUPS_VIEW_KEY}" already exists. Rename the host view.`,
-      );
-    }
     if (options.scheduler) assertSecret(options.scheduler.secret);
-    // Without a manage function, the settings global denies every read and update.
-    const manage = resolved.access.manage ?? (() => false);
-    const components = config.admin?.components;
 
     return {
       ...config,
-      admin: {
-        ...config.admin,
-        components: {
-          ...components,
-          afterNavLinks: [...(components?.afterNavLinks ?? []), BACKUPS_NAV_LINK],
-          views: {
-            ...components?.views,
-            [BACKUPS_VIEW_KEY]: {
-              Component: BACKUPS_VIEW,
-              path: "/backups",
-              meta: { title: "Backups" },
-            },
-          },
-        },
-      },
       custom: { ...config.custom, [CUSTOM_KEY]: resolved },
       endpoints: [
         ...(config.endpoints ?? []),
-        ...backupEndpoints(),
         ...(options.scheduler ? [dispatchEndpoint(options.scheduler.secret, resolved)] : []),
       ],
-      globals: [...(config.globals ?? []), backupSettingsGlobal(manage)],
       jobs: { ...config.jobs, tasks: [...existing, task] },
     };
   };

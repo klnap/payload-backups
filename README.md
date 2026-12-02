@@ -1,59 +1,49 @@
 # @klnap/payload-backups
 
-PostgreSQL backups for Payload CMS with storage-owned namespaces, configurable retention, integrity verification, optional encryption, and independent recovery.
+Headless PostgreSQL backups for Payload CMS, with independent execution, configurable retention, integrity verification, encryption, and disaster recovery.
 
-> **Pre-release:** This candidate configuration is not compatible with published `0.2.0`, which takes `namespace` at the root. Wait for the next release before using it from npm. See [MIGRATING.md](MIGRATING.md).
+```ts
+import { backups, cloudflareR2BackupStorage } from "@klnap/payload-backups";
 
-## Install
+export const backupPlugin = backups({
+  storage: cloudflareR2BackupStorage({
+    accountId: process.env.PAYLOAD_BACKUPS_R2_ACCOUNT_ID!,
+    bucket: process.env.PAYLOAD_BACKUPS_R2_BUCKET!,
+    accessKeyId: process.env.PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID!,
+    secretAccessKey: process.env.PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY!,
+    namespace: "acme/production",
+  }),
+  retention: { daily: 14, weekly: 8, monthly: 6 },
+  schedule: { cron: "17 3 * * *" },
+});
+```
 
-Requires a supported Node.js version (`^22.23.5`, `^24.22.3`, or `>=26.13.1`), Payload `~3.94.2`, PostgreSQL and PostgreSQL client tools (`pg_dump`, `pg_restore`, and `psql`) on backup and recovery hosts. Encryption also requires age CLI 1.x.
+The plugin registers a Payload Job. Add it to your existing server-side Payload config and enable a job runner. It does not add backup views, navigation, or backup REST routes to Payload Admin.
+
+## Install and requirements
 
 ```sh
 bun add @klnap/payload-backups
-# or: npm install @klnap/payload-backups
+# npm install @klnap/payload-backups
 ```
 
-Add the plugin to your server-side Payload config. The `hasRole` helper checks authenticated Payload users whose roles are set only by a trusted administrator or identity bootstrap. New users receive only `editor`; only administrators can change roles. Adapt the access functions to your identity and authorization system.
+Requires a supported Node.js version (`^22.23.5`, `^24.22.3`, or `>=26.13.1`) and Payload `~3.94.2` for plugin usage. PostgreSQL client tools (`pg_dump`, `pg_restore`, and `psql`) must be available anywhere backup verification or restore runs. Age CLI 1.x is additionally required for encryption or encrypted recovery.
+
+## Payload Jobs setup
+
+Add the plugin and queue runner to your existing application configuration:
 
 ```ts
 import { postgresAdapter } from "@payloadcms/db-postgres";
-import { buildConfig, type CollectionConfig, type PayloadRequest } from "payload";
 import { BACKUP_JOB_QUEUE, backups, cloudflareR2BackupStorage } from "@klnap/payload-backups";
-
-const hasRole =
-  (role: string) =>
-  ({ req }: { req: PayloadRequest }) => {
-    const roles = (req.user as { roles?: unknown } | null)?.roles;
-    return Array.isArray(roles) && roles.includes(role);
-  };
-
-const Users: CollectionConfig = {
-  slug: "users",
-  auth: true,
-  access: {
-    create: hasRole("admin"),
-    read: hasRole("admin"),
-    update: hasRole("admin"),
-    delete: hasRole("admin"),
-  },
-  fields: [
-    {
-      name: "roles",
-      type: "select",
-      hasMany: true,
-      required: true,
-      saveToJWT: true,
-      defaultValue: ["editor"],
-      options: ["admin", "backup-operator", "editor"],
-      access: { update: hasRole("admin") },
-    },
-  ],
-};
+import { buildConfig } from "payload";
 
 export default buildConfig({
   secret: process.env.PAYLOAD_SECRET!,
   db: postgresAdapter({ pool: { connectionString: process.env.DATABASE_URL! } }),
-  collections: [Users],
+  collections: [
+    /* your existing collections */
+  ],
   plugins: [
     backups({
       storage: cloudflareR2BackupStorage({
@@ -64,18 +54,30 @@ export default buildConfig({
         namespace: "acme/production",
       }),
       retention: { daily: 14, weekly: 8, monthly: 6 },
-      access: { manage: hasRole("backup-operator"), download: hasRole("backup-operator") },
+      schedule: { cron: "17 3 * * *" },
+      encryption: process.env.PAYLOAD_BACKUPS_AGE_RECIPIENT
+        ? { recipients: [process.env.PAYLOAD_BACKUPS_AGE_RECIPIENT] }
+        : undefined,
     }),
   ],
-  jobs: { autoRun: [{ cron: "* * * * *", queue: BACKUP_JOB_QUEUE, limit: 10 }] },
+  jobs: { autoRun: [{ cron: "* * * * *", queue: BACKUP_JOB_QUEUE }] },
 });
 ```
 
-Provision the first administrator and assign `backup-operator` through a trusted bootstrap or identity-management process. Do not let ordinary users set their own roles. Set `DATABASE_URL`, `PAYLOAD_SECRET`, and the four `PAYLOAD_BACKUPS_R2_*` values in a protected server environment. A backup operator can create and download backups; scheduled and headless recovery do not require Admin.
+Use the storage provider's namespace as the only namespace setting. Configure the database, R2 credentials, Payload secret, and optional age recipient in a protected server environment. Payload Jobs and local execution require the application process, database, client tools, and storage to be available. The process timezone must be UTC when using a Payload schedule.
 
-## Headless operation
+The first scheduled backup runs at the next configured occurrence. Check its Payload Job result, then verify the committed artifact from a recovery-capable host:
 
-The CLI does not initialize Payload or Next.js. For local storage:
+```sh
+bunx payload-backups list
+bunx payload-backups verify <snapshot-id>
+```
+
+`verify` checks the committed manifest and artifact; a database restore drill is a separate verification level. See [recovery](docs/recovery.md).
+
+## Independent CLI
+
+The CLI does not initialize Payload, Next.js, or the application. It needs direct access to PostgreSQL and the selected storage. Configure filesystem storage:
 
 ```sh
 export PAYLOAD_BACKUPS_STORAGE_DIR=/secure/backups
@@ -86,21 +88,32 @@ bunx payload-backups list
 bunx payload-backups verify <snapshot-id>
 ```
 
-For R2, configure the four R2 variables instead of `PAYLOAD_BACKUPS_STORAGE_DIR`. See [Deployment](docs/deployment.md) for native scheduling and remote execution. `verify` checks the stored manifest and artifact; it does not restore PostgreSQL.
+For R2, set `PAYLOAD_BACKUPS_R2_ACCOUNT_ID`, `PAYLOAD_BACKUPS_R2_BUCKET`, `PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID`, and `PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY` instead of `PAYLOAD_BACKUPS_STORAGE_DIR`. Standalone runners sharing a namespace must use the adopted retention policy via `PAYLOAD_BACKUPS_RETENTION`. See [deployment](docs/deployment.md) and [migration](MIGRATING.md).
 
-## Configuration and recovery
+## Provider model and configuration
 
-The trigger decides when to start; the executor decides where and how execution starts; the storage adapter owns credentials and namespace. The shared engine creates, encrypts, verifies, retains, and restores snapshots. Storage receives keys already scoped by the engine.
+The trigger decides when execution starts; the executor decides where and how it runs; the database adapter creates, verifies, and restores a database archive; the storage adapter persists snapshots under its namespace. The shared engine owns snapshot publication, integrity, encryption, retention, coordination, and restore.
 
-Retention defaults to daily 14, weekly 8, monthly 6 periods. Omitted fields use those defaults; zero disables that calendar tier. Pinned snapshots, active restore holds, and the newest three completed snapshots remain protected. Configure the same policy for all independent runners sharing a namespace.
+Official integrations are Payload Jobs and native local/GitHub scheduling, local and GitHub Actions execution, PostgreSQL, and Cloudflare R2 storage. Implementations are open through the public `BackupTriggerProvider`, `BackupExecutorAdapter`, `BackupDatabaseAdapter`, and `BackupStorageAdapter` contracts. `BackupConfiguration`, `defineBackupConfiguration`, and `runBackupWithProviders` provide a headless programmatic path.
 
-Keep recovery independent from the application. Restore only to a selected, isolated, empty PostgreSQL database. Keep encryption identities and trusted signing keys outside the storage account. See [Recovery](docs/recovery.md) for key handling, retention, integrity levels, and offline restore.
+| Option            | Default                       | Purpose                                                                                     |
+| ----------------- | ----------------------------- | ------------------------------------------------------------------------------------------- |
+| `storage`         | Required                      | Storage provider and sole namespace source.                                                 |
+| `retention`       | Daily 14, weekly 8, monthly 6 | Calendar snapshots to keep; zero disables a category, not the protected newest-three floor. |
+| `executor`        | Local                         | Where the engine runs.                                                                      |
+| `schedule`        | None                          | Optional Payload Jobs cron in UTC.                                                          |
+| `encryption`      | Off                           | Age public recipients for new snapshots.                                                    |
+| `manifestSigning` | Off                           | Ed25519 manifest authenticity.                                                              |
+| `notifications`   | No recipients                 | Server-side email recipients and event overrides.                                           |
+| `databaseAdapter` | PostgreSQL                    | Custom database behavior when needed.                                                       |
+
+Three newest completed snapshots, pins, and active recovery holds are protected. A namespace policy must be deliberately adopted for existing stores; mismatched runners fail closed before policy-driven pruning. See [recovery](docs/recovery.md#retention-capacity-pins-and-namespace-isolation).
 
 ## Documentation
 
 - [Deployment and scheduling](docs/deployment.md)
 - [Recovery and operations](docs/recovery.md)
-- [Performance measurements](docs/performance.md)
+- [Performance and measurements](docs/performance.md)
 - [Migration from published 0.2.0](MIGRATING.md)
 - [Security policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)

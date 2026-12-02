@@ -28,9 +28,10 @@ const sentSubjects = (mailbox: string): string[] =>
 /** In-process stub Payload with the same mailbox contract as the child process. */
 const stubPayload = (mailbox: string): Payload =>
   ({
+    config: {
+      custom: { payloadBackups: { notifications: { recipients: ["ops@example.test"] } } },
+    },
     logger: { error: () => undefined },
-    findGlobal: async () => ({ recipients: [{ email: "ops@example.test" }] }),
-    updateGlobal: async () => undefined,
     sendEmail: async (message: { subject: string; to: string[] }) => {
       appendFileSync(mailbox, `${JSON.stringify({ subject: message.subject, to: message.to })}\n`);
     },

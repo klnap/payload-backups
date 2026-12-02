@@ -15,6 +15,11 @@ import { normalizeRetentionPolicy, type RetentionPolicy } from "../core/retentio
 import { defineBackupTriggerProvider, type BackupTriggerProvider } from "../core/scheduler.js";
 import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
 import { parseRecipients } from "../encryption/age.js";
+import {
+  parseBackupSettings,
+  type BackupNotificationsOptions,
+  type BackupSettings,
+} from "../notifications/settings.js";
 import { BACKUP_JOB_QUEUE } from "../scheduler/payload.js";
 
 export const BACKUP_TASK_SLUG = "payload-backups-run";
@@ -44,6 +49,8 @@ export type BackupsPluginOptions = {
   encryption?: { recipients: string[] };
   /** Authenticate manifests independently of the storage account. */
   manifestSigning?: ManifestSigningOptions;
+  /** Optional notification recipients and event overrides for Payload Jobs execution. */
+  notifications?: BackupNotificationsOptions;
   /**
    * Shared secret with the Cloudflare scheduler Worker, at least 32 bytes. Pass the same value to
    * `cloudflareBackupScheduler`. Enables the signed dispatch route at `/api/payload-backups/dispatch`.
@@ -74,6 +81,7 @@ export type ResolvedBackupsOptions = {
   schedule?: { cron: string };
   encryption?: { recipients: string[] };
   manifestSigning?: ManifestSigningOptions;
+  notifications?: BackupSettings;
   access: { manage?: BackupAccessFunction; download?: BackupAccessFunction };
   executor: BackupExecutorAdapter;
   triggerProvider?: BackupTriggerProvider;
@@ -250,6 +258,7 @@ export const resolveBackupsOptions = (
       recipients: parseRecipients(options.encryption.recipients),
     },
     manifestSigning: options.manifestSigning,
+    notifications: parseBackupSettings(options.notifications),
     access: options.access ?? {},
   };
 };

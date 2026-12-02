@@ -23,7 +23,7 @@ const [root, namespace, mode, countArg, atArg, hang, mailbox, marker] = process.
   string,
 ];
 
-const settings = { recipients: [{ email: "ops@example.test" }] };
+const settings = { recipients: ["ops@example.test"] };
 const stallForever = async () => {
   writeFileSync(marker, "reached");
   // An interval keeps the process alive until the parent kills it.
@@ -32,13 +32,10 @@ const stallForever = async () => {
 };
 
 const payload = {
+  config: { custom: { payloadBackups: { notifications: settings } } },
   logger: { error: () => undefined },
-  findGlobal: async () => {
-    if (hang === "settings") await stallForever();
-    return settings;
-  },
-  updateGlobal: async () => undefined,
   sendEmail: async (message: { subject: string; to: string[] }) => {
+    if (hang === "settings") await stallForever();
     appendFileSync(mailbox, `${JSON.stringify({ subject: message.subject, to: message.to })}\n`);
     if (hang === "send") await stallForever();
   },

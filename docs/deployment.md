@@ -2,13 +2,13 @@
 
 Choose one owner for recurring runs in each storage namespace. A **trigger** decides when to start; an **executor** decides where and how the backup runs. The shared engine creates and verifies the snapshot. Remote triggering does not mean remote execution, and a remote runner still needs access to PostgreSQL and storage.
 
-| Setup                                | Trigger                                  | Executor                    | Payload needed during the backup?                         |
-| ------------------------------------ | ---------------------------------------- | --------------------------- | --------------------------------------------------------- |
-| Payload Jobs                         | Payload schedule or manual Admin request | Local by default            | Yes                                                       |
-| Native local cron                    | Operating-system cron                    | Standalone CLI              | No                                                        |
-| Independent GitHub schedule          | GitHub Actions cron                      | Standalone CLI on runner    | No                                                        |
-| Payload-dispatched GitHub run        | Payload request or configured schedule   | GitHub Actions              | Only to initiate the dispatch                             |
-| Existing Cloudflare Worker scheduler | Worker dispatch to Payload               | Configured Payload executor | Yes; the dispatch endpoint and job path must be reachable |
+| Setup                                | Trigger                                 | Executor                    | Payload needed during the backup?                         |
+| ------------------------------------ | --------------------------------------- | --------------------------- | --------------------------------------------------------- |
+| Payload Jobs                         | Payload schedule or trusted server code | Local by default            | Yes                                                       |
+| Native local cron                    | Operating-system cron                   | Standalone CLI              | No                                                        |
+| Independent GitHub schedule          | GitHub Actions cron                     | Standalone CLI on runner    | No                                                        |
+| Payload-dispatched GitHub run        | Payload request or configured schedule  | GitHub Actions              | Only to initiate the dispatch                             |
+| Existing Cloudflare Worker scheduler | Worker dispatch to Payload              | Configured Payload executor | Yes; the dispatch endpoint and job path must be reachable |
 
 ## Self-hosted Payload and local execution
 
@@ -20,6 +20,7 @@ import { BACKUP_JOB_QUEUE, backups } from "@klnap/payload-backups";
 const plugin = backups({
   storage,
   retention: { daily: 14, weekly: 8, monthly: 6 },
+  notifications: { recipients: ["ops@example.com"] },
   schedule: { cron: "17 3 * * *" },
 });
 const jobs = { autoRun: [{ cron: "* * * * *", queue: BACKUP_JOB_QUEUE }] };
@@ -27,6 +28,8 @@ const jobs = { autoRun: [{ cron: "* * * * *", queue: BACKUP_JOB_QUEUE }] };
 ```
 
 Payload schedule expressions use five numeric fields in UTC; set the Payload process timezone to UTC. The queue runner and database tools must be available to the Payload host.
+
+Notification recipients and event overrides are configured in server-side `notifications` options; the package does not add a settings global or Admin screen. An application can queue a trusted manual job with its own authorization, or use the standalone CLI.
 
 For backups while Payload is offline, install a native cron entry that invokes the CLI:
 

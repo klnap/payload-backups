@@ -1,15 +1,10 @@
 # Payload playground
 
-This Payload 3.94.2 and Next.js example uses the local package, real PostgreSQL dumps/restores, filesystem storage, and age encryption. PostgreSQL runs in Docker; the app, package watcher, and CLI run on the host. It uses no production service credentials.
+This Payload 3.94.2 and Next.js example uses the local package, PostgreSQL Jobs, standalone CLI recovery, filesystem storage, and optional age encryption. Payload Admin manages only ordinary synthetic application content; the backup package adds no Admin UI or backup routes.
 
-## Requirements
+## Requirements and start
 
-- Bun 1.4.5 or later and a supported Node.js version.
-- Docker Engine with Compose.
-- PostgreSQL client tools (`pg_dump`, `pg_restore`, `psql`, and `createdb`) on the host.
-- age CLI 1.3.2 and `age-keygen` on `PATH`.
-
-## Start
+- Bun 1.4.5 or later, Node.js supported by the package, Docker Compose, PostgreSQL client tools, and age CLI 1.3.2.
 
 From the package root:
 
@@ -19,7 +14,7 @@ bun install --cwd example/payload --frozen-lockfile
 bun run dev
 ```
 
-Open <http://localhost:3400/admin>. The development launcher creates an ignored local `.env`, generates development-only credentials and an age keypair, starts the dedicated PostgreSQL service, builds the package, and runs Payload. Never reuse the generated password or private key outside this disposable playground.
+The launcher creates an ignored local `.env`, generates development-only credentials and an age keypair, starts the dedicated PostgreSQL service, builds the package, and runs Payload in UTC. Never reuse the generated password or private key outside this disposable playground.
 
 Seed linked synthetic Payload records:
 
@@ -27,7 +22,14 @@ Seed linked synthetic Payload records:
 bun run seed
 ```
 
-In Admin, open **Backups** and choose **Create backup**. The local Payload job runs a real backup. The example uses its own filesystem adapter and stores data under `example/payload/data/backups`.
+The Payload plugin registers a scheduled Job that runs every five minutes. Confirm its result in Payload's Jobs collection or logs. Backups use the playground filesystem namespace at `example/payload/data/backups`; `BACKUP_NOTIFICATION_RECIPIENTS` optionally configures server-side email notifications.
+
+The standalone CLI is independent of Payload and Next.js:
+
+```sh
+bun run --cwd example/payload backups list
+bun run --cwd example/payload backups verify <snapshot-id>
+```
 
 ## Recovery round trip
 
@@ -35,8 +37,6 @@ Prepare an empty, separately named recovery database. The helper creates it only
 
 ```sh
 bun run db:prepare-recovery
-bun run --cwd example/payload backups list
-bun run --cwd example/payload backups verify <snapshot-id>
 bun run --cwd example/payload backups restore <snapshot-id> --yes --confirm-target payload_backups_recovery --identity data/local/age-identity.txt
 ```
 
