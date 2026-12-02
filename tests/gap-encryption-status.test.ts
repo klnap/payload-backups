@@ -56,14 +56,14 @@ suite("admin status reports configured and per-snapshot encryption", () => {
     identity = await generateIdentity(workDir, "recovery");
     const isAdmin = ({ req }: { req: PayloadRequest }) =>
       (req.user as { roles?: string[] } | null)?.roles?.includes("admin") === true;
-    const storage = createFilesystemStorage(join(workDir, "storage"));
+    const storage = createFilesystemStorage(join(workDir, "storage"), NS);
     payload = await getPayload({
       config: buildTestConfig({
         connectionString: url.toString(),
         plugins: [
           backups({
-            storage,
-            namespace: NS,
+            storage: { ...storage, namespace: NS },
+
             encryption: { recipients: [identity.recipient] },
             access: { manage: isAdmin, download: isAdmin },
           }),
@@ -73,7 +73,7 @@ suite("admin status reports configured and per-snapshot encryption", () => {
     });
     // An encrypted snapshot, created with the same recipient the plugin is configured with.
     const manifest = await createSnapshot(
-      { storage, namespace: NS, encryption: { recipients: [identity.recipient] } },
+      { storage: { ...storage, namespace: NS }, encryption: { recipients: [identity.recipient] } },
       { connectionString: url.toString() },
     );
     encryptedId = manifest.snapshotId;

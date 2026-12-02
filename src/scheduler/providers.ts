@@ -9,10 +9,22 @@ import { normalizeCronExpression } from "./cron.js";
 const validate = (spec: ScheduleSpec & { command: readonly string[] }) => {
   const cron = normalizeCronExpression(spec.cron);
   assertNamespace(spec.namespace);
+  const hasControlCharacters = (value: string) => {
+    for (const character of value) {
+      const code = character.codePointAt(0);
+      if (
+        code !== undefined &&
+        (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
   if (
     !spec.namespace ||
     spec.command.length === 0 ||
-    spec.command.some((part) => !part || /[\u0000-\u001f\u007f\u0085\u2028\u2029]/.test(part))
+    spec.command.some((part) => !part || hasControlCharacters(part))
   ) {
     throw new TypeError("A trigger requires a namespace and a non-empty execution command.");
   }

@@ -99,8 +99,9 @@ suite("Payload 3.94.2 application: backup, restore, and reopen", () => {
 
   const accessPlugin = () =>
     backups({
-      storage,
-      namespace: NAMESPACE,
+      storage: { ...storage, namespace: NAMESPACE },
+      retention: { daily: 0, weekly: 0, monthly: 0 },
+
       access: { manage: isAdmin, download: isAdmin },
     });
 
@@ -111,7 +112,7 @@ suite("Payload 3.94.2 application: backup, restore, and reopen", () => {
 
   beforeAll(async () => {
     workDir = await mkdtemp(join(tmpdir(), "pb-app-"));
-    storage = createFilesystemStorage(join(workDir, "storage"));
+    storage = createFilesystemStorage(join(workDir, "storage"), NAMESPACE);
     await psql(ADMIN_URL!, `drop database if exists "${sourceName}" with (force)`);
     await psql(ADMIN_URL!, `create database "${sourceName}"`);
     sourceUrl = withDatabase(ADMIN_URL!, sourceName);
@@ -215,7 +216,10 @@ suite("Payload 3.94.2 application: backup, restore, and reopen", () => {
     const listed = await listBackups(source, { req: adminReq });
     manualSnapshotId = listed[0]?.manifest.snapshotId ?? "";
     expect(listed).toHaveLength(1);
-    const verified = await verifySnapshot({ storage, namespace: NAMESPACE }, manualSnapshotId);
+    const verified = await verifySnapshot(
+      { storage: { ...storage, namespace: NAMESPACE } },
+      manualSnapshotId,
+    );
     expect(verified.snapshotId).toBe(manualSnapshotId);
   });
 
@@ -241,7 +245,7 @@ suite("Payload 3.94.2 application: backup, restore, and reopen", () => {
       limit: 0,
     });
     expect(pending.totalDocs).toBe(0);
-    const { completed } = await listSnapshots({ storage, namespace: NAMESPACE });
+    const { completed } = await listSnapshots({ storage: { ...storage, namespace: NAMESPACE } });
     expect(completed).toHaveLength(2);
     expect(first.id).not.toBe(second.id);
   });
@@ -249,7 +253,7 @@ suite("Payload 3.94.2 application: backup, restore, and reopen", () => {
   test("restore into an empty database, then compare every recorded query with the source", async () => {
     await psql(ADMIN_URL!, `create database "${restoreName}"`);
     restoreUrl = withDatabase(ADMIN_URL!, restoreName);
-    await restoreSnapshot({ storage, namespace: NAMESPACE }, manualSnapshotId, {
+    await restoreSnapshot({ storage: { ...storage, namespace: NAMESPACE } }, manualSnapshotId, {
       connectionString: restoreUrl,
     });
 
@@ -301,7 +305,7 @@ suite("Payload 3.94.2 application: backup, restore, and reopen", () => {
   test("a verification restore opens a real Payload instance and compares restored state", async () => {
     if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
     const result = await verifySnapshotRestore(
-      { storage, namespace: NAMESPACE },
+      { storage: { ...storage, namespace: NAMESPACE } },
       manualSnapshotId,
       {
         server: { connectionString: ADMIN_URL },
@@ -347,8 +351,21 @@ suite("Payload 3.94.2 application: backup, restore, and reopen", () => {
     expect(readBack.title).toBe("Written after restore");
     comparisons.push("restored instance creates and reads a new post");
 
-    const listing = await listSnapshots({ storage, namespace: NAMESPACE });
+    const listing = await listSnapshots({ storage: { ...storage, namespace: NAMESPACE } });
     expect(listing.completed.length).toBeGreaterThan(0);
     expect(comparisons).toHaveLength(12);
+  });
+
+  test("Payload plugin applies its configured retention policy to completed backup jobs", async () => {
+    const adminReq = await requestAs(source, admin);
+    for (let i = 0; i < 3; i++) {
+      await queueBackup(source, { req: adminReq });
+      await source.jobs.run({ queue: BACKUP_QUEUE, overrideAccess: true });
+    }
+    const retained = await listSnapshots({ storage: { ...storage, namespace: NAMESPACE } });
+    expect(retained.completed).toHaveLength(3);
+    expect(retained.completed.map((record) => record.manifest.snapshotId)).not.toContain(
+      manualSnapshotId,
+    );
   });
 });

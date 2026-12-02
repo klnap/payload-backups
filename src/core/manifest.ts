@@ -22,6 +22,8 @@ export type ManifestSigningOptions = {
   publicKey: string;
   /** Ed25519 PKCS#8 private key in PEM form. Required only on backup writers. */
   privateKey?: string;
+  /** Additional operator-trusted public keys for historical manifests after rotation. Never used to sign new manifests. */
+  trustedPublicKeys?: readonly string[];
 };
 
 export type BackupManifest = {
@@ -109,7 +111,7 @@ const requireString = (record: Record<string, unknown>, field: string): string =
 /** Parses and validates a manifest. Unknown formats are rejected, never guessed. */
 export const parseManifest = (
   text: string,
-  signing?: Pick<ManifestSigningOptions, "publicKey">,
+  signing?: Pick<ManifestSigningOptions, "publicKey" | "trustedPublicKeys">,
 ): BackupManifest => {
   let value: unknown;
   try {
@@ -122,7 +124,7 @@ export const parseManifest = (
   }
   if (signing !== undefined) {
     const { signature, ...unsigned } = value;
-    const key = verificationKey(signing.publicKey);
+    const keys = [signing.publicKey, ...(signing.trustedPublicKeys ?? [])].map(verificationKey);
     const bytes =
       typeof signature === "string" && signature.length === 88
         ? Buffer.from(signature, "base64")
@@ -130,7 +132,7 @@ export const parseManifest = (
     if (
       bytes.length !== 64 ||
       bytes.toString("base64") !== signature ||
-      !verify(null, signaturePayload(unsigned), key, bytes)
+      !keys.some((key) => verify(null, signaturePayload(unsigned), key, bytes))
     ) {
       throw new ManifestError("Snapshot manifest signature is missing or invalid.");
     }

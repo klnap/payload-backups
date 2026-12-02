@@ -98,5 +98,9 @@ describe("generated Cloudflare project templates", () => {
       expect(readme).toContain(command);
     }
     expect(readme).toContain("atomic against concurrent deployments");
+    expect(readme.indexOf("bunx wrangler deploy")).toBeLessThan(
+      readme.indexOf("bunx wrangler secret put BACKUP_SCHEDULER_SECRET"),
+    );
+    expect(readme).toContain("Wrangler creates");
   });
 });

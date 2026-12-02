@@ -1,4 +1,4 @@
-import { assertCron, assertUtcProcess } from "../src/plugin/options.js";
+import { assertCron, assertUtcProcess, resolveBackupsOptions } from "../src/plugin/options.js";
 import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import type { BackupDatabaseAdapter } from "../src/core/database.js";
 import { githubActionsBackupExecutor } from "../src/executor/github-actions.js";
@@ -17,10 +17,10 @@ const processIsUtc = (): boolean => {
     return false;
   }
 };
-const storage = createFilesystemStorage("/tmp/payload-backups-plugin-unit");
+const storage = createFilesystemStorage("/tmp/payload-backups-plugin-unit", "acme/production");
 const req = { t: undefined } as unknown as PayloadRequest;
 const baseConfig = { secret: "x" } as unknown as Config;
-const options = { storage, namespace: "acme/production" };
+const options = { storage };
 
 describe("backups() plugin config", () => {
   test("merges its task without replacing host tasks or jobs settings", () => {
@@ -39,16 +39,34 @@ describe("backups() plugin config", () => {
   });
 
   test("requires storage when enabled", () => {
-    expect(() => backups({ namespace: "acme/production" } as never)(baseConfig)).toThrow(
-      /storage is required/,
-    );
+    expect(() => backups({} as never)(baseConfig)).toThrow(/storage is required/);
   });
 
-  test("validates the namespace", () => {
-    expect(() => backups({ storage, namespace: "Bad Name" })(baseConfig)).toThrow(
+  test("validates the storage provider namespace", () => {
+    expect(() => backups({ storage: { ...storage, namespace: "Bad Name" } })(baseConfig)).toThrow(
       /Invalid namespace/,
     );
-    expect(() => backups({ storage } as never)(baseConfig)).toThrow(/namespace is required/);
+    expect(() =>
+      backups({ storage: { ...storage, namespace: undefined } as never })(baseConfig),
+    ).toThrow(/namespace/i);
+  });
+
+  test("normalizes partial retention settings and rejects unknown policy fields", () => {
+    expect(
+      resolveBackupsOptions({ ...options, retention: { weekly: 0 } }, baseConfig).retention,
+    ).toEqual({ daily: 14, weekly: 0, monthly: 6 });
+    expect(
+      resolveBackupsOptions(
+        { ...options, retention: { daily: 0, weekly: 0, monthly: 0 } },
+        baseConfig,
+      ).retention,
+    ).toEqual({ daily: 0, weekly: 0, monthly: 0 });
+    expect(() =>
+      resolveBackupsOptions(
+        { ...options, retention: { daily: 1, yearly: 2 } as never },
+        baseConfig,
+      ),
+    ).toThrow(/Unknown retention option/);
   });
 
   test("custom database adapters require an explicit source and are retained in resolved options", () => {

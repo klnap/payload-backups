@@ -60,21 +60,22 @@ suite("occurrence markers (real PostgreSQL)", () => {
   const fakePayload = () => ({ db: { poolOptions: { connectionString: source } } }) as never;
 
   test("a completed occurrence is skipped on repeat and produces exactly one snapshot", async () => {
-    const storage = createFilesystemStorage(join(dir, "once"));
+    const storage = createFilesystemStorage(join(dir, "once"), "occ/prod");
     const options = {
       storage,
-      namespace: "occ/prod",
       occurrenceKey: "schedule:2026-11-28T02:00:00.000Z",
     } as never;
     const first = await runBackup(fakePayload(), options);
     expect(first.status).toBe("completed");
     const second = await runBackup(fakePayload(), options);
     expect(second).toEqual({ status: "skipped", reason: "occurrence-already-handled" });
-    expect((await listSnapshots({ storage, namespace: "occ/prod" })).completed).toHaveLength(1);
+    expect(
+      (await listSnapshots({ storage: { ...storage, namespace: "occ/prod" } })).completed,
+    ).toHaveLength(1);
   });
 
   test("an interrupted occurrence (claim without done marker) is never skipped silently", async () => {
-    const storage = createFilesystemStorage(join(dir, "interrupted"));
+    const storage = createFilesystemStorage(join(dir, "interrupted"), "occ/prod");
     const occurrenceKey = "schedule:2026-11-29T02:00:00.000Z";
     const digest = createHash("sha256").update(occurrenceKey).digest("hex");
     // Simulate a crash after the claim: write only the claim marker.
@@ -84,13 +85,15 @@ suite("occurrence markers (real PostgreSQL)", () => {
     await writeFile(marker, "");
     await storage.put(`occ/prod/occurrences/${digest}`, marker, { overwrite: false });
 
-    const options = { storage, namespace: "occ/prod", occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
     await expect(runBackup(fakePayload(), options)).rejects.toThrow(/not retried automatically/);
-    expect((await listSnapshots({ storage, namespace: "occ/prod" })).completed).toEqual([]);
+    expect(
+      (await listSnapshots({ storage: { ...storage, namespace: "occ/prod" } })).completed,
+    ).toEqual([]);
   });
 
   test("a claim younger than the run window is a skip (concurrent duplicate), not a failure", async () => {
-    const storage = createFilesystemStorage(join(dir, "in-progress"));
+    const storage = createFilesystemStorage(join(dir, "in-progress"), "occ/prod");
     const occurrenceKey = "schedule:2026-11-30T02:00:00.000Z";
     const digest = createHash("sha256").update(occurrenceKey).digest("hex");
     const { writeFile } = await import("node:fs/promises");
@@ -98,7 +101,7 @@ suite("occurrence markers (real PostgreSQL)", () => {
     const marker = join(markerDir, "marker");
     await writeFile(marker, JSON.stringify({ claimedAt: new Date().toISOString() }));
     await storage.put(`occ/prod/occurrences/${digest}`, marker, { overwrite: false });
-    const options = { storage, namespace: "occ/prod", occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
     await expect(runBackup(fakePayload(), options)).resolves.toEqual({
       status: "skipped",
       reason: "occurrence-in-progress",

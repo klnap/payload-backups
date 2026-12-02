@@ -35,7 +35,7 @@ jobs:
       PAYLOAD_BACKUPS_TEST_POSTGRES_URL: postgresql://payload_backups:payload-backups-ci-only@localhost:5432/payload_backups?sslmode=disable
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: read # Required by dependency review for pull request metadata.
     steps:
       - name: Validate pull request title
         if: github.event_name == 'pull_request'
@@ -97,7 +97,7 @@ jobs:
           import { execFileSync } from "node:child_process";
           const tarball = process.argv[2];
           const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).trim().split("\n");
-          const allowed = new Set(["package/package.json", "package/README.md", "package/CHANGELOG.md", "package/LICENSE"]);
+          const allowed = new Set(["package/package.json", "package/README.md", "package/CHANGELOG.md", "package/MIGRATING.md", "package/SECURITY.md", "package/docs/deployment.md", "package/docs/recovery.md", "package/docs/performance.md", "package/LICENSE"]);
           if (files.some((file) => !allowed.has(file) && !file.startsWith("package/dist/"))) throw new Error(`Unexpected tarball file: ${files.find((file) => !allowed.has(file) && !file.startsWith("package/dist/"))}`);
           for (const file of ["package/dist/index.js", "package/dist/index.d.ts", "package/dist/cloudflare/worker.js", "package/dist/admin/view.js", "package/dist/cli/index.js"]) {
             if (!files.includes(file)) throw new Error(`Missing tarball file: ${file}`);
@@ -114,7 +114,8 @@ jobs:
           CONSUMER_DIR: ${{ runner.temp }}/consumer
         run: | # zizmor: ignore[adhoc-packages] install only the exact local tarball under test; lifecycle scripts are disabled
           mkdir -p "$CONSUMER_DIR"
-          npm install --prefix "$CONSUMER_DIR" --ignore-scripts --no-audit --no-fund "$TARBALL"
+          npm install --prefix "$CONSUMER_DIR" --ignore-scripts --no-audit --no-fund --legacy-peer-deps "$TARBALL"
+          ln -s "$GITHUB_WORKSPACE/node_modules/payload" "$CONSUMER_DIR/node_modules/payload"
           PACKAGE_NAME="$(node -p 'require("./package.json").name')"
           PACKAGE_NAME="$PACKAGE_NAME" CONSUMER_DIR="$CONSUMER_DIR" node <<'NODE'
           const fs = require("node:fs");

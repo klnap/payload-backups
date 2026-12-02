@@ -24,8 +24,7 @@ describe("doctor checks", () => {
   const checksFor = (storageRoot: string, namespace = NAMESPACE, maxBytes?: number) =>
     runDoctor({
       storageRoot,
-      namespace,
-      storage: createFilesystemStorage(storageRoot),
+      storage: createFilesystemStorage(storageRoot, namespace),
       maxBytes,
     }).then((checks) => Object.fromEntries(checks.map((c) => [c.name, c])));
 
@@ -43,7 +42,7 @@ describe("doctor checks", () => {
 
   test("capacity warns at 80% and fails above the budget", async () => {
     // A valid reservation accounts for the physical bytes while exercising capacity diagnostics.
-    const storage = createFilesystemStorage(root);
+    const storage = createFilesystemStorage(root, NAMESPACE);
     const stateFile = join(dir, "coordination-state.json");
     await writeFile(
       stateFile,
@@ -82,8 +81,8 @@ describe("doctor checks", () => {
   test("an invalid namespace fails configuration and skips storage checks", async () => {
     const checks = await runDoctor({
       storageRoot: root,
-      namespace: "Not Valid/",
-      storage: createFilesystemStorage(root),
+
+      storage: { ...createFilesystemStorage(root, NAMESPACE), namespace: "Not Valid/" },
     });
     expect(checks.map((c) => c.name)).toEqual(["config:namespace", "config:storage-dir"]);
     expect(checks[0]!.status).toBe("fail");

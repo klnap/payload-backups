@@ -7,7 +7,8 @@ import { promisify } from "node:util";
 
 // Packed-artifact check: builds and packs this package, installs the tarball into a fake
 // Payload application root, runs the installed CLI, then bundles the generated Worker with the
-// installed Wrangler. Needs network for `bun install`. No Cloudflare account is used.
+// installed Wrangler. No Cloudflare account is used. Payload host peers are omitted because this
+// fixture verifies the generated headless Worker, not a Payload application installation.
 const run = promisify(execFile);
 const REPO = join(import.meta.dir, "..");
 const ENV = { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" };
@@ -37,7 +38,11 @@ beforeAll(async () => {
     '{"name":"fixture-app","private":true,"type":"module"}\n',
   );
   await writeFile(join(app, "payload.config.ts"), "export default {};\n");
-  await exec("bun", ["add", tarball], app);
+  await exec(
+    "npm",
+    ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", tarball],
+    app,
+  );
 });
 
 afterAll(async () => {
@@ -65,7 +70,11 @@ describe("packed artifact", () => {
     };
     pkg.dependencies["@klnap/payload-backups"] = `file:${tarball}`;
     await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
-    await exec("bun", ["install"], worker);
+    await exec(
+      "npm",
+      ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps"],
+      worker,
+    );
 
     bundle = join(tmp, "bundle");
     const deploy = await exec(

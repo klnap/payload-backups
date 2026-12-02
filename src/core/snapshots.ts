@@ -49,7 +49,7 @@ import {
   sha256Text,
 } from "./manifest.js";
 import {
-  DEFAULT_RETENTION_POLICY,
+  normalizeRetentionPolicy,
   PROTECTED_RECENT_SNAPSHOTS,
   type RetentionPolicy,
   selectRetention,
@@ -61,6 +61,8 @@ const DEFAULT_LEASE_TTL_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_UPLOAD_DEADLINE_MS = 2 * 60 * 60 * 1000;
 /** Reserved for the manifest and commit-side metadata that follow the artifact upload. */
 const MANIFEST_RESERVE_BYTES = 64 * 1024;
+/** Limits independent manifest reads while keeping provider latency from serializing whole-namespace reads. */
+const MANIFEST_READ_CONCURRENCY = 8;
 
 export class SnapshotError extends Error {
   readonly code:
@@ -91,7 +93,6 @@ export class SnapshotError extends Error {
 
 export type SnapshotContext = {
   storage: BackupStorageAdapter;
-  namespace: string;
   /** Defaults to the first-party PostgreSQL adapter. */
   databaseAdapter?: BackupDatabaseAdapter;
   /** Explicit storage budget in decimal bytes. Omitted means no budget. */
@@ -139,12 +140,12 @@ export type NamespaceListing = {
 
 type Physical = { total: number; bySnapshot: Map<string, number> };
 
-const keyPrefix = (ctx: SnapshotContext) => `${ctx.namespace}/snapshots`;
+const keyPrefix = (ctx: SnapshotContext) => `${ctx.storage.namespace}/snapshots`;
 const artifactKey = (ctx: SnapshotContext, id: string) => `${keyPrefix(ctx)}/${id}/database.dump`;
 const manifestKey = (ctx: SnapshotContext, id: string) => `${keyPrefix(ctx)}/${id}/manifest.json`;
 const leaseCtx = (ctx: SnapshotContext) => ({
   storage: ctx.storage,
-  namespace: ctx.namespace,
+  namespace: ctx.storage.namespace,
   now: ctx.now,
 });
 const clockMs = (ctx: SnapshotContext) => (ctx.now ?? (() => new Date()))().getTime();
@@ -234,7 +235,7 @@ const parseSnapshotManifest = (ctx: SnapshotContext, id: string, text: string): 
   const manifest = parseManifest(text, ctx.manifestSigning);
   if (
     manifest.snapshotId !== id ||
-    manifest.namespace !== ctx.namespace ||
+    manifest.namespace !== ctx.storage.namespace ||
     manifest.artifact.key !== artifactKey(ctx, id)
   ) {
     throw new SnapshotError(
@@ -319,28 +320,48 @@ export const admitReservation =
   };
 
 /**
- * One physical listing plus one state read. `completed` requires a committed state entry. Unresolved
- * reservations count toward `totalBytes` until they are resolved.
+ * Reads a namespace listing against an already-read authoritative state. Each committed manifest is
+ * still downloaded, hash-checked and signature-checked; only independent reads run concurrently.
  */
-export const listSnapshots = async (ctx: SnapshotContext): Promise<NamespaceListing> => {
-  assertNamespace(ctx.namespace);
-  const { state } = await readState(ctx.storage, ctx.namespace);
+export const listSnapshotsFromState = async (
+  ctx: SnapshotContext,
+  state: NamespaceState,
+): Promise<NamespaceListing> => {
+  assertNamespace(ctx.storage.namespace);
   const physical = await physicalUsage(ctx);
   const reservedBytes = reservedCharge(state, physical);
 
+  const published = Object.entries(state.snapshots).filter((entry) =>
+    isPublishedSnapshot(entry[1]),
+  );
   const completed: SnapshotRecord[] = [];
-  for (const [id, entry] of Object.entries(state.snapshots)) {
-    if (!isPublishedSnapshot(entry)) continue;
-    completed.push({
-      manifest: await loadManifest(ctx, id, entry.manifestSha256),
-      storedBytes: physical.bySnapshot.get(id) ?? 0,
-      pinned: entry.pinned,
-      ...(entry.status === "restoring" && { restoreHold: entry.restoreHold }),
-      ...(entry.committedAt !== undefined && { committedAt: entry.committedAt }),
-    });
+  for (let offset = 0; offset < published.length; offset += MANIFEST_READ_CONCURRENCY) {
+    const batch = published.slice(offset, offset + MANIFEST_READ_CONCURRENCY);
+    const records = await Promise.all(
+      batch.map(async ([id, entry]) => {
+        if (!isPublishedSnapshot(entry)) return undefined;
+        return {
+          manifest: await loadManifest(ctx, id, entry.manifestSha256),
+          storedBytes: physical.bySnapshot.get(id) ?? 0,
+          pinned: entry.pinned,
+          ...(entry.status === "restoring" && { restoreHold: entry.restoreHold }),
+          ...(entry.committedAt !== undefined && { committedAt: entry.committedAt }),
+        } satisfies SnapshotRecord;
+      }),
+    );
+    completed.push(...records.filter((record): record is SnapshotRecord => record !== undefined));
   }
-  // Newest first: the reserve heuristic reads the most recent successful sizes.
-  completed.sort((a, b) => b.manifest.createdAt.localeCompare(a.manifest.createdAt));
+
+  // Match retention ordering so equal-time listings and explicit deletion agree.
+  completed.sort(
+    (a, b) =>
+      Date.parse(b.manifest.createdAt) - Date.parse(a.manifest.createdAt) ||
+      (a.manifest.snapshotId < b.manifest.snapshotId
+        ? -1
+        : a.manifest.snapshotId > b.manifest.snapshotId
+          ? 1
+          : 0),
+  );
 
   const incomplete = [...physical.bySnapshot]
     .filter(([id]) => !isPublishedSnapshot(state.snapshots[id]))
@@ -353,6 +374,16 @@ export const listSnapshots = async (ctx: SnapshotContext): Promise<NamespaceList
   };
 };
 
+/**
+ * One physical listing plus one state read. `completed` requires a committed state entry. Unresolved
+ * reservations count toward `totalBytes` until they are resolved.
+ */
+export const listSnapshots = async (ctx: SnapshotContext): Promise<NamespaceListing> => {
+  assertNamespace(ctx.storage.namespace);
+  const { state } = await readState(ctx.storage, ctx.storage.namespace);
+  return listSnapshotsFromState(ctx, state);
+};
+
 export const planPrune = async (
   ctx: SnapshotContext,
 ): Promise<{
@@ -360,7 +391,29 @@ export const planPrune = async (
   reasons: Map<string, readonly string[]>;
   listing: NamespaceListing;
 }> => {
-  const listing = await listSnapshots(ctx);
+  const retention = normalizeRetentionPolicy(ctx.retention);
+  const head = await readState(ctx.storage, ctx.storage.namespace);
+  if (head.etag !== undefined) {
+    if (head.state.protocolVersion !== 2) {
+      throw new LeaseError(
+        "migration-required",
+        `Namespace ${ctx.storage.namespace} uses the legacy coordination format. Adopt its retention policy before planning a prune.`,
+      );
+    }
+    if (!head.state.retentionPolicy || head.state.retentionRevision === undefined) {
+      throw new LeaseError(
+        "retention-policy-required",
+        `Namespace ${ctx.storage.namespace} has no adopted retention policy. Adopt it before planning a prune.`,
+      );
+    }
+    if (!samePolicy(head.state.retentionPolicy, retention)) {
+      throw new LeaseError(
+        "retention-policy-conflict",
+        `Retention policy conflict for ${ctx.storage.namespace}: stored revision ${head.state.retentionRevision} does not match this runner.`,
+      );
+    }
+  }
+  const listing = await listSnapshotsFromState(ctx, head.state);
   const decision = selectRetention(
     listing.completed.map((r) => ({
       id: r.manifest.snapshotId,
@@ -368,7 +421,7 @@ export const planPrune = async (
       status: "completed",
       pinned: r.pinned || r.restoreHold !== undefined,
     })),
-    ctx.retention ?? DEFAULT_RETENTION_POLICY,
+    retention,
   );
   const byId = new Map(listing.completed.map((r) => [r.manifest.snapshotId, r]));
   return {
@@ -406,7 +459,12 @@ const objectKeysOf = async (ctx: SnapshotContext, id: string): Promise<string[]>
  * Deletion refusals, checked on one authoritative state. A snapshot already being deleted is allowed, so a
  * later call finishes its removal. Only the pin refusal can be overridden.
  */
-const assertDeletable = (state: NamespaceState, id: string, allowPinned: boolean): void => {
+const assertDeletable = async (
+  ctx: SnapshotContext,
+  state: NamespaceState,
+  id: string,
+  allowPinned: boolean,
+): Promise<void> => {
   const entry = state.snapshots[id];
   if (entry?.status === "deleting") return;
   if (!isPublishedSnapshot(entry)) {
@@ -426,11 +484,22 @@ const assertDeletable = (state: NamespaceState, id: string, allowPinned: boolean
   if (entry.pinned && !allowPinned) {
     throw new SnapshotError("pinned", `Snapshot ${id} is pinned. Unpin it before deleting.`);
   }
-  // IDs start with their UTC creation stamp, so reverse string order is newest first, as in listings.
-  const newest = Object.keys(state.snapshots)
-    .filter((key) => isPublishedSnapshot(state.snapshots[key]))
-    .sort((a, b) => b.localeCompare(a))
-    .slice(0, PROTECTED_RECENT_SNAPSHOTS);
+  // Use manifest timestamps and the retention planner's deterministic tie-breaker. State timestamps
+  // are recorded after a backup reservation, and IDs encode only seconds followed by random bytes.
+  const candidates = [];
+  for (const [snapshotId, snapshot] of Object.entries(state.snapshots)) {
+    if (!isPublishedSnapshot(snapshot)) continue;
+    const manifest = await loadManifest(ctx, snapshotId, snapshot.manifestSha256);
+    candidates.push({
+      id: snapshotId,
+      createdAt: new Date(manifest.createdAt),
+      status: "completed",
+      pinned: false,
+    });
+  }
+  const newest = selectRetention(candidates, { daily: 0, weekly: 0, monthly: 0 })
+    .keep.filter((snapshot) => snapshot.reasons.includes("recent"))
+    .map((snapshot) => snapshot.id);
   if (newest.includes(id)) {
     throw new SnapshotError(
       "retention-floor",
@@ -454,7 +523,7 @@ const deleteSnapshotLocked = async (
   const logged = await lease.record({ type: "delete", snapshotId: id }, guard);
   if (
     !logged &&
-    (await readState(ctx.storage, ctx.namespace)).state.snapshots[id]?.status !== "deleting"
+    (await readState(ctx.storage, ctx.storage.namespace)).state.snapshots[id]?.status !== "deleting"
   ) {
     throw new SnapshotError("restore-in-progress", `Deletion of snapshot ${id} was refused.`);
   }
@@ -476,18 +545,49 @@ const resumeDeletes = async (
 };
 
 const pruneLocked = async (ctx: SnapshotContext, lease: Lease): Promise<string[]> => {
-  await resolveReservations(ctx, lease, (await readState(ctx.storage, ctx.namespace)).state);
+  const policy = normalizeRetentionPolicy(ctx.retention);
+  const policyRevision = await lease.assertRetentionPolicy(policy);
+  await resolveReservations(
+    ctx,
+    lease,
+    (await readState(ctx.storage, ctx.storage.namespace)).state,
+  );
   const plan = await planPrune(ctx);
-  await resumeDeletes(ctx, lease, (await readState(ctx.storage, ctx.namespace)).state);
+  await resumeDeletes(ctx, lease, (await readState(ctx.storage, ctx.storage.namespace)).state);
   for (const record of plan.delete) {
-    await deleteSnapshotLocked(ctx, lease, record.manifest.snapshotId);
+    await deleteSnapshotLocked(ctx, lease, record.manifest.snapshotId, async (state) => {
+      if (
+        state.retentionRevision !== policyRevision ||
+        !state.retentionPolicy ||
+        !samePolicy(state.retentionPolicy, policy)
+      ) {
+        throw new LeaseError(
+          "retention-policy-revision",
+          `Retention policy changed while pruning ${ctx.storage.namespace}; no further snapshots will be deleted.`,
+        );
+      }
+    });
   }
   return plan.delete.map((record) => record.manifest.snapshotId);
 };
 
+const samePolicy = (left: RetentionPolicy, right: RetentionPolicy): boolean => {
+  const a = normalizeRetentionPolicy(left);
+  const b = normalizeRetentionPolicy(right);
+  return a.daily === b.daily && a.weekly === b.weekly && a.monthly === b.monthly;
+};
+
 /** Applies retention under the namespace lease and returns the deleted IDs. */
-export const pruneSnapshots = (ctx: SnapshotContext): Promise<string[]> =>
-  withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) => pruneLocked(ctx, lease));
+export const pruneSnapshots = (ctx: SnapshotContext): Promise<string[]> => {
+  const normalized = { ...ctx, retention: normalizeRetentionPolicy(ctx.retention) };
+  return withLease(
+    leaseCtx(normalized),
+    ownerId(),
+    leaseTtl(normalized),
+    (lease) => pruneLocked(normalized, lease),
+    { retentionPolicy: normalized.retention },
+  );
+};
 
 /**
  * Fences the artifact key of an unresolved reservation whose artifact is absent. The conditional create
@@ -625,13 +725,17 @@ export const cleanupIncomplete = (ctx: SnapshotContext): Promise<string[]> =>
 
 /** Cleanup body. The caller holds the lease, so it also runs inside `createSnapshot` before each reservation. */
 const cleanupLocked = async (ctx: SnapshotContext, lease: Lease): Promise<string[]> => {
-  await resolveReservations(ctx, lease, (await readState(ctx.storage, ctx.namespace)).state);
+  await resolveReservations(
+    ctx,
+    lease,
+    (await readState(ctx.storage, ctx.storage.namespace)).state,
+  );
   // Uploads are listed before the state is read: a reservation is recorded before its upload starts.
   const uploadKeys: string[] = [];
   if (ctx.storage.listUploads) {
     for await (const key of ctx.storage.listUploads(`${keyPrefix(ctx)}/`)) uploadKeys.push(key);
   }
-  const { state } = await readState(ctx.storage, ctx.namespace);
+  const { state } = await readState(ctx.storage, ctx.storage.namespace);
   await resumeDeletes(ctx, lease, state);
   for (const key of uploadKeys) {
     const id = key.slice(keyPrefix(ctx).length + 1).split("/")[0] ?? "";
@@ -660,7 +764,7 @@ const cleanupLocked = async (ctx: SnapshotContext, lease: Lease): Promise<string
 export const planCleanup = async (
   ctx: SnapshotContext,
 ): Promise<{ abort: string[]; remove: string[] }> => {
-  const { state } = await readState(ctx.storage, ctx.namespace);
+  const { state } = await readState(ctx.storage, ctx.storage.namespace);
   const abort: string[] = [];
   for (const [id, entry] of Object.entries(state.snapshots)) {
     if (entry.status !== "reserved") continue;
@@ -668,8 +772,18 @@ export const planCleanup = async (
     if (landed === null || landed.size === 0) abort.push(id);
   }
   const now = clockMs(ctx);
-  const listing = await listSnapshots(ctx);
-  const remove = listing.incomplete
+  const listing = await listSnapshotsFromState(ctx, state);
+  const remove = confirmedOrphanIds(state, listing, now);
+  return { abort, remove };
+};
+
+/** Applies the cleanup grace rule to an already validated physical listing without re-reading manifests. */
+export const confirmedOrphanIds = (
+  state: NamespaceState,
+  listing: NamespaceListing,
+  now: number,
+): string[] =>
+  listing.incomplete
     .filter(
       ({ id, storedBytes }) =>
         storedBytes > 0 &&
@@ -677,8 +791,6 @@ export const planCleanup = async (
         now - idCreatedAt(id) >= INCOMPLETE_GRACE_MS,
     )
     .map(({ id }) => id);
-  return { abort, remove };
-};
 
 /**
  * After a successful commit, reduces retained history until the next backup's reserve fits. Only
@@ -689,7 +801,10 @@ export const reserveAfterCommit = async (
   ctx: SnapshotContext,
   lease: Lease,
 ): Promise<CapacityReport | undefined> => {
+  const retention = normalizeRetentionPolicy(ctx.retention);
+  ctx = { ...ctx, retention };
   if (ctx.maxBytes === undefined) return undefined;
+  const policyRevision = await lease.assertRetentionPolicy(retention);
   const plan = await planPrune(ctx);
   const reserveBytes = reserveBytesFor(plan.listing.completed.map((r) => r.manifest.artifact.size));
   const candidates: ReductionCandidate[] = [];
@@ -715,7 +830,18 @@ export const reserveAfterCommit = async (
     candidates,
   });
   for (const id of reduction.delete) {
-    await deleteSnapshotLocked(ctx, lease, id);
+    await deleteSnapshotLocked(ctx, lease, id, async (state) => {
+      if (
+        state.retentionRevision !== policyRevision ||
+        !state.retentionPolicy ||
+        !samePolicy(state.retentionPolicy, retention)
+      ) {
+        throw new LeaseError(
+          "retention-policy-revision",
+          `Retention policy changed while reducing capacity for ${ctx.storage.namespace}; no further snapshots will be deleted.`,
+        );
+      }
+    });
   }
   return {
     budgetBytes: ctx.maxBytes,
@@ -741,6 +867,7 @@ export const reserveSnapshot = async (
   lease: Lease,
   draft: SnapshotDraft,
 ): Promise<void> => {
+  ctx = { ...ctx, retention: normalizeRetentionPolicy(ctx.retention) };
   const { size } = await stat(draft.artifactFile);
   const change: Extract<StateChange, { type: "reserve" }> = {
     type: "reserve",
@@ -843,99 +970,109 @@ const warnAfterCommit = (ctx: SnapshotContext, step: string, error: unknown): vo
 export const createSnapshot = (
   ctx: SnapshotContext,
   source: DatabaseSource,
-): Promise<BackupManifest> =>
-  withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) =>
-    withWorkDir(async (dir) => {
-      const now = new Date(clockMs(ctx));
-      const id = newSnapshotId(now);
-      const recipients = ctx.encryption && parseRecipients(ctx.encryption.recipients);
-      const serializeManifest = manifestSerializer(ctx.manifestSigning);
-      const dumpFile = join(dir, "database.dump");
-      const database = databaseAdapterOf(ctx);
-      const dump = await database.dump(source, dumpFile);
-      if (
-        !isDatabaseEngine(database.engine) ||
-        dump.engine !== database.engine ||
-        !isDatabaseConsistency(dump.consistency) ||
-        typeof dump.format !== "string" ||
-        dump.format.length === 0 ||
-        dump.format.length > 128 ||
-        typeof dump.serverVersion !== "string" ||
-        dump.serverVersion.length === 0 ||
-        typeof dump.toolVersion !== "string" ||
-        dump.toolVersion.length === 0
-      ) {
-        throw new SnapshotError(
-          "database-adapter-error",
-          "The configured database adapter returned invalid dump metadata.",
-        );
-      }
-      await lease.assertHeld();
-      await database.verifyArchive(dumpFile);
-      await lease.assertHeld();
-      let artifactFile = dumpFile;
-      let encryption: ManifestEncryption | undefined;
-      if (recipients) {
-        // The plaintext dump is removed as soon as it is encrypted, before any upload.
-        await chmod(dumpFile, 0o600);
-        artifactFile = join(dir, "database.dump.age");
-        await encryptFile(dumpFile, artifactFile, recipients);
-        await rm(dumpFile, { force: true });
-        encryption = {
-          format: "age-v1",
-          recipientCount: recipients.length,
-          recipientFingerprints: recipients.map(recipientFingerprint),
+): Promise<BackupManifest> => {
+  const retention = normalizeRetentionPolicy(ctx.retention);
+  ctx = { ...ctx, retention };
+  return withLease(
+    leaseCtx(ctx),
+    ownerId(),
+    leaseTtl(ctx),
+    async (lease) => {
+      await lease.assertRetentionPolicy(retention);
+      return withWorkDir(async (dir) => {
+        const now = new Date(clockMs(ctx));
+        const id = newSnapshotId(now);
+        const recipients = ctx.encryption && parseRecipients(ctx.encryption.recipients);
+        const serializeManifest = manifestSerializer(ctx.manifestSigning);
+        const dumpFile = join(dir, "database.dump");
+        const database = databaseAdapterOf(ctx);
+        const dump = await database.dump(source, dumpFile);
+        if (
+          !isDatabaseEngine(database.engine) ||
+          dump.engine !== database.engine ||
+          !isDatabaseConsistency(dump.consistency) ||
+          typeof dump.format !== "string" ||
+          dump.format.length === 0 ||
+          dump.format.length > 128 ||
+          typeof dump.serverVersion !== "string" ||
+          dump.serverVersion.length === 0 ||
+          typeof dump.toolVersion !== "string" ||
+          dump.toolVersion.length === 0
+        ) {
+          throw new SnapshotError(
+            "database-adapter-error",
+            "The configured database adapter returned invalid dump metadata.",
+          );
+        }
+        await lease.assertHeld();
+        await database.verifyArchive(dumpFile);
+        await lease.assertHeld();
+        let artifactFile = dumpFile;
+        let encryption: ManifestEncryption | undefined;
+        if (recipients) {
+          // The plaintext dump is removed as soon as it is encrypted, before any upload.
+          await chmod(dumpFile, 0o600);
+          artifactFile = join(dir, "database.dump.age");
+          await encryptFile(dumpFile, artifactFile, recipients);
+          await rm(dumpFile, { force: true });
+          encryption = {
+            format: "age-v1",
+            recipientCount: recipients.length,
+            recipientFingerprints: recipients.map(recipientFingerprint),
+          };
+        }
+        // Size and hash describe the stored object: the ciphertext when encrypted.
+        const { size } = await stat(artifactFile);
+        const sha256 = await sha256File(artifactFile);
+        const manifest: BackupManifest = {
+          formatVersion: 1,
+          snapshotId: id,
+          namespace: ctx.storage.namespace,
+          createdAt: now.toISOString(),
+          engine: dump.engine,
+          serverVersion: dump.serverVersion,
+          toolVersion: dump.toolVersion,
+          format: dump.format,
+          consistency: dump.consistency,
+          artifact: { key: artifactKey(ctx, id), size, sha256 },
+          ...(encryption && { encryption }),
         };
-      }
-      // Size and hash describe the stored object: the ciphertext when encrypted.
-      const { size } = await stat(artifactFile);
-      const sha256 = await sha256File(artifactFile);
-      const manifest: BackupManifest = {
-        formatVersion: 1,
-        snapshotId: id,
-        namespace: ctx.namespace,
-        createdAt: now.toISOString(),
-        engine: dump.engine,
-        serverVersion: dump.serverVersion,
-        toolVersion: dump.toolVersion,
-        format: dump.format,
-        consistency: dump.consistency,
-        artifact: { key: artifactKey(ctx, id), size, sha256 },
-        ...(encryption && { encryption }),
-      };
-      // Orphans from crashed runs count against the budget, so reclaim them under the lease before this reservation.
-      await cleanupLocked(ctx, lease);
-      const draft: SnapshotDraft = {
-        id,
-        artifactFile,
-        manifestText: serializeManifest(manifest),
-        reservedUntil: clockMs(ctx) + uploadDeadline(ctx),
-      };
-      await reserveSnapshot(ctx, lease, draft);
-      await uploadArtifact(ctx, lease, draft);
-      await uploadManifest(ctx, lease, draft);
-      await commitSnapshot(lease, draft);
-      await pruneLocked(ctx, lease).catch((error: unknown) =>
-        warnAfterCommit(ctx, "retention", error),
-      );
-      await reserveAfterCommit(ctx, lease).catch((error: unknown) =>
-        warnAfterCommit(ctx, "capacity reduction", error),
-      );
-      return manifest;
-    }),
+        // Orphans from crashed runs count against the budget, so reclaim them under the lease before this reservation.
+        await cleanupLocked(ctx, lease);
+        const draft: SnapshotDraft = {
+          id,
+          artifactFile,
+          manifestText: serializeManifest(manifest),
+          reservedUntil: clockMs(ctx) + uploadDeadline(ctx),
+        };
+        await reserveSnapshot(ctx, lease, draft);
+        await uploadArtifact(ctx, lease, draft);
+        await uploadManifest(ctx, lease, draft);
+        await commitSnapshot(lease, draft);
+        await pruneLocked(ctx, lease).catch((error: unknown) =>
+          warnAfterCommit(ctx, "retention", error),
+        );
+        await reserveAfterCommit(ctx, lease).catch((error: unknown) =>
+          warnAfterCommit(ctx, "capacity reduction", error),
+        );
+        return manifest;
+      });
+    },
+    { retentionPolicy: retention },
   );
+};
 
 const loadCommitted = async (
   ctx: SnapshotContext,
   id: string,
 ): Promise<{ manifest: BackupManifest }> => {
   assertSnapshotId(id);
-  const { state } = await readState(ctx.storage, ctx.namespace);
+  const { state } = await readState(ctx.storage, ctx.storage.namespace);
   const entry = state.snapshots[id];
   if (!isPublishedSnapshot(entry)) {
     throw new SnapshotError(
       "not-found",
-      `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
+      `No committed snapshot ${id} in namespace ${ctx.storage.namespace}.`,
     );
   }
   return { manifest: await loadManifest(ctx, id, entry.manifestSha256) };
@@ -1048,7 +1185,7 @@ const withVerifiedRestoreArtifact = async <T>(
       if (!isPublishedSnapshot(snapshot)) {
         throw new SnapshotError(
           "not-found",
-          `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
+          `No committed snapshot ${id} in namespace ${ctx.storage.namespace}.`,
         );
       }
       if (snapshot.restoreHold !== undefined) {
@@ -1175,7 +1312,7 @@ export const deleteSnapshot = (
 ): Promise<void> =>
   withLease(leaseCtx(ctx), ownerId(), leaseTtl(ctx), (lease) =>
     deleteSnapshotLocked(ctx, lease, id, async (state) =>
-      assertDeletable(state, id, options.allowPinned === true),
+      assertDeletable(ctx, state, id, options.allowPinned === true),
     ),
   );
 
@@ -1186,8 +1323,8 @@ export const checkDeletion = async (
   options: DeleteOptions = {},
 ): Promise<void> => {
   assertSnapshotId(id);
-  const { state } = await readState(ctx.storage, ctx.namespace);
-  assertDeletable(state, id, options.allowPinned === true);
+  const { state } = await readState(ctx.storage, ctx.storage.namespace);
+  await assertDeletable(ctx, state, id, options.allowPinned === true);
 };
 
 const setPin = async (ctx: SnapshotContext, id: string, pinned: boolean): Promise<void> => {
@@ -1197,7 +1334,7 @@ const setPin = async (ctx: SnapshotContext, id: string, pinned: boolean): Promis
       if (!isPublishedSnapshot(state.snapshots[id])) {
         throw new SnapshotError(
           "not-found",
-          `No committed snapshot ${id} in namespace ${ctx.namespace}.`,
+          `No committed snapshot ${id} in namespace ${ctx.storage.namespace}.`,
         );
       }
     }),

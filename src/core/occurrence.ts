@@ -53,7 +53,6 @@ const claimedAtMs = async (storage: BackupStorageAdapter, key: string) => {
 /** Runs an occurrence once across independent processes using the namespace's conditional storage writes. */
 export const runBackupOccurrence = async (args: {
   storage: BackupStorageAdapter;
-  namespace: string;
   occurrenceKey: string;
   run: (onWarning: (message: string) => void) => Promise<BackupManifest>;
 }): Promise<BackupOccurrenceResult> => {
@@ -62,10 +61,10 @@ export const runBackupOccurrence = async (args: {
   }
   if (args.storage.coordinationSafe !== true) {
     throw new Error(
-      `payload-backups: storage "${args.storage.name}" does not guarantee coordination safety, so backups are refused. See docs/coordination.md.`,
+      `payload-backups: storage "${args.storage.name}" does not guarantee coordination safety, so backups are refused. See the recovery guide at https://github.com/klnap/payload-backups/blob/main/docs/recovery.md.`,
     );
   }
-  const keys = occurrenceKeys(args.namespace, args.occurrenceKey);
+  const keys = occurrenceKeys(args.storage.namespace, args.occurrenceKey);
   if (await args.storage.stat(keys.done)) {
     return { status: "skipped", reason: "occurrence-already-handled" };
   }
@@ -88,7 +87,16 @@ export const runBackupOccurrence = async (args: {
   try {
     manifest = await args.run((message) => warnings.push(message));
   } catch (error) {
-    if (error instanceof LeaseError && error.code === "busy") {
+    if (
+      error instanceof LeaseError &&
+      [
+        "busy",
+        "migration-required",
+        "retention-policy-required",
+        "retention-policy-conflict",
+        "retention-policy-revision",
+      ].includes(error.code)
+    ) {
       await args.storage.delete(keys.claim).catch(() => undefined);
       throw error;
     }

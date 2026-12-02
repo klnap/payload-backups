@@ -43,6 +43,7 @@ describe("R2 conditional replacement of coordination state", () => {
           return respond(command as Command);
         },
       },
+      namespace: "test/migrated",
     });
     return { storage, sent };
   };

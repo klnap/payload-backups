@@ -18,6 +18,11 @@ export {
   BackupExecutorError,
 } from "./core/executor.js";
 export {
+  defineBackupConfiguration,
+  runBackupWithProviders,
+  type BackupConfiguration,
+} from "./core/configuration.js";
+export {
   type BackupTriggerProvider,
   defineBackupTriggerProvider,
 } from "./core/scheduler.js";

@@ -44,7 +44,7 @@ const payload = {
   },
 } as unknown as Payload;
 
-const storage = createFilesystemStorage(root);
+const storage = createFilesystemStorage(root, namespace);
 const at = Number(atArg);
 const count = Number(countArg);
 for (let i = 0; i < count; i++) {

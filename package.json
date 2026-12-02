@@ -21,12 +21,17 @@
   },
   "types": "./dist/index.d.ts",
   "bin": {
-    "payload-backups": "./dist/cli/index.js"
+    "payload-backups": "dist/cli/index.js"
   },
   "files": [
     "dist",
     "README.md",
     "CHANGELOG.md",
+    "MIGRATING.md",
+    "SECURITY.md",
+    "docs/deployment.md",
+    "docs/recovery.md",
+    "docs/performance.md",
     "LICENSE"
   ],
   "engines": {
@@ -110,5 +115,12 @@
     "miniflare": {
       "ws": "8.23.0"
     }
-  }
+  },
+  "main": "dist/index.js",
+  "directories": {
+    "doc": "docs",
+    "example": "example",
+    "test": "tests"
+  },
+  "author": ""
 }

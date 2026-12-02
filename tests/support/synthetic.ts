@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { BackupManifest } from "../../src/core/manifest.js";
 import { sha256File, sha256Text } from "../../src/core/manifest.js";
 import { withLease } from "../../src/core/coordination.js";
+import type { RetentionPolicy } from "../../src/core/retention.js";
 import type { BackupStorageAdapter } from "../../src/core/storage.js";
 
 /**
@@ -13,7 +14,14 @@ import type { BackupStorageAdapter } from "../../src/core/storage.js";
 export const writeSyntheticSnapshot = async (
   storage: BackupStorageAdapter,
   workDir: string,
-  input: { namespace: string; id: string; createdAt: string; bytes: number; pinned?: boolean },
+  input: {
+    namespace: string;
+    id: string;
+    createdAt: string;
+    bytes: number;
+    pinned?: boolean;
+    retentionPolicy?: RetentionPolicy;
+  },
 ): Promise<void> => {
   const { namespace, id, createdAt, bytes } = input;
   const base = `${namespace}/snapshots/${id}`;
@@ -34,21 +42,27 @@ export const writeSyntheticSnapshot = async (
   const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
   const manifestFile = join(workDir, `${id}.manifest.json`);
   await writeFile(manifestFile, manifestText);
-  await withLease({ storage, namespace }, "synthetic-seeder", 60_000, async (lease) => {
-    // Publication requires this holder's reservation, as in the production lifecycle.
-    await lease.record({ type: "reserve", snapshotId: id, bytes, reservedUntil: 0 });
-    await storage.put(`${base}/database.dump`, artifactFile, { overwrite: false });
-    await storage.put(`${base}/manifest.json`, manifestFile, { overwrite: false });
-    await lease.record({
-      type: "commit",
-      snapshotId: id,
-      manifestSha256: sha256Text(manifestText),
-      bytes,
-    });
-    if (input.pinned) {
-      await lease.record({ type: "pin", snapshotId: id, pinned: true });
-    }
-  });
+  await withLease(
+    { storage, namespace },
+    "synthetic-seeder",
+    60_000,
+    async (lease) => {
+      // Publication requires this holder's reservation, as in the production lifecycle.
+      await lease.record({ type: "reserve", snapshotId: id, bytes, reservedUntil: 0 });
+      await storage.put(`${base}/database.dump`, artifactFile, { overwrite: false });
+      await storage.put(`${base}/manifest.json`, manifestFile, { overwrite: false });
+      await lease.record({
+        type: "commit",
+        snapshotId: id,
+        manifestSha256: sha256Text(manifestText),
+        bytes,
+      });
+      if (input.pinned) {
+        await lease.record({ type: "pin", snapshotId: id, pinned: true });
+      }
+    },
+    { ...(input.retentionPolicy && { retentionPolicy: input.retentionPolicy }) },
+  );
 };
 
 /** Deterministic snapshot ID for a UTC instant. Format matches the production ID grammar. */

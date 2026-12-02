@@ -143,6 +143,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       accessKeyId: "k",
       secretAccessKey: "s",
       client: fake.client,
+      namespace: "test/migrated",
     });
     const error = await adapter.put(KEY, small, { overwrite: false }).catch((e: unknown) => e);
     expect((error as BackupStorageError).code).toBe("exists");
@@ -160,6 +161,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       accessKeyId: "k",
       secretAccessKey: "s",
       client: fake.client,
+      namespace: "test/migrated",
     });
     const error = await adapter.put(KEY, small, { overwrite: false }).catch((e: unknown) => e);
     expect((error as { code: string }).code).toBe("locked");
@@ -178,6 +180,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       accessKeyId: "k",
       secretAccessKey: "s",
       client: fake.client,
+      namespace: "test/migrated",
     });
     const info = await adapter.put(KEY, small, { overwrite: false });
     expect(info).toEqual({ key: KEY, size: 12 });
@@ -204,6 +207,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       accessKeyId: "k",
       secretAccessKey: "s",
       client: fake.client,
+      namespace: "test/migrated",
     });
     const error = await adapter.put(KEY, small, { overwrite: false }).catch((e: unknown) => e);
     expect((error as { code: string }).code).toBe("ambiguous");
@@ -222,6 +226,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       accessKeyId: "k",
       secretAccessKey: "s",
       client: fake.client,
+      namespace: "test/migrated",
     });
     const info = await adapter.put(KEY, small, { overwrite: false });
     expect(info.size).toBe(12);
@@ -239,6 +244,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       accessKeyId: "k",
       secretAccessKey: "s",
       client: fake.client,
+      namespace: "test/migrated",
     });
     const info = await adapter.put(KEY, small, { overwrite: false });
     expect(info).toEqual({ key: KEY, size: 12 });
@@ -258,6 +264,7 @@ describe("R2 adapter failure injection (fake SDK, error mapping and reconciliati
       accessKeyId: "k",
       secretAccessKey: "s",
       client: client as Parameters<typeof createR2BackupStorageForTesting>[0]["client"],
+      namespace: "test/migrated",
     });
 
   test("an object above a single PutObject uses multipart: 128 MiB parts, then one conditional completion, no PutObject", async () => {

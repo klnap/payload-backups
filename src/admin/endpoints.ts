@@ -186,7 +186,7 @@ export const backupEndpoints = (): Endpoint[] => [
       const options = optionsOf(req.payload);
       const result = await sendTestEmail(req.payload, {
         req,
-        namespace: options.namespace,
+        namespace: options.storage.namespace,
         manage: options.access.manage ?? (() => false),
       });
       return json(result);

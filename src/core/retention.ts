@@ -47,11 +47,39 @@ const REASON_ORDER: ReadonlyArray<RetentionReason> = [
   "monthly",
 ];
 
-const assertCount = (name: keyof RetentionPolicy, value: number): number => {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new RangeError(`retention.${name} must be a non-negative integer, received ${value}.`);
+/** Resolves partial configuration once and rejects misspelled or unsafe retention options. */
+export const normalizeRetentionPolicy = (input?: unknown): Required<RetentionPolicy> => {
+  if (input === undefined) return { ...DEFAULT_RETENTION_POLICY };
+  if (
+    input === null ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(input))
+  ) {
+    throw new TypeError(
+      "retention must be an object with optional daily, weekly, and monthly counts.",
+    );
   }
-  return value;
+
+  const allowed = new Set(["daily", "weekly", "monthly"]);
+  for (const key of Reflect.ownKeys(input)) {
+    if (typeof key !== "string" || !allowed.has(key)) {
+      throw new TypeError(`Unknown retention option "${String(key)}".`);
+    }
+  }
+
+  const source = input as Record<string, unknown>;
+  const resolved = {
+    daily: source.daily === undefined ? DEFAULT_RETENTION_POLICY.daily : source.daily,
+    weekly: source.weekly === undefined ? DEFAULT_RETENTION_POLICY.weekly : source.weekly,
+    monthly: source.monthly === undefined ? DEFAULT_RETENTION_POLICY.monthly : source.monthly,
+  };
+  for (const [name, value] of Object.entries(resolved)) {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(`retention.${name} must be a finite non-negative safe integer.`);
+    }
+  }
+  return resolved as Required<RetentionPolicy>;
 };
 
 const pad = (value: number): string => String(value).padStart(2, "0");
@@ -84,11 +112,7 @@ export const selectRetention = (
   candidates: ReadonlyArray<RetentionCandidate>,
   policy: RetentionPolicy = DEFAULT_RETENTION_POLICY,
 ): RetentionDecision => {
-  const limits = {
-    daily: assertCount("daily", policy.daily ?? DEFAULT_RETENTION_POLICY.daily),
-    weekly: assertCount("weekly", policy.weekly ?? DEFAULT_RETENTION_POLICY.weekly),
-    monthly: assertCount("monthly", policy.monthly ?? DEFAULT_RETENTION_POLICY.monthly),
-  };
+  const limits = normalizeRetentionPolicy(policy);
 
   const seen = new Set<string>();
   const snapshots: RetentionCandidate[] = [];

@@ -84,8 +84,8 @@ suite("encrypted snapshots against a real PostgreSQL database", () => {
   const snapshotWith = (recipients?: string[]) => {
     clock += DAY;
     const context: SnapshotContext = {
-      storage: createFilesystemStorage(root),
-      namespace: NAMESPACE,
+      storage: createFilesystemStorage(root, NAMESPACE),
+
       now: () => new Date(clock),
       ...(recipients && { encryption: { recipients } }),
     };
@@ -121,7 +121,7 @@ suite("encrypted snapshots against a real PostgreSQL database", () => {
       source,
       "create table items(id int primary key, label text); insert into items values (1,'alpha'),(2,'beta')",
     );
-    ctx = { storage: createFilesystemStorage(root), namespace: NAMESPACE };
+    ctx = { storage: createFilesystemStorage(root, NAMESPACE) };
   });
 
   afterAll(async () => {

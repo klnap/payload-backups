@@ -24,7 +24,7 @@ import {
 /**
  * Runs notification calls one at a time per namespace inside this process. Cross-process dedup does not
  * depend on it: incident records are created with a no-overwrite put, so only one process can record
- * each transition. See docs/notifications.md.
+ * each transition. The user-facing notification behavior is summarized in the deployment guide.
  */
 const chains = new Map<string, Promise<unknown>>();
 const serialize = <T>(key: string, work: () => Promise<T>): Promise<T> => {

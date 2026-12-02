@@ -26,10 +26,9 @@ describe("occurrence runs fail visibly and unsafe storage is refused before any 
     ({ db: { poolOptions: { connectionString: "postgres://u:p@127.0.0.1:1/none" } } }) as never;
 
   test("a failed run is not reported as success by a re-run of the same occurrence", async () => {
-    const storage = createFilesystemStorage(join(dir, "failed-run"));
+    const storage = createFilesystemStorage(join(dir, "failed-run"), "safety/prod");
     const options = {
       storage,
-      namespace: "safety/prod",
       database: undefined,
       occurrenceKey: "manual:failed-then-rerun",
     } as never;
@@ -48,6 +47,7 @@ describe("occurrence runs fail visibly and unsafe storage is refused before any 
       bucket: "safety-test",
       accessKeyId: "AKIAEXAMPLEEXAMPLE00",
       secretAccessKey: "example-secret-not-used",
+      namespace: "safety/r2",
     });
     const writes: string[] = [];
     const spied: BackupStorageAdapter = {
@@ -61,7 +61,6 @@ describe("occurrence runs fail visibly and unsafe storage is refused before any 
     await expect(
       runBackup(unreachable(), {
         storage: spied,
-        namespace: "safety/r2",
         database: undefined,
         occurrenceKey: "manual:r2-refused",
       } as never),
@@ -75,7 +74,7 @@ describe("a busy namespace does not poison the occurrence", () => {
     const { acquireLease, releaseLease } = await import("../src/core/coordination.js");
     const dir = await mkdtemp(join(tmpdir(), "pb-busy-"));
     try {
-      const storage = createFilesystemStorage(join(dir, "busy"));
+      const storage = createFilesystemStorage(join(dir, "busy"), "busy/prod");
       const namespace = "busy/prod";
       const holder = await acquireLease({ storage, namespace }, "manual-prune", 60_000);
       const payload = {
@@ -83,7 +82,6 @@ describe("a busy namespace does not poison the occurrence", () => {
       } as never;
       const options = {
         storage,
-        namespace,
         database: undefined,
         occurrenceKey: "schedule:2026-12-01T02:00:00.000Z",
       } as never;

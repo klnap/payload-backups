@@ -37,7 +37,7 @@ describe("payload-backups delete", () => {
     settle(run(process.execPath, [CLI, ...args, ...flags()]));
 
   const listed = async (): Promise<string[]> =>
-    (await listSnapshots({ storage, namespace: NAMESPACE })).completed.map(
+    (await listSnapshots({ storage: { ...storage, namespace: NAMESPACE } })).completed.map(
       (r) => r.manifest.snapshotId,
     );
 
@@ -59,7 +59,7 @@ describe("payload-backups delete", () => {
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-cli-delete-"));
     storageDir = join(dir, "storage");
-    storage = createFilesystemStorage(storageDir);
+    storage = createFilesystemStorage(storageDir, NAMESPACE);
     for (const day of [20, 21, 22, 23, 24, 25]) {
       await writeSyntheticSnapshot(storage, dir, {
         namespace: NAMESPACE,
@@ -96,7 +96,7 @@ describe("payload-backups delete", () => {
   });
 
   test("a pinned snapshot is refused with exit 2, even with --yes", async () => {
-    await pinSnapshot({ storage, namespace: NAMESPACE }, idOf(21));
+    await pinSnapshot({ storage: { ...storage, namespace: NAMESPACE } }, idOf(21));
     const result = await cli(["delete", idOf(21), "--yes"]);
     expect(result.code).toBe(2);
     expect(result.stderr).toContain("pinned");

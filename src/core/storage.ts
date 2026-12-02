@@ -10,10 +10,10 @@
  *   object must never appear, even if the transfer finishes later. An adapter that cannot guarantee
  *   this (for example, a multipart completion that the service keeps processing after the client
  *   disconnects) must document it. Its late publication is then bounded by the protocol's fence: a
- *   reservation's artifact key is fenced before the reservation is resolved as absent (docs/coordination.md).
+ *   reservation's artifact key is fenced before the reservation is resolved as absent (internal/engineering/coordination.md).
  * - An outcome that the client did not receive (timeout, lost response) is ambiguous. The caller
  *   must not conclude that the write failed from a missing object. Publication is decided only by
- *   the authoritative coordination object, read back after the ambiguous write (see docs/coordination.md).
+ *   the authoritative coordination object, read back after the ambiguous write (see internal/engineering/coordination.md).
  * - A create (`overwrite: false`) whose request was abandoned must not become visible later. Otherwise
  *   a read-back that concluded "not applied" could be contradicted after the fact. Adapters that cannot
  *   guarantee this must say so in their documentation and must not be used for coordination state.
@@ -32,6 +32,8 @@ export type PutOptions =
 
 export type BackupStorageAdapter = {
   readonly name: string;
+  /** Stable namespace prefix used by the shared backup engine for all keys and coordination state. */
+  readonly namespace: string;
   /**
    * True only when the adapter's conditional writes are atomic against committed state, `get` returns an
    * ETag that changes on every write, and a request the caller abandoned is either rejected or resolved
@@ -101,7 +103,7 @@ export const assertSafeKey = (key: string): void => {
 const NAMESPACE_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}(\/[a-z0-9][a-z0-9-]{0,62})*$/;
 
 export const assertNamespace = (namespace: string): void => {
-  if (!NAMESPACE_PATTERN.test(namespace)) {
+  if (typeof namespace !== "string" || !NAMESPACE_PATTERN.test(namespace)) {
     throw new BackupStorageError(
       "invalid-namespace",
       `Invalid namespace "${namespace}": use lowercase letters, digits and hyphens, separated by "/".`,

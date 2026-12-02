@@ -25,7 +25,10 @@ const temp = (directory: string) => join(directory, `.tmp-${randomBytes(8).toStr
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 /** Local-only adapter. Atomic create and compare-and-swap writes keep namespace coordination safe. */
-export const localBackupStorage = (configuredRoot: string): BackupStorageAdapter => {
+export const localBackupStorage = (
+  configuredRoot: string,
+  namespace: string,
+): BackupStorageAdapter => {
   const root = resolve(configuredRoot);
   const validate = (key: string) => {
     const parts = key.split("/");
@@ -64,7 +67,9 @@ export const localBackupStorage = (configuredRoot: string): BackupStorageAdapter
         );
       current = next;
     }
-    const result = join(current, parts.at(-1)!);
+    const leaf = parts.at(-1);
+    if (!leaf) throw new BackupStorageError("invalid-key", "Invalid local backup storage key.");
+    const result = join(current, leaf);
     const info = await lstat(result).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return undefined;
       throw error;
@@ -99,6 +104,7 @@ export const localBackupStorage = (configuredRoot: string): BackupStorageAdapter
 
   return {
     name: "playground-filesystem",
+    namespace,
     coordinationSafe: true,
     async put(key, source, options) {
       const target = await resolveKey(key, true);

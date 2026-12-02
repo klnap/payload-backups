@@ -57,7 +57,7 @@ describe("Admin snapshot history pages through the committed listing", () => {
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-admin-pages-"));
-    storage = createFilesystemStorage(join(dir, "storage"));
+    storage = createFilesystemStorage(join(dir, "storage"), NS);
     for (const hour of hours) {
       await writeSyntheticSnapshot(storage, dir, {
         namespace: NS,

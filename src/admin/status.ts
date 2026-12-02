@@ -1,14 +1,8 @@
 import type { Payload, PayloadRequest } from "payload";
 import { namespaceLeaseHeld } from "../core/coordination.js";
 import type { BackupExecutionRequest, BackupExecutionResult } from "../core/executor.js";
-import { DEFAULT_RETENTION_POLICY } from "../core/retention.js";
-import {
-  checkDeletion,
-  planPrune,
-  type SnapshotContext,
-  SnapshotError,
-  type SnapshotRecord,
-} from "../core/snapshots.js";
+import { planPrune, type SnapshotRecord } from "../core/snapshots.js";
+import { PROTECTED_RECENT_SNAPSHOTS } from "../core/retention.js";
 import { SNAPSHOT_MAX_AGE_MS } from "../core/health.js";
 import { reportIncident, resolveIncident } from "../notifications/send.js";
 import {
@@ -75,7 +69,7 @@ export const backupStatus = async (req: PayloadRequest) => {
   await assertAllowed(req, options.access.download);
   const ctx = {
     storage: options.storage,
-    namespace: options.namespace,
+    retention: options.retention,
     manifestSigning: options.manifestSigning,
   };
   const now = Date.now();
@@ -122,7 +116,10 @@ export const backupStatus = async (req: PayloadRequest) => {
   }
   const adapter = payloadBackupScheduler();
   const scheduler = await adapter.health();
-  const leaseHeld = await namespaceLeaseHeld(ctx).catch(() => undefined);
+  const leaseHeld = await namespaceLeaseHeld({
+    storage: options.storage,
+    namespace: options.storage.namespace,
+  }).catch(() => undefined);
 
   const overdue =
     options.schedule !== undefined &&
@@ -144,7 +141,7 @@ export const backupStatus = async (req: PayloadRequest) => {
       await reportIncident(
         req.payload,
         options.storage,
-        options.namespace,
+        options.storage.namespace,
         "overdue-backup",
         "The newest committed snapshot is older than the scheduled interval allows.",
       );
@@ -152,7 +149,7 @@ export const backupStatus = async (req: PayloadRequest) => {
       await resolveIncident(
         req.payload,
         options.storage,
-        options.namespace,
+        options.storage.namespace,
         "overdue-backup",
         "A recent snapshot is committed.",
       );
@@ -162,7 +159,7 @@ export const backupStatus = async (req: PayloadRequest) => {
     await reportIncident(
       req.payload,
       options.storage,
-      options.namespace,
+      options.storage.namespace,
       "scheduler-degraded",
       `The backup scheduler reports ${scheduler.status}.`,
     );
@@ -170,7 +167,7 @@ export const backupStatus = async (req: PayloadRequest) => {
     await resolveIncident(
       req.payload,
       options.storage,
-      options.namespace,
+      options.storage.namespace,
       "scheduler-degraded",
       "The backup scheduler is healthy.",
     );
@@ -198,7 +195,7 @@ export const backupStatus = async (req: PayloadRequest) => {
       incompleteObjects: listing?.listing.incomplete.length ?? null,
     },
     retention: {
-      policy: DEFAULT_RETENTION_POLICY,
+      policy: options.retention,
       retainedSnapshots: listing ? completed.length - listing.delete.length : null,
     },
     scheduler: {
@@ -252,21 +249,22 @@ export const decodeCursor = (value: string): SnapshotCursor | null => {
 
 /** Newest first by creation time, then by ID, so the order is total and repeatable. */
 const newestFirst = (a: SnapshotRecord, b: SnapshotRecord): number => {
-  if (a.manifest.createdAt !== b.manifest.createdAt) {
-    return a.manifest.createdAt < b.manifest.createdAt ? 1 : -1;
-  }
-  return a.manifest.snapshotId < b.manifest.snapshotId ? 1 : -1;
+  return (
+    Date.parse(b.manifest.createdAt) - Date.parse(a.manifest.createdAt) ||
+    (a.manifest.snapshotId < b.manifest.snapshotId
+      ? -1
+      : a.manifest.snapshotId > b.manifest.snapshotId
+        ? 1
+        : 0)
+  );
 };
 
-/** The deletion refusal the core would give now, or null when delete is allowed. */
-const refusalOf = (ctx: SnapshotContext, id: string): Promise<string | null> =>
-  checkDeletion(ctx, id).then(
-    () => null,
-    (error: unknown) => {
-      if (error instanceof SnapshotError) return error.code;
-      throw error;
-    },
-  );
+/** Derives page refusals from the validated listing instead of rereading every manifest per row. */
+const refusalOf = (record: SnapshotRecord, protectedRecent: ReadonlySet<string>): string | null => {
+  if (record.restoreHold !== undefined) return "restore-in-progress";
+  if (record.pinned) return "pinned";
+  return protectedRecent.has(record.manifest.snapshotId) ? "retention-floor" : null;
+};
 
 /**
  * One page of committed snapshots, newest first, with retention classification. The cursor is the
@@ -283,12 +281,15 @@ export const snapshotPage = async (
   const canManage = await allowed(req, options.access.manage);
   const ctx = {
     storage: options.storage,
-    namespace: options.namespace,
+    retention: options.retention,
     manifestSigning: options.manifestSigning,
   };
   const plan = await planPrune(ctx);
   const removal = new Set(plan.delete.map((record) => record.manifest.snapshotId));
   const ordered = [...plan.listing.completed].sort(newestFirst);
+  const protectedRecent = new Set(
+    ordered.slice(0, PROTECTED_RECENT_SNAPSHOTS).map((record) => record.manifest.snapshotId),
+  );
   const remaining = cursor
     ? ordered.filter(
         (record) =>
@@ -312,12 +313,12 @@ export const snapshotPage = async (
         retention: removal.has(id) ? ["removal-candidate"] : [...(plan.reasons.get(id) ?? [])],
         pinned: record.pinned,
         encryption: record.manifest.encryption ? ("encrypted" as const) : ("unencrypted" as const),
-        deletion: canManage ? { refusal: await refusalOf(ctx, id) } : null,
+        deletion: canManage ? { refusal: refusalOf(record, protectedRecent) } : null,
       };
     }),
   );
   return {
-    namespace: options.namespace,
+    namespace: options.storage.namespace,
     items,
     limit,
     totalDocs: ordered.length,

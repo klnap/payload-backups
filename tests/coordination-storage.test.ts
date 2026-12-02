@@ -22,7 +22,7 @@ describe("filesystem conditional replacement", () => {
   };
 
   test("ifMatch replaces the object only while its ETag still matches", async () => {
-    const storage = createFilesystemStorage(join(dir, "single"));
+    const storage = createFilesystemStorage(join(dir, "single"), "test/migrated");
     const [a, b, c] = ["A", "B", "C"].map((text) => join(dir, `${text}.json`));
     await Promise.all([a, b, c].map((file, i) => writeFile(file, `${"ABC"[i]}\n`)));
     await storage.put("ns/x.json", a as string, { overwrite: false });
@@ -35,7 +35,7 @@ describe("filesystem conditional replacement", () => {
   });
 
   test("ifMatch on an absent key is changed, never created", async () => {
-    const storage = createFilesystemStorage(join(dir, "absent"));
+    const storage = createFilesystemStorage(join(dir, "absent"), "test/migrated");
     const source = join(dir, "absent-source.json");
     await writeFile(source, "{}\n");
     await expect(storage.put("ns/none.json", source, { ifMatch: "x" })).rejects.toMatchObject({
@@ -45,7 +45,7 @@ describe("filesystem conditional replacement", () => {
   });
 
   test("concurrent conditional replacements from one base: exactly one succeeds", async () => {
-    const storage = createFilesystemStorage(join(dir, "race"));
+    const storage = createFilesystemStorage(join(dir, "race"), "test/migrated");
     const base = join(dir, "race-base.json");
     await writeFile(base, "base\n");
     await storage.put("ns/race.json", base, { overwrite: false });
@@ -60,7 +60,7 @@ describe("filesystem conditional replacement", () => {
   });
 
   test("an abort before the swap leaves the object unchanged", async () => {
-    const storage = createFilesystemStorage(join(dir, "abort"));
+    const storage = createFilesystemStorage(join(dir, "abort"), "test/migrated");
     const original = join(dir, "abort-original.json");
     const replacement = join(dir, "abort-replacement.json");
     await writeFile(original, "original\n");
@@ -77,7 +77,7 @@ describe("filesystem conditional replacement", () => {
 
   test("a lock left by another writer makes the conditional write busy, and is never broken", async () => {
     const root = join(dir, "locked");
-    const storage = createFilesystemStorage(root);
+    const storage = createFilesystemStorage(root, "test/migrated");
     const source = join(dir, "locked-source.json");
     await writeFile(source, "{}\n");
     await storage.put("ns/locked.json", source, { overwrite: false });

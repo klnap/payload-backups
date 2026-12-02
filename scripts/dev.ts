@@ -10,7 +10,6 @@ const example = join(root, "example/payload");
 const envFile = join(example, ".env");
 const composeFile = join(example, "compose.yaml");
 const project = "payload-backups-playground";
-const appPort = process.env.BACKUPS_PAYLOAD_PORT;
 const localBin = join(example, ".local-tools/bin");
 const pathEnv = `${localBin}:${process.env.PATH ?? ""}`;
 const mode = process.argv[2] ?? "dev";
@@ -20,10 +19,17 @@ function parseEnv(source: string) {
   return Object.fromEntries(
     source.split(/\r?\n/).flatMap((line) => {
       const match = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
-      return match ? [[match[1]!, match[2]!.replace(/^['"]|['"]$/g, "")]] : [];
+      const [, name, value] = match ?? [];
+      return name !== undefined && value !== undefined
+        ? [[name, value.replace(/^['"]|['"]$/g, "")]]
+        : [];
     }),
   );
 }
+const requireEnvValue = (value: string | undefined, name: string): string => {
+  if (!value) throw new Error(`${name} is required.`);
+  return value;
+};
 function run(command: string, args: string[], env: NodeJS.ProcessEnv = appEnv({}), cwd = example) {
   const result = spawnSync(command, args, { cwd, stdio: "inherit", env });
   if (result.error) throw result.error;
@@ -184,7 +190,7 @@ if (mode === "db-prepare-recovery") {
     "-h",
     "127.0.0.1",
     "-p",
-    env.BACKUPS_DB_PORT!,
+    requireEnvValue(env.BACKUPS_DB_PORT, "BACKUPS_DB_PORT"),
     "-U",
     "backups_dev",
     "-d",
@@ -204,7 +210,7 @@ if (mode === "db-prepare-recovery") {
         "-h",
         "127.0.0.1",
         "-p",
-        env.BACKUPS_DB_PORT!,
+        requireEnvValue(env.BACKUPS_DB_PORT, "BACKUPS_DB_PORT"),
         "-U",
         "backups_dev",
         "--maintenance-db=postgres",

@@ -14,12 +14,14 @@ import {
 } from "../src/executor/github-actions.js";
 import { generateGitHubActionsWorkflow } from "../src/github/generator.js";
 import { executeBackup } from "../src/plugin/operations.js";
+import { CUSTOM_KEY, queueBackup } from "../src/plugin/operations.js";
 import { resolveBackupsOptions } from "../src/plugin/options.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { postgresBackupDatabase } from "../src/adapters/database/postgres.js";
 
 const originalFetch = globalThis.fetch;
 const token = "ghp-this-test-token-must-not-appear-in-errors";
+const actionsExpression = (expression: string): string => ["$", "{{ ", expression, " }}"].join("");
 const setFetch = (handler: (...args: never[]) => Promise<Response>) => {
   globalThis.fetch = handler as unknown as typeof fetch;
 };
@@ -74,6 +76,27 @@ describe("GitHub Actions executor", () => {
         throw new Error("must not run locally");
       }),
     ).toEqual({ requestId: "manual:no-content", state: "accepted" });
+  });
+
+  test("transports a normalized configured retention policy to the workflow runner", async () => {
+    let body: unknown;
+    setFetch(async (_input: never, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(null, { status: 204 });
+    });
+    await executor().execute(
+      { requestId: "manual:retention", trigger: "manual", retention: { weekly: 0 } },
+      async () => {
+        throw new Error("remote executor must not call local execution");
+      },
+    );
+    expect(body).toEqual({
+      ref: "main",
+      inputs: {
+        request_id: "manual:retention",
+        retention: JSON.stringify({ daily: 14, weekly: 0, monthly: 6 }),
+      },
+    });
   });
 
   test("maps queued, running, completed, and failed workflow states", async () => {
@@ -194,18 +217,18 @@ describe("executor contract and occurrence idempotency", () => {
   test("schedule ownership is explicit and prevents duplicate scheduler activation", async () => {
     const root = await mkdtemp(join(tmpdir(), "pb-executor-config-"));
     try {
-      const storage = createFilesystemStorage(root);
+      const storage = createFilesystemStorage(root, "test/prod");
       expect(() =>
         resolveBackupsOptions(
-          { storage, namespace: "test/prod", scheduleSource: "github-actions" },
+          { storage: { ...storage, namespace: "test/prod" }, scheduleSource: "github-actions" },
           {} as never,
         ),
       ).toThrow(/requires a remote executor/);
       expect(() =>
         resolveBackupsOptions(
           {
-            storage,
-            namespace: "test/prod",
+            storage: { ...storage, namespace: "test/prod" },
+
             executor: executor(),
             scheduleSource: "github-actions",
             scheduler: { secret: "x".repeat(32) },
@@ -216,8 +239,8 @@ describe("executor contract and occurrence idempotency", () => {
       expect(
         resolveBackupsOptions(
           {
-            storage,
-            namespace: "test/prod",
+            storage: { ...storage, namespace: "test/prod" },
+
             executor: executor(),
             scheduleSource: "github-actions",
           },
@@ -232,7 +255,7 @@ describe("executor contract and occurrence idempotency", () => {
   test("concurrent and repeated occurrence deliveries do not run the lifecycle twice", async () => {
     const root = await mkdtemp(join(tmpdir(), "pb-executor-occurrence-"));
     try {
-      const storage = createFilesystemStorage(root);
+      const storage = createFilesystemStorage(root, "test/prod");
       let calls = 0;
       let release!: () => void;
       const gate = new Promise<void>((resolve) => (release = resolve));
@@ -242,15 +265,15 @@ describe("executor contract and occurrence idempotency", () => {
         return { snapshotId: "2026-11-29T00-00-00Z_abcd1234" } as never;
       };
       const first = runBackupOccurrence({
-        storage,
-        namespace: "test/prod",
+        storage: { ...storage, namespace: "test/prod" },
+
         occurrenceKey: "manual:one",
         run,
       });
       await new Promise((resolve) => setTimeout(resolve, 5));
       const second = await runBackupOccurrence({
-        storage,
-        namespace: "test/prod",
+        storage: { ...storage, namespace: "test/prod" },
+
         occurrenceKey: "manual:one",
         run,
       });
@@ -260,8 +283,8 @@ describe("executor contract and occurrence idempotency", () => {
       expect(completed.status).toBe("completed");
       expect(
         await runBackupOccurrence({
-          storage,
-          namespace: "test/prod",
+          storage: { ...storage, namespace: "test/prod" },
+
           occurrenceKey: "manual:one",
           run,
         }),
@@ -276,7 +299,7 @@ describe("executor contract and occurrence idempotency", () => {
     const root = await mkdtemp(join(tmpdir(), "pb-executor-remote-claim-"));
     const rejectedRoot = await mkdtemp(join(tmpdir(), "pb-executor-rejected-"));
     try {
-      const storage = createFilesystemStorage(root);
+      const storage = createFilesystemStorage(root, "test/prod");
       let calls = 0;
       let release!: () => void;
       const gate = new Promise<void>((resolve) => (release = resolve));
@@ -297,6 +320,7 @@ describe("executor contract and occurrence idempotency", () => {
         storage,
         namespace: "test/remote",
         databaseAdapter: postgresBackupDatabase,
+        retention: { daily: 14, weekly: 8, monthly: 6 },
         executor: remote,
         access: {},
         occurrenceKey: "manual:shared",
@@ -310,7 +334,7 @@ describe("executor contract and occurrence idempotency", () => {
       expect((await first).state).toBe("accepted");
       expect(calls).toBe(1);
 
-      const rejectedStorage = createFilesystemStorage(rejectedRoot);
+      const rejectedStorage = createFilesystemStorage(rejectedRoot, "test/remote");
       let rejectedCalls = 0;
       const rejectsOnce = defineBackupExecutor({
         name: "test-rejects-once",
@@ -335,6 +359,37 @@ describe("executor contract and occurrence idempotency", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
       await rm(rejectedRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("Payload manual dispatch carries the configured retention policy to a remote executor", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pb-executor-retention-dispatch-"));
+    try {
+      const storage = createFilesystemStorage(root, "test/retention-dispatch");
+      let received: unknown;
+      const remote = defineBackupExecutor({
+        name: "retention-test-remote",
+        mode: "remote",
+        async execute(request) {
+          received = request.retention;
+          return { requestId: request.requestId, state: "accepted" as const };
+        },
+      });
+      const resolved = resolveBackupsOptions(
+        {
+          storage,
+          retention: { weekly: 0 },
+          executor: remote,
+          access: { manage: () => true },
+        },
+        {} as never,
+      );
+      const payload = { config: { custom: { [CUSTOM_KEY]: resolved } } } as never;
+      const result = await queueBackup(payload, { req: {} as never });
+      expect(result.execution?.state).toBe("accepted");
+      expect(received).toEqual({ daily: 14, weekly: 0, monthly: 6 });
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });
@@ -370,6 +425,14 @@ describe("GitHub workflow scaffold", () => {
       const workflow = await readFile(first.path, "utf8");
       expect(workflow).toContain('working-directory: "./apps/admin"');
       expect(workflow).toContain("workflow_dispatch:");
+      expect(workflow).toContain(
+        "description: Optional retention JSON supplied by a Payload-dispatched run",
+      );
+      expect(workflow).toContain(
+        `PAYLOAD_BACKUPS_RETENTION: ${actionsExpression("inputs.retention || vars.PAYLOAD_BACKUPS_RETENTION")}`,
+      );
+      expect(workflow).toContain("runs-on: ubuntu-24.04");
+      expect(workflow).toContain("curl gnupg age");
       expect(workflow).toContain("schedule:");
       expect(workflow).toContain("cron: '0 */6 * * *'");
       expect(workflow).not.toContain("pull_request");
@@ -380,10 +443,25 @@ describe("GitHub workflow scaffold", () => {
       expect(workflow).toContain("permissions:\n  contents: read");
       expect(workflow).not.toContain("upload-artifact");
       expect(workflow).toContain(
-        "PAYLOAD_BACKUPS_DATABASE_URL: ${{ secrets.PAYLOAD_BACKUPS_DATABASE_URL }}",
+        `PAYLOAD_BACKUPS_DATABASE_URL: ${actionsExpression("secrets.PAYLOAD_BACKUPS_DATABASE_URL")}`,
       );
       expect(workflow).not.toContain("PAYLOAD_BACKUPS_GITHUB_TOKEN");
       expect(workflow).not.toContain("pull_request:");
+      const latest = await generateGitHubActionsWorkflow({
+        repositoryRoot: root,
+        applicationDirectory: "apps/admin",
+        workflowName: "latest",
+        runner: "ubuntu-latest",
+      });
+      expect(await readFile(latest.path, "utf8")).toContain("runs-on: ubuntu-latest");
+      await expect(
+        generateGitHubActionsWorkflow({
+          repositoryRoot: root,
+          applicationDirectory: "apps/admin",
+          workflowName: "slim",
+          runner: "ubuntu-slim",
+        }),
+      ).rejects.toThrow(/ubuntu-slim cannot install the required PostgreSQL tools/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

@@ -20,10 +20,10 @@ jobs:
     name: analyze
     runs-on: ubuntu-24.04
     permissions:
-      actions: read
+      actions: read # Lets CodeQL inspect workflow definitions for analysis.
       contents: read
-      security-events: write
-      pull-requests: read
+      security-events: write # Uploads CodeQL analysis results to code scanning.
+      pull-requests: read # Enables CodeQL to annotate pull request changes.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

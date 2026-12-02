@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Payload } from "payload";
-import { reportIncident, resolveIncident } from "../src/notifications/send.js";
+import { reportIncident } from "../src/notifications/send.js";
 import { PENDING_RETRY_MS } from "../src/notifications/state.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 
@@ -106,7 +106,7 @@ describe("incident dedup across processes", () => {
     await killAt(proc, marker);
 
     expect(sentSubjects(mailbox)).toHaveLength(0);
-    const storage = createFilesystemStorage(root);
+    const storage = createFilesystemStorage(root, "dedup/prod");
     const versions: string[] = [];
     for await (const object of storage.list(`${NAMESPACE}/notifications/backup-failed/`)) {
       versions.push(object.key);
@@ -146,7 +146,7 @@ describe("incident dedup across processes", () => {
     await killAt(proc, marker);
     expect(sentSubjects(mailbox)).toEqual([OPEN_SUBJECT]);
 
-    const storage = createFilesystemStorage(root);
+    const storage = createFilesystemStorage(root, "dedup/prod");
     await reportIncident(
       stubPayload(mailbox),
       storage,

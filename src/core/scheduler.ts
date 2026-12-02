@@ -42,6 +42,11 @@ export interface BackupTriggerProvider {
     readonly configuration: string;
     readonly instructions: readonly string[];
   };
+  /** Optional runtime dispatch used by event driven third-party triggers. Native schedulers generate configuration instead. */
+  invoke?(
+    request: import("./executor.js").BackupExecutionRequest,
+    execute: () => Promise<import("./executor.js").BackupExecutionResult>,
+  ): Promise<import("./executor.js").BackupExecutionResult>;
 }
 
 /** Validates the minimum open trigger contract without restricting provider names. */
@@ -57,6 +62,9 @@ export const defineBackupTriggerProvider = <T extends BackupTriggerProvider>(pro
   }
   if (typeof provider.generate !== "function") {
     throw new TypeError("Backup trigger generate must be a function.");
+  }
+  if (provider.invoke !== undefined && typeof provider.invoke !== "function") {
+    throw new TypeError("Backup trigger invoke must be a function when provided.");
   }
   return provider;
 };

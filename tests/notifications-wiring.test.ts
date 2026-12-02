@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { getPayload, type Payload, type PayloadRequest } from "payload";
-import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import type { BackupStorageAdapter } from "../src/core/storage.js";
 import { BACKUP_SETTINGS_SLUG } from "../src/notifications/settings.js";
 import { backups } from "../src/plugin/backups.js";
@@ -52,15 +51,15 @@ suite("notification wiring through the plugin lifecycle", () => {
     const url = new URL(ADMIN_URL);
     url.pathname = `/${databaseName}`;
     workDir = await mkdtemp(join(tmpdir(), "payload-backups-wiring-"));
-    storage = createFilesystemStorage(join(workDir, "storage"));
+    storage = createFilesystemStorage(join(workDir, "storage"), NAMESPACE);
 
     payload = await getPayload({
       config: buildTestConfig({
         connectionString: url.toString(),
         plugins: [
           backups({
-            storage,
-            namespace: NAMESPACE,
+            storage: { ...storage, namespace: NAMESPACE },
+
             access: { manage: isAdmin, download: isAdmin },
           }),
         ],

@@ -48,9 +48,13 @@ const crashedUpload = async (
 ) => {
   const artifact = join(work, `${id}.dump`);
   await writeFile(artifact, Buffer.alloc(100, 1));
-  const crashed = await acquireLease(ctx, "crashing", 60_000);
+  const crashed = await acquireLease(
+    { storage: ctx.storage, namespace: ctx.storage.namespace, now: ctx.now },
+    "crashing",
+    60_000,
+  );
   await crashed.record({ type: "reserve", snapshotId: id, bytes: 100, reservedUntil });
-  await storage.put(`${ctx.namespace}/snapshots/${id}/database.dump`, artifact, {
+  await storage.put(`${ctx.storage.namespace}/snapshots/${id}/database.dump`, artifact, {
     overwrite: false,
   });
 };
@@ -82,7 +86,7 @@ describe("cleanup runs under the lease and never removes live or committed data"
           env: { ...process.env, ...libpqEnvironment(source) },
         });
 
-        const storage = createFilesystemStorage(join(dir, "orphan"));
+        const storage = createFilesystemStorage(join(dir, "orphan"), "gap/cleanup-orphan");
         const ns = "gap/cleanup-orphan";
         const clock = clockAt(T0);
         const ctx = { storage, namespace: ns, now: clock.now };
@@ -93,7 +97,7 @@ describe("cleanup runs under the lease and never removes live or committed data"
         const before = await listSnapshots(ctx);
         expect(before.totalBytes).toBe(100);
         // The artifact has a reservation record and no manifest, so it cannot be verified and must not be
-        // removed: cleanup never deletes an object with a state entry. It stays charged (docs/coordination.md).
+        // removed: cleanup never deletes an object with a state entry. It stays charged (internal/engineering/coordination.md).
         expect((await planCleanup(ctx)).remove).toEqual([]);
 
         const manifest = await createSnapshot(ctx, { connectionString: source });
@@ -111,7 +115,7 @@ describe("cleanup runs under the lease and never removes live or committed data"
   );
 
   test("an open reservation younger than its deadline plus margin is never removed", async () => {
-    const storage = createFilesystemStorage(join(dir, "open"));
+    const storage = createFilesystemStorage(join(dir, "open"), "gap/cleanup-open");
     const ns = "gap/cleanup-open";
     const clock = clockAt(T0);
     const ctx = { storage, namespace: ns, now: clock.now };
@@ -126,7 +130,7 @@ describe("cleanup runs under the lease and never removes live or committed data"
   });
 
   test("a committed snapshot is never removed by cleanup", async () => {
-    const storage = createFilesystemStorage(join(dir, "committed"));
+    const storage = createFilesystemStorage(join(dir, "committed"), "gap/cleanup-committed");
     const ns = "gap/cleanup-committed";
     const clock = clockAt(T0);
     const ctx = { storage, namespace: ns, now: clock.now };

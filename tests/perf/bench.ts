@@ -1,13 +1,14 @@
 import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { cpus, freemem, hostname, platform, release, totalmem } from "node:os";
 import { join } from "node:path";
 
 // Opt-in performance workload. Not part of `bun test`. Usage (repository root):
 //   PERF_ADMIN_URL=postgresql://postgres@localhost:54329/postgres \
 //   PERF_CLI=<installed payload-backups bin> PERF_NODE=<node >=26.13.1 binary> \
 //   PERF_SCRATCH=<scratch dir> bun tests/perf/bench.ts <small|medium> <trials> [seconds]
-// Each trial runs the Payload fixture (tests/perf-fixture/server.ts) under a fixed-concurrency load.
-// Baseline trials run no backup. Backup trials run the installed CLI `create` during the load, then
-// `verify` and `restore` into an empty database after the load. Results are appended as JSON lines.
+// Each trial runs the Payload fixture (tests/perf-fixture/server.ts) under the same fixed-concurrency
+// load. Conditions are baseline, native pg_dump, and package-managed CLI backup. Each trial then
+// verifies/restores its produced archive into an empty database. Conditions rotate between trials.
 const [label, trialsArg, secondsArg] = process.argv.slice(2);
 const adminUrl = process.env.PERF_ADMIN_URL;
 const cli = process.env.PERF_CLI;
@@ -20,16 +21,26 @@ if (!label || !trialsArg || !adminUrl || !cli || !node || !scratch) {
 }
 const trials = Number(trialsArg);
 const seconds = Number(secondsArg ?? 60);
+if (!/^[a-z0-9]+$/.test(label)) throw new Error("label must be lowercase alphanumeric");
 const WARMUP_MS = 5_000;
 const BACKUP_AT_MS = 15_000;
 const CONCURRENCY = 8;
 const PORT = 3300;
 const repo = join(import.meta.dir, "..", "..");
-const database = `e_perf_${label}`;
+const pgContainer = process.env.PERF_PG_CONTAINER;
+const templateDatabase = `e_perf_${label}`;
 const databaseUrl = (name: string) => {
   const url = new URL(adminUrl);
   url.pathname = `/${name}`;
   return url.toString();
+};
+const bulkRows = async (name: string) => {
+  const sql = new Bun.SQL(databaseUrl(name));
+  try {
+    return Number((await sql`select count(*) as count from perf_bulk`)[0].count);
+  } finally {
+    await sql.close();
+  }
 };
 const admin = new Bun.SQL(adminUrl);
 const clock = () => performance.now();
@@ -48,6 +59,21 @@ const cpuSeconds = async (pid: number) => {
     return 0;
   }
 };
+/** Container CPU percentage is available when PostgreSQL runs in an isolated Docker container. */
+const containerCpuPercent = async () => {
+  if (!pgContainer) return undefined;
+  const proc = Bun.spawn(
+    ["docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}", pgContainer],
+    {
+      stdout: "pipe",
+      stderr: "ignore",
+    },
+  );
+  const output = (await new Response(proc.stdout).text()).trim();
+  if ((await proc.exited) !== 0) return undefined;
+  const value = Number.parseFloat(output.replace("%", ""));
+  return Number.isFinite(value) ? value : undefined;
+};
 /** VmRSS and VmHWM in MiB. */
 const memoryMiB = async (pid: number) => {
   try {
@@ -64,7 +90,11 @@ const treeBytes = async (dir: string): Promise<number> => {
   let total = 0;
   for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
     const path = join(dir, entry.name);
-    total += entry.isDirectory() ? await treeBytes(path) : (await stat(path)).size;
+    // The backup CLI removes private temp trees as soon as it exits. Treat a path
+    // disappearing between readdir and stat as already-cleaned, not a failed run.
+    total += entry.isDirectory()
+      ? await treeBytes(path)
+      : (await stat(path).catch(() => ({ size: 0 }))).size;
   }
   return total;
 };
@@ -81,21 +111,88 @@ const waitHealthy = async () => {
   throw new Error("server did not become healthy");
 };
 
-const runCli = async (args: string[], env: Record<string, string>) => {
-  const started = clock();
-  const proc = Bun.spawn([node, cli, ...args], {
-    env: { ...process.env, ...env, TMPDIR: join(scratch, "tmp") },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [out, err] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]);
-  return { code: await proc.exited, seconds: (clock() - started) / 1000, out, err };
+const processTree = async (rootPid: number) => {
+  const pending = [rootPid];
+  const seen = new Set<number>();
+  let cpuTicks = 0;
+  let rssBytes = 0;
+  while (pending.length) {
+    const pid = pending.pop()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    try {
+      const statText = await readFile(`/proc/${pid}/stat`, "utf8");
+      const fields = statText.slice(statText.lastIndexOf(")") + 2).split(" ");
+      cpuTicks += Number(fields[11]) + Number(fields[12]);
+      rssBytes +=
+        Number((await readFile(`/proc/${pid}/status`, "utf8")).match(/VmRSS:\s+(\d+)/)?.[1] ?? 0) *
+        1024;
+      const children = await readFile(`/proc/${pid}/task/${pid}/children`, "utf8").catch(() => "");
+      pending.push(...children.trim().split(/\s+/).filter(Boolean).map(Number));
+    } catch {
+      // Short-lived child processes can exit between samples.
+    }
+  }
+  return { cpuTicks, rssBytes };
 };
 
-const runTrial = async (condition: "baseline" | "backup", trial: number) => {
+const runMeasured = async (
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  tmpDir: string,
+) => {
+  const started = clock();
+  const proc = Bun.spawn([command, ...args], { env, stdout: "pipe", stderr: "pipe" });
+  const out = new Response(proc.stdout).text();
+  const err = new Response(proc.stderr).text();
+  let firstTicks: number | undefined;
+  let maximumTicks = 0;
+  let peakRssBytes = 0;
+  let peakTmpBytes = 0;
+  let exited = false;
+  const exit = proc.exited.then((code) => {
+    exited = true;
+    return code;
+  });
+  while (!exited) {
+    const usage = await processTree(proc.pid);
+    firstTicks ??= usage.cpuTicks;
+    maximumTicks = Math.max(maximumTicks, usage.cpuTicks);
+    peakRssBytes = Math.max(peakRssBytes, usage.rssBytes);
+    peakTmpBytes = Math.max(peakTmpBytes, await treeBytes(tmpDir));
+    await Bun.sleep(100);
+  }
+  const code = await exit;
+  const finalUsage = await processTree(proc.pid);
+  maximumTicks = Math.max(maximumTicks, finalUsage.cpuTicks);
+  peakRssBytes = Math.max(peakRssBytes, finalUsage.rssBytes);
+  return {
+    code,
+    seconds: (clock() - started) / 1000,
+    out: await out,
+    err: await err,
+    processCpuSecondsSampled: Math.max(0, maximumTicks - (firstTicks ?? maximumTicks)) / 100,
+    processRssPeakMiB: peakRssBytes / (1024 * 1024),
+    tmpPeakBytes: peakTmpBytes,
+  };
+};
+
+const runCli = (args: string[], env: Record<string, string>) =>
+  runMeasured(
+    node,
+    [cli, ...args],
+    { ...process.env, ...env, TMPDIR: join(scratch, "tmp") },
+    join(scratch, "tmp"),
+  );
+
+const runTrial = async (
+  condition: "baseline" | "native-pgdump" | "package-backup",
+  trial: number,
+) => {
+  const database = `e_perf_${label}_${condition.replaceAll("-", "_")}_${trial}`;
+  await admin.unsafe(`drop database if exists ${database} with (force)`);
+  await admin.unsafe(`create database ${database} template ${templateDatabase}`);
   const storageDir = join(scratch, `storage-${label}-${condition}-${trial}`);
   const tmpDir = join(scratch, "tmp");
   await mkdir(storageDir, { recursive: true });
@@ -126,6 +223,8 @@ const runTrial = async (condition: "baseline" | "backup", trial: number) => {
   let serverCpu0 = 0;
   let pgCpu0 = 0;
   let pgCpu1 = 0;
+  let pgCpuContainerSeconds = 0;
+  let lastContainerSampleAt: number | undefined;
   const stopAt = clock() + (WARMUP_MS + seconds * 1000);
   const measureFrom = clock() + WARMUP_MS;
 
@@ -138,13 +237,28 @@ const runTrial = async (condition: "baseline" | "backup", trial: number) => {
       pgConnMax = Math.max(pgConnMax, row.conns);
       pgActiveMax = Math.max(pgActiveMax, row.active);
       let pgCpu = 0;
-      for (const pid of row.pids as number[]) pgCpu += await cpuSeconds(pid);
+      if (!pgContainer) {
+        for (const pid of row.pids as number[]) pgCpu += await cpuSeconds(pid);
+      }
       if (!snapped && clock() >= measureFrom) {
         snapped = true;
         serverCpu0 = await cpuSeconds(server.pid);
         pgCpu0 = pgCpu;
       }
       pgCpu1 = pgCpu;
+      if (pgContainer) {
+        const sampledAt = clock();
+        const percent = await containerCpuPercent();
+        if (
+          percent !== undefined &&
+          lastContainerSampleAt !== undefined &&
+          sampledAt >= measureFrom
+        ) {
+          const intervalStart = Math.max(lastContainerSampleAt, measureFrom);
+          pgCpuContainerSeconds += (percent / 100) * ((sampledAt - intervalStart) / 1000);
+        }
+        lastContainerSampleAt = sampledAt;
+      }
       serverRssPeak = Math.max(serverRssPeak, (await memoryMiB(server.pid)).rss);
       await Bun.sleep(1000);
     }
@@ -167,10 +281,40 @@ const runTrial = async (condition: "baseline" | "backup", trial: number) => {
     }
   };
 
-  let backup: Record<string, unknown> | undefined;
-  const backupRun = (async () => {
-    if (condition !== "backup") return;
+  let operation: Record<string, unknown> | undefined;
+  const operationRun = (async () => {
+    if (condition === "baseline") return;
     await Bun.sleep(BACKUP_AT_MS);
+    if (condition === "native-pgdump") {
+      const dumpPath = join(tmpDir, `native-${label}-${trial}.dump`);
+      const dump = await runMeasured(
+        "pg_dump",
+        [
+          "--format=custom",
+          "--no-password",
+          "--lock-wait-timeout=30s",
+          "--file",
+          dumpPath,
+          databaseUrl(database),
+        ],
+        process.env,
+        tmpDir,
+      );
+      operation = {
+        dumpCode: dump.code,
+        dumpSeconds: dump.seconds,
+        dumpCpuSecondsSampled: dump.processCpuSecondsSampled,
+        dumpProcessRssPeakMiB: dump.processRssPeakMiB,
+        tmpPeakBytes: Math.max(
+          dump.tmpPeakBytes,
+          (await stat(dumpPath).catch(() => ({ size: 0 }))).size,
+        ),
+        artifactBytes: (await stat(dumpPath).catch(() => ({ size: 0 }))).size,
+        error: dump.err.slice(0, 300),
+        dumpPath,
+      };
+      return;
+    }
     const pending = runCli(["create", "--yes", "--json"], {
       PAYLOAD_BACKUPS_DATABASE_URL: databaseUrl(database),
       PAYLOAD_BACKUPS_STORAGE_DIR: storageDir,
@@ -199,9 +343,11 @@ const runTrial = async (condition: "baseline" | "backup", trial: number) => {
         return undefined;
       }
     })();
-    backup = {
+    operation = {
       createCode: create.code,
       createSeconds: create.seconds,
+      processCpuSecondsSampled: create.processCpuSecondsSampled,
+      processRssPeakMiB: create.processRssPeakMiB,
       tmpPeakBytes: tmpPeak,
       artifactBytes,
       id,
@@ -209,7 +355,7 @@ const runTrial = async (condition: "baseline" | "backup", trial: number) => {
     };
   })();
 
-  await Promise.all([...Array.from({ length: CONCURRENCY }, worker), sampler, backupRun]);
+  await Promise.all([...Array.from({ length: CONCURRENCY }, worker), sampler, operationRun]);
   const serverCpu1 = await cpuSeconds(server.pid);
   const memory = await memoryMiB(server.pid);
   server.kill();
@@ -232,12 +378,12 @@ const runTrial = async (condition: "baseline" | "backup", trial: number) => {
     serverHwmMiB: memory.hwm,
     pgConnMax,
     pgActiveMax,
-    pgCpuSeconds: pgCpu1 - pgCpu0,
+    pgCpuSeconds: pgContainer ? pgCpuContainerSeconds : pgCpu1 - pgCpu0,
   };
-  if (backup) {
-    const id = backup.id as string | undefined;
-    if (id && backup.createCode === 0) {
-      const restoreName = `e_perf_restore_${label}`;
+  if (condition === "package-backup" && operation) {
+    const id = operation.id as string | undefined;
+    if (id && operation.createCode === 0) {
+      const restoreName = `e_perf_restore_${label}_${condition.replaceAll("-", "_")}_${trial}`;
       await admin.unsafe(`drop database if exists ${restoreName} with (force)`);
       await admin.unsafe(`create database ${restoreName}`);
       const env = {
@@ -252,36 +398,87 @@ const runTrial = async (condition: "baseline" | "backup", trial: number) => {
           PAYLOAD_BACKUPS_TARGET_URL: databaseUrl(restoreName),
         },
       );
-      const idleDump = join(tmpDir, `idle-${trial}.dump`);
-      const dumpStarted = clock();
-      const dump = Bun.spawn(
-        ["pg_dump", "-Fc", "--no-password", "-f", idleDump, databaseUrl(database)],
-        {
-          stderr: "ignore",
-        },
-      );
-      await dump.exited;
-      const idleDumpSeconds = (clock() - dumpStarted) / 1000;
-      await rm(idleDump, { force: true });
+      const sourceRows = await bulkRows(database);
+      const restoredRows = restore.code === 0 ? await bulkRows(restoreName) : undefined;
       await admin.unsafe(`drop database if exists ${restoreName} with (force)`);
-      Object.assign(backup, {
+      Object.assign(operation, {
         verifyCode: verify.code,
         verifySeconds: verify.seconds,
         restoreCode: restore.code,
         restoreSeconds: restore.seconds,
-        idleDumpSeconds,
+        restoreRowsMatch: restoredRows === sourceRows,
+        sourceBulkRows: sourceRows,
+        restoredBulkRows: restoredRows,
       });
     }
-    result.backup = backup;
+    result.backup = operation;
     const artifacts = await treeBytes(storageDir);
     result.storageBytes = artifacts;
+  } else if (condition === "native-pgdump" && operation) {
+    const dumpPath = operation.dumpPath as string;
+    let restoreCode: number | undefined;
+    let restoreSeconds: number | undefined;
+    if (operation.dumpCode === 0) {
+      const restoreName = `e_perf_restore_${label}_${condition.replaceAll("-", "_")}_${trial}`;
+      await admin.unsafe(`drop database if exists ${restoreName} with (force)`);
+      await admin.unsafe(`create database ${restoreName}`);
+      const restore = await runMeasured(
+        "pg_restore",
+        [
+          "--no-password",
+          "--exit-on-error",
+          "--no-owner",
+          "--no-acl",
+          "--dbname",
+          databaseUrl(restoreName),
+          dumpPath,
+        ],
+        process.env,
+        tmpDir,
+      );
+      restoreCode = restore.code;
+      restoreSeconds = restore.seconds;
+      const sourceRows = await bulkRows(database);
+      const restoredRows = restore.code === 0 ? await bulkRows(restoreName) : undefined;
+      Object.assign(operation, {
+        restoreRowsMatch: restoredRows === sourceRows,
+        sourceBulkRows: sourceRows,
+        restoredBulkRows: restoredRows,
+      });
+      await admin.unsafe(`drop database if exists ${restoreName} with (force)`);
+    }
+    delete operation.dumpPath;
+    Object.assign(operation, { restoreCode, restoreSeconds });
+    result.operation = operation;
+    await rm(dumpPath, { force: true });
+  } else if (operation) {
+    result.operation = operation;
   }
+  await admin.unsafe(`drop database if exists ${database} with (force)`);
   return result;
 };
 
 const out = process.env.PERF_OUT ?? join(scratch, "results.jsonl");
+const host = {
+  hostname: hostname(),
+  platform: platform(),
+  release: release(),
+  cpuModel: cpus()[0]?.model,
+  logicalCpus: cpus().length,
+  totalMemoryBytes: totalmem(),
+  freeMemoryAtStartBytes: freemem(),
+  nodeVersion: process.version,
+  bunVersion: Bun.version,
+  postgresContainer: pgContainer,
+};
+const previous = await Bun.file(out)
+  .text()
+  .catch(() => "");
+await Bun.write(out, `${previous}${JSON.stringify({ host })}\n`);
 for (let trial = 1; trial <= trials; trial += 1) {
-  for (const condition of ["baseline", "backup"] as const) {
+  const conditions = ["baseline", "native-pgdump", "package-backup"] as const;
+  const offset = (trial - 1) % conditions.length;
+  for (const condition of [...conditions.slice(offset), ...conditions.slice(0, offset)]) {
     const result = await runTrial(condition, trial);
     await Bun.write(
       out,

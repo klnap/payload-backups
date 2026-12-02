@@ -8,10 +8,11 @@ import { type BackupStorageAdapter, BackupStorageError } from "@klnap/payload-ba
  * into place), `delete` is idempotent. The package's own filesystem adapter is not exported from the
  * public entry, so the fixture carries this minimal copy.
  */
-export const fixtureStorage = (root: string): BackupStorageAdapter => {
+export const fixtureStorage = (root: string, namespace: string): BackupStorageAdapter => {
   const pathOf = (key: string) => join(root, ...key.split("/"));
   return {
     name: "fixture-filesystem",
+    namespace,
     // Same mechanism as the package filesystem adapter: link-based create, temp file removed before return.
     coordinationSafe: true,
     async put(key, sourceFile, options) {

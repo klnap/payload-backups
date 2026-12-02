@@ -87,8 +87,8 @@ suite("signed scheduler dispatch queues one occurrence on the Payload route", ()
         connectionString: url.toString(),
         plugins: [
           backups({
-            storage: createFilesystemStorage(join(workDir, "storage")),
-            namespace: NS,
+            storage: createFilesystemStorage(join(workDir, "storage"), NS),
+
             scheduler: { secret: SECRET },
           }),
         ],
@@ -160,8 +160,7 @@ suite("signed scheduler dispatch queues one occurrence on the Payload route", ()
     expect(
       (
         await listSnapshots({
-          storage: createFilesystemStorage(join(workDir, "storage")),
-          namespace: NS,
+          storage: createFilesystemStorage(join(workDir, "storage"), NS),
         })
       ).completed,
     ).toHaveLength(1);
@@ -171,8 +170,7 @@ suite("signed scheduler dispatch queues one occurrence on the Payload route", ()
     expect(
       (
         await listSnapshots({
-          storage: createFilesystemStorage(join(workDir, "storage")),
-          namespace: NS,
+          storage: createFilesystemStorage(join(workDir, "storage"), NS),
         })
       ).completed,
     ).toHaveLength(1);

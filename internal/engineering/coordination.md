@@ -1,6 +1,8 @@
-# Coordination protocol
+# Historical coordination protocol record
 
-Status: R2 is declared coordination-safe. The protocol is model-tested (`tests/r2-protocol.test.ts`,
+This document records the protocol and historical model/provider verification. Current hosted R2 verification is BLOCKED; see `requirements-evidence.md` for current candidate status.
+
+At the time of this record, R2 was declared coordination-safe. The protocol is model-tested (`tests/r2-protocol.test.ts`,
 `tests/r2-recovery.test.ts`) and verified against disposable R2 for conditional writes, multipart behavior, capacity,
 and ambiguous completion recovery. See [R2](r2.md) for provider evidence and limits.
 
@@ -256,4 +258,4 @@ The stored snapshot status is `restoring` until the claim is released. Older run
 interpret state with this status, so use the same compatible package version for all operations
 in the namespace during a restore. The normal committed state is readable again after release.
 A restore runner needs conditional write access to the coordination object. After an interrupted
-restore, recover the hold using the [CLI procedure](cli.md).
+restore, recover the hold using the [offline recovery guide](../../docs/recovery.md#offline-restore).

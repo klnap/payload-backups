@@ -15,7 +15,10 @@ const COUNT = 25;
 
 // The package filesystem adapter has the same on-disk layout as the fixture storage and declares
 // the coordination safety that lease writes require.
-const storage = createFilesystemStorage(process.env.BACKUP_DIR ?? "/tmp/payload-backups-fixture");
+const storage = createFilesystemStorage(
+  process.env.BACKUP_DIR ?? "/tmp/payload-backups-fixture",
+  NAMESPACE,
+);
 const dir = await mkdtemp(join(tmpdir(), "payload-backups-seed-"));
 try {
   for (let day = 0; day < COUNT; day += 1) {

@@ -34,7 +34,7 @@ Do not create `develop`, `staging`, or manually managed release branches.
 
 For consumer-facing package documentation, load the shared `package-documentation` skill before
 writing or reviewing README files, API docs, examples, migration guides, or release documentation.
-Its canonical source and installation recovery steps are in [README.md](README.md#shared-documentation-skill).
+Its canonical source and installation recovery steps are in [the package documentation skill](skills/package-documentation/SKILL.md).
 
 ## Changesets and publication
 
@@ -70,7 +70,7 @@ Report these completion states precisely:
 
 If a release fails after npm publication, verify the registry version and provenance before retrying.
 Use the original release source commit when repairing a missing tag or GitHub Release. Never move an
-existing tag or publish a duplicate version. See [README.md](README.md#retry-after-a-partial-release).
+existing tag or publish a duplicate version. See [the contributor release recovery procedure](CONTRIBUTING.md#release-recovery).
 
 ## Workflow approvals and platform limits
 

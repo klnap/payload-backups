@@ -34,7 +34,7 @@ describe("Admin download refuses artifacts that do not match the committed manif
     }) as never;
 
   test("a clean artifact is served and its bytes match the manifest", async () => {
-    const storage = createFilesystemStorage(join(dir, "clean"));
+    const storage = createFilesystemStorage(join(dir, "clean"), "dl/prod");
     const work = await mkdtemp(join(dir, "w-"));
     const id = snapshotIdAt("2026-06-01T00:00:00Z", "0000000e");
     await writeSyntheticSnapshot(storage, work, {
@@ -52,7 +52,7 @@ describe("Admin download refuses artifacts that do not match the committed manif
   });
 
   test("the Admin artifact response is private and cannot be stored by caches", async () => {
-    const storage = createFilesystemStorage(join(dir, "private-download"));
+    const storage = createFilesystemStorage(join(dir, "private-download"), "dl/private");
     const work = await mkdtemp(join(dir, "w-private-"));
     const id = snapshotIdAt("2026-06-03T00:00:00Z", "00000010");
     await writeSyntheticSnapshot(storage, work, {
@@ -73,7 +73,7 @@ describe("Admin download refuses artifacts that do not match the committed manif
   });
 
   test("a flipped byte in the stored artifact is refused before any bytes are served", async () => {
-    const storage = createFilesystemStorage(join(dir, "tampered"));
+    const storage = createFilesystemStorage(join(dir, "tampered"), "dl/prod");
     const work = await mkdtemp(join(dir, "w2-"));
     const id = snapshotIdAt("2026-06-02T00:00:00Z", "0000000f");
     await writeSyntheticSnapshot(storage, work, {

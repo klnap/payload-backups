@@ -26,8 +26,10 @@ export default buildConfig({
   ],
   plugins: [
     backups({
-      storage: fixtureStorage(process.env.BACKUP_DIR ?? "/tmp/payload-backups-fixture"),
-      namespace: "fixture/admin",
+      storage: fixtureStorage(
+        process.env.BACKUP_DIR ?? "/tmp/payload-backups-fixture",
+        "fixture/admin",
+      ),
       access: { manage: hasRole("admin"), download: hasRole("admin") },
     }),
   ],

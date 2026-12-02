@@ -26,6 +26,7 @@ const options = () => ({
   bucket: bucket ?? "",
   accessKeyId: accessKeyId ?? "",
   secretAccessKey: secretAccessKey ?? "",
+  namespace: "contract/r2",
   limits: { singlePutBytes: 8 * 1024 * 1024, partBytes: 5 * 1024 * 1024 },
 });
 if (!configured) {

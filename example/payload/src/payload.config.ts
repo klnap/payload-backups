@@ -32,8 +32,10 @@ export default buildConfig({
   collections: [Users, Authors, Media, Projects, Entries],
   plugins: [
     backups({
-      storage: localBackupStorage(process.env.BACKUP_STORAGE_DIR ?? resolve(localData, "backups")),
-      namespace: "local/playground",
+      storage: localBackupStorage(
+        process.env.BACKUP_STORAGE_DIR ?? resolve(localData, "backups"),
+        "local/playground",
+      ),
       encryption:
         process.env.AGE_RECIPIENT && !process.env.AGE_RECIPIENT.startsWith("replace-")
           ? { recipients: [process.env.AGE_RECIPIENT] }

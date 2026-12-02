@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type NamespaceState, readState } from "../src/core/coordination.js";
+import { listSnapshots } from "../src/core/snapshots.js";
 import type { BackupStorageAdapter, PutOptions, StoredObjectInfo } from "../src/core/storage.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 
@@ -36,13 +37,24 @@ const stateWithLive = (live: number): NamespaceState => {
   };
 };
 
-const countingAdapter = (base: BackupStorageAdapter) => {
+const countingAdapter = (base: BackupStorageAdapter, getDelayMs = 0) => {
   const counts = { get: 0, list: 0, put: 0, stat: 0, delete: 0 };
+  const getKeys: string[] = [];
+  let activeGets = 0;
+  let maxActiveGets = 0;
   const adapter: BackupStorageAdapter = {
     ...base,
-    get: (key: string, file: string, options?: { signal?: AbortSignal }) => {
+    get: async (key: string, file: string, options?: { signal?: AbortSignal }) => {
       counts.get++;
-      return base.get(key, file, options);
+      getKeys.push(key);
+      activeGets++;
+      maxActiveGets = Math.max(maxActiveGets, activeGets);
+      try {
+        if (getDelayMs > 0) await Bun.sleep(getDelayMs);
+        return await base.get(key, file, options);
+      } finally {
+        activeGets--;
+      }
     },
     put: (key: string, file: string, options: PutOptions): Promise<StoredObjectInfo> => {
       counts.put++;
@@ -61,7 +73,14 @@ const countingAdapter = (base: BackupStorageAdapter) => {
       return base.delete(key);
     },
   };
-  return { adapter, counts };
+  return {
+    adapter,
+    counts,
+    getKeys,
+    get maxActiveGets() {
+      return maxActiveGets;
+    },
+  };
 };
 
 describe("coordination read cost", () => {
@@ -77,7 +96,7 @@ describe("coordination read cost", () => {
 
   for (const live of [1_000, 5_000, 20_000]) {
     test(`a read at ${live} live snapshots is one GET of one object, with bytes proportional to live entries`, async () => {
-      const storage = createFilesystemStorage(join(dir, `live-${live}`));
+      const storage = createFilesystemStorage(join(dir, `live-${live}`), "cost/prod");
       const source = join(dir, `state-${live}.json`);
       await writeFile(source, `${JSON.stringify(stateWithLive(live))}\n`);
       await storage.put(`${NS}/coordination/state.json`, source, { overwrite: false });
@@ -99,4 +118,76 @@ describe("coordination read cost", () => {
       );
     }, 120_000);
   }
+
+  test("reconciliation validates each committed manifest only once per operation", async () => {
+    const { planReconcile } = await import("../src/core/reconcile.js");
+    const storage = createFilesystemStorage(join(dir, "reconcile-once"), NS);
+    const artifact = join(dir, "reconcile-artifact.dump");
+    await writeFile(artifact, "x");
+    const snapshots: NamespaceState["snapshots"] = {};
+    const manifestKeys: string[] = [];
+
+    for (let i = 0; i < 4; i++) {
+      const createdAt = new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString();
+      const id = `${createdAt.replace(/[:.]/g, "-").slice(0, 19)}Z_${i.toString(16).padStart(8, "0")}`;
+      const prefix = `${NS}/snapshots/${id}`;
+      const manifest = {
+        formatVersion: 1,
+        snapshotId: id,
+        namespace: NS,
+        createdAt,
+        engine: "postgres",
+        serverVersion: "18.6",
+        toolVersion: "pg_dump (PostgreSQL) 18.6",
+        format: "pg-custom",
+        consistency: "transaction-snapshot",
+        artifact: {
+          key: `${prefix}/database.dump`,
+          size: 1,
+          sha256: createHash("sha256").update("x").digest("hex"),
+        },
+      };
+      const text = `${JSON.stringify(manifest, null, 2)}\n`;
+      const manifestFile = join(dir, `reconcile-${i}.json`);
+      await writeFile(manifestFile, text);
+      await storage.put(manifest.artifact.key, artifact, { overwrite: false });
+      const manifestKey = `${prefix}/manifest.json`;
+      await storage.put(manifestKey, manifestFile, { overwrite: false });
+      manifestKeys.push(manifestKey);
+      snapshots[id] = {
+        status: "committed",
+        createdAt: Date.parse(createdAt),
+        bytes: 1,
+        manifestSha256: createHash("sha256").update(text).digest("hex"),
+        pinned: false,
+      };
+    }
+
+    const stateFile = join(dir, "reconcile-state.json");
+    await writeFile(
+      stateFile,
+      `${JSON.stringify({
+        changeId: sha("reconcile-head").slice(0, 32),
+        recent: Array.from({ length: 16 }, (_, i) => sha(`reconcile-${i}`).slice(0, 32)),
+        epoch: 1,
+        lease: undefined,
+        snapshots,
+      })}\n`,
+    );
+    await storage.put(`${NS}/coordination/state.json`, stateFile, { overwrite: false });
+
+    const { adapter, getKeys, counts } = countingAdapter(storage);
+    const plan = await planReconcile({ storage: adapter }, { verify: false });
+
+    expect(plan.items.filter((item) => item.category === "committed")).toHaveLength(4);
+    expect(getKeys.filter((key) => manifestKeys.includes(key)).sort()).toEqual(
+      [...manifestKeys].sort(),
+    );
+    expect(counts.list).toBe(1);
+
+    const delayed = countingAdapter(storage, 10);
+    await listSnapshots({ storage: delayed.adapter });
+    expect(delayed.maxActiveGets).toBeGreaterThan(1);
+    expect(delayed.maxActiveGets).toBeLessThanOrEqual(8);
+  });
 });

@@ -1,136 +1,99 @@
-# Performance of backup operations
+# Performance
 
-This document records measurements of backup operations against a running Payload application on
-local PostgreSQL. It does not describe Neon, Cloudflare R2, or any production provider; those are not
-measured here.
+## Current local measurements
 
-## Environment
+These are measurements of the current candidate, not service-level objectives. The three conditions used the same seeded PostgreSQL template and eight concurrent HTTP clients (80% reads, 20% writes): application load alone, load during native `pg_dump`, and load during the exact packed-package CLI backup. There were three interleaved 30-second trials per condition and workload, with a five-second warmup. Each dump used PostgreSQL custom format. Package snapshots were unencrypted and used local filesystem storage. Every native and package archive was restored to an empty database and its seeded row count matched.
 
-- Host: WSL2 Linux, 9 GiB RAM, local disk for scratch data. PostgreSQL 18.6 (local server, shared
-  with other work on the host, so absolute numbers carry host noise).
-- Application: `tests/perf-fixture/server.ts`, the Payload fixture from `tests/payload/app/config.ts`
-  (Payload 3.94.2, PostgreSQL adapter, `backups()` installed with the filesystem storage), run under
-  Bun. Bun is the runtime the test suite uses; this is not a Node process.
-- Backup tooling: the installed `payload-backups` CLI from the packed artifact, run with Node
-  v26.13.1. Dumps use `pg_dump` 18.6.
+The host was WSL2 Linux 6.18 on an Intel i3-10105, 8 logical CPUs and 6.77 GiB RAM. It ran PostgreSQL 18.7 in a disposable container, PostgreSQL client tools 18.6, Payload 3.94.2, Bun 1.4.4 and the packed CLI under Node.js 26.13.1. The fixture generated distinct structured rows with approximately 1 KiB bodies. Database size includes Payload schema and indexes; archive sizes depend on this synthetic data. WSL2 showed noticeable run-to-run variation, and background host activity was not fully isolated.
 
-## Workload
+Ranges below are the minimum and maximum across the three trials. Latencies are milliseconds; app RSS is the fixture process peak. These results are directional and do not establish production throughput, RTO, memory bounds, or a guaranteed backup impact.
 
-- Sizes: `small` (10.5 MB database) and `medium` (210 MB database). Both are seeded by
-  `tests/perf/seed.ts`: Payload schema, a few documents, then a bulk table of random 1 KiB rows until
-  `pg_database_size` reaches the target. Synthetic md5 text compresses well, so artifact sizes
-  understate real data.
-- Load: `tests/perf/bench.ts` runs 8 concurrent clients against `GET /read` (20 `notes` documents) and
-  `POST /write` (one `notes` document), 80% reads and 20% writes, for 60 seconds after a 5-second
-  warm-up. Latency is measured in the client.
-- Conditions: `baseline` (no backup) and `backup`. A backup run starts `payload-backups create` 15
-  seconds into the load. After the load, the same run executes `verify`, `restore` into an empty
-  database, and a standalone `pg_dump -Fc` on the idle database.
-- Trials: 3 per size and condition, alternating conditions. Medium was repeated with 2 more trials
-  to check an outlier (`results-medium-rerun`).
-- Not run: a `large` size (more than 210 MB). The time budget for this measurement did not include it.
-  Larger sizes would also need a larger synthetic bulk table and more dump time.
+| Database / bulk rows | Load condition | Requests/s |     p50 |       p95 |       p99 |
+| -------------------- | -------------- | ---------: | ------: | --------: | --------: |
+| 10.6 MB / 464        | No backup      |  658–1,114 | 6.0–8.8 | 13.6–20.1 | 22.4–36.2 |
+| 10.6 MB / 464        | Native dump    |  841–1,051 | 6.6–8.3 | 14.8–18.3 | 21.9–32.1 |
+| 10.6 MB / 464        | Package backup |  855–1,363 | 5.0–7.9 | 10.3–17.9 | 13.8–31.0 |
+| 106.0 MB / 69,203    | No backup      |  939–1,227 | 5.6–7.3 | 12.0–15.7 | 17.9–24.0 |
+| 106.0 MB / 69,203    | Native dump    |  846–1,173 | 5.9–8.2 | 12.3–18.1 | 18.0–25.9 |
+| 106.0 MB / 69,203    | Package backup |  981–1,005 | 6.7–7.1 | 14.9–15.8 | 21.6–25.4 |
+| 211.1 MB / 144,888   | No backup      |  914–1,059 | 6.3–7.2 | 15.1–16.9 | 23.2–32.9 |
+| 211.1 MB / 144,888   | Native dump    |  821–1,225 | 5.5–8.3 | 11.7–17.8 | 16.2–28.3 |
+| 211.1 MB / 144,888   | Package backup |    856–996 | 6.4–6.9 | 14.7–15.3 | 21.5–24.1 |
 
-Reproduce (repository root; scratch paths are examples):
+| Database | Load condition | App CPU s / 30 s | PostgreSQL CPU s / 30 s | App RSS MiB | Max DB connections / active |
+| -------- | -------------- | ---------------: | ----------------------: | ----------: | --------------------------: |
+| 10.6 MB  | No backup      |            27–31 |                   16–24 |     162–164 |                     8 / 2–8 |
+| 10.6 MB  | Native dump    |            30–32 |                   20–22 |     159–165 |                     8 / 2–3 |
+| 10.6 MB  | Package backup |            24–33 |                   19–26 |     159–177 |                   8–9 / 3–8 |
+| 106.0 MB | No backup      |            31–32 |                   22–27 |     160–177 |                     8 / 2–4 |
+| 106.0 MB | Native dump    |            31–31 |                   21–25 |     157–165 |                     9 / 2–5 |
+| 106.0 MB | Package backup |            30–32 |                   23–23 |     166–168 |                     9 / 3–8 |
+| 211.1 MB | No backup      |            30–32 |                   21–25 |     162–164 |                     8 / 2–5 |
+| 211.1 MB | Native dump    |            30–33 |                   21–26 |     161–168 |                     9 / 2–8 |
+| 211.1 MB | Package backup |            24–31 |                   17–24 |     155–164 |                     9 / 2–8 |
+
+| Database | Native dump / restore     | Package create / verify / restore        |   Archive size | Package process RSS | Package temporary disk |
+| -------- | ------------------------- | ---------------------------------------- | -------------: | ------------------: | ---------------------: |
+| 10.6 MB  | 0.31 s / 0.51–0.71 s      | 0.61–1.13 s / 0.30–0.31 s / 0.61–1.24 s  |   0.44–0.49 MB |           94–97 MiB |           0.45–0.49 MB |
+| 106.0 MB | 3.74–4.56 s / 1.52–5.75 s | 4.80–5.28 s / 0.50–0.61 s / 2.02–2.23 s  | 41.53–41.56 MB |         106–114 MiB |               41.55 MB |
+| 211.1 MB | 7.38–9.26 s / 2.22–6.97 s | 9.46–10.80 s / 0.91–1.21 s / 3.44–9.54 s | 86.75–86.80 MB |         114–115 MiB |         86.75–86.80 MB |
+
+Sampled process CPU was 0.06–0.08 s for small native dump versus 0.31–0.54 s for the package CLI; 3.53–4.19 s versus 3.81–4.27 s at medium; and 6.94–8.86 s versus 7.82–8.59 s at large. These are sampled CPU times for the native `pg_dump` child and Node CLI process, respectively, not the application or whole PostgreSQL CPU totals above.
+
+The package performs the same native dump plus snapshot hashing, manifest and coordination writes, local artifact publication, and a separate verification before restore. On the large workload, paired by trial, package-minus-baseline p95 deltas were −2.179, −0.509, and +0.100 ms; package-minus-native-dump deltas were −1.121, +3.062, and −2.591 ms. The corresponding p99 deltas were −11.396, +0.936, and −4.234 ms versus baseline, and −3.890, +7.951, and −5.564 ms versus native dump. The trials do not support the previous statement that package backup produced higher tail latency than both comparison conditions. Package requests per second were lower than baseline in two of three paired trials and lower than native dump in two of three; the sample is too small and variable to establish a stable impact.
+
+The measured application CPU and RSS refer to the Payload fixture server process. PostgreSQL CPU is sampled from the dedicated PostgreSQL container; it is not attributable to only the dump. Native dump CPU and RSS cover the `pg_dump` process tree. Package CPU and RSS cover the Node CLI process tree, including `pg_dump`; the dump child alone used about 9.2–9.4 MiB RSS. Temporary disk is a 100 ms sampled size of the run's temporary directory, including the archive while present. It is not a full disk-I/O measurement. All artifact and transfer measurements are local filesystem only. Hosted storage transfer and request counts were not measured.
+
+## Encryption sample
+
+Age 1.3.2 was run three times on the same 86.80 MB custom-format archive used above, then decrypted and byte-compared with the original. Encryption took 0.09–0.15 s with 7.5–7.8 MiB peak RSS; decryption took 0.10–0.25 s with 9.8–10.2 MiB peak RSS. The encrypted file was 86.82 MB, about 21 KB larger than the input. This isolates the `age` process on local disk; it is not an end-to-end encrypted package or R2 measurement. The test retained plaintext, ciphertext, and a decrypted comparison file together, so its scratch footprint is not the package's peak temporary-disk requirement.
+
+## Coordination and retention scale
+
+The current filesystem coordination read test uses valid state objects: one GET per read, no listing. A synthetic state with one unresolved reservation was profiled for current snapshot listing and planning. Artifacts were 1 KiB placeholders and manifests were valid; the profile is a metadata-path measurement, not a real backup-history restore test. The 1,000-entry state had 1,000 committed entries, 50 pins, and one unresolved reservation. A single measured run produced:
+
+| Operation                       |                Time | Storage operations                     | Result                                   |
+| ------------------------------- | ------------------: | -------------------------------------- | ---------------------------------------- |
+| List 1,000 snapshots            | 2.69 s / 2.87 s CPU | 1 list, 1,001 GETs                     | 1,000 completed; 52 MiB process RSS peak |
+| Plan retention prune            | 2.75 s / 2.92 s CPU | 1 list, 1,001 GETs                     | 947 selected; 55 MiB RSS                 |
+| Capacity plan with ample budget | 2.75 s / 2.95 s CPU | 1 list, 1,003 GETs, 2 conditional puts | No reduction; 63 MiB RSS                 |
+| Reconciliation dry-run          | 5.09 s / 5.34 s CPU | 2 lists, 2,005 GETs, 2 stats           | 1,001 entries classified; 62 MiB RSS     |
+| Pin one snapshot                |   34 ms / 44 ms CPU | 3 GETs, 3 conditional puts             | State update; 64 MiB RSS                 |
+
+At 100 entries, the state was 20,270 bytes; listing took 325 ms, prune planning 352 ms, and pinning 20 ms. At 1,000 entries, the state was 193,925 bytes. Listing and prune each fetch one manifest per committed snapshot to check the stored hash and, when configured, signature. Reconciliation previously repeated that full manifest pass; it now reuses the already validated state/listing for orphan classification. Independent manifest reads run in batches of at most eight.
+
+One before/after profile on the same 1,000-entry synthetic filesystem fixture reported:
+
+| Operation              | Before requests / elapsed             | After requests / elapsed              |
+| ---------------------- | ------------------------------------- | ------------------------------------- |
+| Listing                | 1 list, 1,001 GETs / 3.54 s           | 1 list, 1,001 GETs / 0.76 s           |
+| Prune planning         | 1 list, 1,001 GETs / 3.34 s           | 1 list, 1,001 GETs / 0.83 s           |
+| Capacity planning      | 1 list, 1,003 GETs, 2 writes / 3.49 s | 1 list, 1,003 GETs, 2 writes / 0.82 s |
+| Reconciliation dry-run | 2 lists, 2,005 GETs, 2 stats / 7.55 s | 1 list, 1,002 GETs, 1 stat / 0.75 s   |
+
+A wrapper that delayed every storage GET by 10 ms measured the updated listing at 3.12 s and reconciliation at 3.85 s, with no more than eight concurrent GETs. This is a local filesystem latency simulation, not Cloudflare R2 behavior. Each profile was a single run; CPU contention and filesystem scheduling varied. Raw before/after and simulated-latency output is retained at `internal/engineering/performance-2026-12-02-final/storage-read-optimization.json`. RSS peaks include memory retained from earlier profile operations and are not isolated per-operation allocations. No 5k/20k write, R2 latency, or large-history storage mutation benchmark is claimed.
+
+The current one-object coordination read tests measured 196,643 bytes at 1,000 entries (18.4 ms cold, 6.0 ms warm), 980,643 bytes at 5,000 (15.8/15.7 ms), and 3,920,643 bytes at 20,000 (73.1/71.0 ms). Each read performed one GET and zero list operations. This is read-path evidence only; it does not establish write, prune, or provider latency at those sizes.
+
+## Reproduction
+
+Run only against a disposable PostgreSQL instance. Install the package tarball into an isolated consumer, and set `PERF_CLI` to that consumer's CLI entrypoint. The fixture requires PostgreSQL client tools, Node.js 26.13.1 or later supported by the package, Bun, and scratch capacity. For example:
 
 ```sh
-PERF_ADMIN_URL=postgresql://postgres@localhost:54329/postgres bun tests/perf/seed.ts small 10
-PERF_ADMIN_URL=postgresql://postgres@localhost:54329/postgres bun tests/perf/seed.ts medium 200
-PERF_ADMIN_URL=... PERF_CLI=<payload-backups bin of the packed artifact> \
-  PERF_NODE=<node >= 26.13.1> PERF_SCRATCH=<scratch dir> PERF_OUT=<results.jsonl> \
-  bun tests/perf/bench.ts small 3 60
+PERF_ADMIN_URL=postgresql://postgres@localhost:54329/postgres bun tests/perf/seed.ts perfsmall 10
+PERF_ADMIN_URL=postgresql://postgres@localhost:54329/postgres bun tests/perf/seed.ts perfmedium 100
+PERF_ADMIN_URL=postgresql://postgres@localhost:54329/postgres bun tests/perf/seed.ts perflarge 200
+
+PATH="$PWD/example/payload/.local-tools/bin:$PATH" \
+PERF_ADMIN_URL=postgresql://postgres@localhost:54329/postgres \
+PERF_CLI=/path/to/consumer/node_modules/@klnap/payload-backups/dist/cli/index.js \
+PERF_NODE=/path/to/node-v26.13.1/bin/node \
+PERF_PG_CONTAINER=disposable-postgres \
+PERF_SCRATCH=/path/to/scratch \
+PERF_OUT=/path/to/results.jsonl \
+bun tests/perf/bench.ts perflarge 3 30
+
+bun tests/perf/coordination.ts profile /path/to/isolated-scratch 1000
 ```
 
-## Latency and throughput
-
-Mean over trials, with the min to max range in brackets. Latency in milliseconds.
-
-| Size         | Condition | p50               | p95               | p99               | Requests per second |
-| ------------ | --------- | ----------------- | ----------------- | ----------------- | ------------------- |
-| small        | baseline  | 9.10 [8.3-9.8]    | 20.16 [19.2-21.7] | 30.75 [28.1-34.5] | 764 [733-822]       |
-| small        | backup    | 9.87 [9.0-10.3]   | 21.45 [17.3-23.5] | 32.11 [26.0-35.6] | 716 [670-808]       |
-| medium       | baseline  | 7.25 [6.7-7.9]    | 14.64 [13.3-15.9] | 21.65 [19.8-24.1] | 984 [925-1065]      |
-| medium       | backup    | 8.45 [7.5-9.0]    | 21.32 [16.2-31.6] | 34.42 [21.8-54.8] | 803 [646-925]       |
-| medium rerun | baseline  | 11.58 [10.1-13.1] | 24.76 [20.0-29.5] | 37.09 [27.1-47.1] | 632 [541-723]       |
-| medium rerun | backup    | 14.69 [13.3-16.1] | 34.14 [28.1-40.1] | 49.79 [40.4-59.2] | 485 [426-544]       |
-
-The rerun was taken later on the same host and ran slower in both conditions. Compare conditions
-within a run, not across runs. Within each run, the backup condition raised p50 by 8% (small),
-17% (medium) and 27% (medium rerun). p99 moved in the same direction in every pair, but its spread
-across trials is as large as the difference for small. Treat the medium p99 change as material and
-the small one as within noise.
-
-## Process resources
-
-| Size   | Condition | Server CPU s (60 s) | PostgreSQL CPU s (backends sampled) | Server RSS peak MiB | Server HWM MiB | Max PG connections | Max active PG backends |
-| ------ | --------- | ------------------- | ----------------------------------- | ------------------- | -------------- | ------------------ | ---------------------- |
-| small  | baseline  | 58.1 [55.3-62.6]    | 101.8 [62.4-136.6]                  | 155.9               | 164.8          | 8-9                | 4-6                    |
-| small  | backup    | 52.2 [50.5-53.4]    | 116.0 [71.5-167.8]                  | 159.7               | 168.3          | 8-9                | 5-6                    |
-| medium | baseline  | 59.9 [55.2-63.4]    | 108.7 [52.5-165.9]                  | 162.6               | 169.6          | 8                  | 3-6                    |
-| medium | backup    | 53.8 [50.4-57.7]    | 127.5 [61.9-183.2]                  | 156.9               | 163.6          | 9                  | 3-6                    |
-
-The application RSS does not grow during a backup. The backup runs in the CLI process, not in the
-application, so the application's peak memory is unaffected. The server CPU is lower under backup
-because the server handled fewer requests in the same window. PostgreSQL CPU rises under backup as the
-dump reads the database.
-
-## Backup phases
-
-All durations are seconds. `create` is the CLI's wall-clock time under load. `idle dump` is a standalone
-`pg_dump -Fc` on the idle database, measured after the load, so it estimates the dump phase without
-contention. The `create` minus `idle dump` residual covers `sha256`, the state writes, and the upload,
-but it also includes contention, so it is not a clean upload measurement.
-
-| Size         | create (under load) | idle dump (`pg_dump -Fc`, includes compression) | residual (create - idle dump) | verify    | restore (empty database) | artifact bytes | temp peak bytes   |
-| ------------ | ------------------- | ----------------------------------------------- | ----------------------------- | --------- | ------------------------ | -------------- | ----------------- |
-| small        | 0.74-2.94           | 0.23-0.36                                       | 0.4-2.6                       | 0.13-0.25 | 0.56-0.79                | 0.73-1.98 MB   | equal to artifact |
-| medium       | 2.66-5.03           | 1.29-1.63                                       | 1.4-3.7                       | 0.14-0.29 | 1.88-2.11                | 5.0-6.5 MB     | equal to artifact |
-| medium rerun | 3.21-4.93           | 1.78-2.30                                       | 1.4-2.6                       | 0.15-0.28 | 2.30-5.59                | 7.2-7.6 MB     | equal to artifact |
-
-- Temp disk peak equals the artifact size. The dump is written once to the work directory, and the
-  storage adapter copies it once into the storage directory. No second copy is kept in the temp
-  directory. After the run, the temp directory is empty.
-- The artifact grows across trials because the load writes `notes` documents. The `small` artifact
-  grows from about 0.7 MB to 2.0 MB over three backups for that reason.
-- Dumps are compressed by `pg_dump -Fc` (default compression). No separate compression step runs.
-- Peak RSS of the CLI process was not sampled.
-
-## Investigation
-
-- Medium backup p50 and p99 rose during the backup window. Causes checked: application RSS (no change),
-  duplicate dumps (one `pg_dump` per `create`), retained temporary files (none after the run), and
-  remote requests (filesystem storage only). The remaining cause is the dump's read load on the shared
-  PostgreSQL server during 3 to 5 seconds. No code change was made. Reducing this would need a
-  scheduling choice (for example, running the dump at lower priority or off-peak), not a bug fix.
-- The coordination state is the only part that scales with snapshot count (see below).
-
-## Coordination read cost
-
-`tests/perf/coordination.ts` measures `readState` on the filesystem adapter, in a fresh process per
-read. Each read is one `list` and one `get`, with no `stat`, `put`, or `delete`.
-
-Real write cycles (`build` mode) rewrite the whole state on every write, so they slow down as the
-count grows. A run reached 331 pinned snapshots (state 63.8 KB, about 190 bytes per entry) and was
-stopped. The 1,000, 5,000, and 20,000 measurements below use `synth` mode: one state version written
-with the `NamespaceState` schema from `src/core/coordination.ts`, every snapshot committed and pinned.
-The read path does not depend on how the state was built, but these are not measured write cycles.
-
-| Completed snapshots | State object | Cold readState ms (mean, range) | Warm readState ms (mean, range) | Storage requests per read |
-| ------------------- | ------------ | ------------------------------- | ------------------------------- | ------------------------- |
-| 1,000               | 193 KB       | 10.3 (5.6-17.4)                 | 2.1 (1.8-2.9)                   | 1 list, 1 get             |
-| 5,000               | 965 KB       | 14.7 (10.4-17.4)                | 6.8 (5.7-8.2)                   | 1 list, 1 get             |
-| 20,000              | 3.86 MB      | 37.6 (32.2-44.8)                | 28.5 (25.4-31.5)                | 1 list, 1 get             |
-
-Warm reads are not cached: `readState` lists and fetches the latest version on every call, so warm
-and cold differ only by process warm-up. The cost grows with the number of live entries because the
-state object holds every live snapshot. The retention policy bounds the live count in production. The
-earlier coordination benchmark (`docs/requirements-evidence.md`, row 1k) reports 1.5 to 2.5 ms warm at
-20,000, which implies a much smaller live state than the all-pinned state measured here.
-
-## Open items
-
-- Only the `small` and `medium` sizes were run. No `large` run.
-- No Neon, R2, or remote-provider measurement.
-- The Bun-hosted application is not a Node process.
-- The `build` mode is practical only to a few hundred snapshots. Measured write cycles above 1,000
-  snapshots remain unmeasured.
+The checked-in harness writes raw JSONL samples and checks restored row counts. It measures local filesystem storage only. Current-candidate hosted R2 performance, remote network transfer, live storage request counts, and hosted-runner performance remain unverified.

@@ -21,7 +21,7 @@ describe("a stalled write that lands after a takeover is rejected", () => {
   });
 
   test("the stalled holder reports lost, and the successor's history is intact", async () => {
-    const base = createFilesystemStorage(join(dir, "stall"));
+    const base = createFilesystemStorage(join(dir, "stall"), "stall/prod");
     const ns = "stall/prod";
     let clockMs = Date.parse("2026-11-28T10:00:00Z");
     const now = () => new Date(clockMs);

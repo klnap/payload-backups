@@ -7,6 +7,8 @@ import { normalizeCronExpression } from "../scheduler/cron.js";
 const exec = promisify(execFile);
 const CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1";
 const BUN_SHA = "0c5077e51419868618aeaa5fe8019c62421857d6";
+// Render Actions syntax literally without confusing it for JavaScript interpolation.
+const actionsExpression = (expression: string): string => ["$", "{{ ", expression, " }}"].join("");
 
 export type GenerateGitHubActionsWorkflowOptions = {
   repositoryRoot?: string;
@@ -14,6 +16,7 @@ export type GenerateGitHubActionsWorkflowOptions = {
   workflowName?: string;
   workflowPath?: string;
   scheduleCron?: string;
+  runner?: string;
 };
 
 export type GenerateGitHubActionsWorkflowResult = {
@@ -53,12 +56,17 @@ const gitRoot = async (start: string) => {
   }
 };
 
-const workflowContents = (appDirectory: string, installDirectory: string, scheduleCron: string) => {
+const workflowContents = (
+  appDirectory: string,
+  installDirectory: string,
+  scheduleCron: string,
+  runner: "ubuntu-24.04" | "ubuntu-latest",
+) => {
   const workdir = appDirectory === "." ? "." : "./" + appDirectory;
   const installDir = installDirectory === "." ? "." : "./" + installDirectory;
   return [
     "name: Payload database backup",
-    "run-name: Payload backup ${{ inputs.request_id || github.run_id }}",
+    `run-name: Payload backup ${actionsExpression("inputs.request_id || github.run_id")}`,
     "",
     "on:",
     "  schedule:",
@@ -69,13 +77,17 @@ const workflowContents = (appDirectory: string, installDirectory: string, schedu
     "        description: Stable request identifier; leave empty for a GitHub-generated identifier",
     "        required: false",
     "        type: string",
+    "      retention:",
+    "        description: Optional retention JSON supplied by a Payload-dispatched run",
+    "        required: false",
+    "        type: string",
     "",
     "permissions:",
     "  contents: read",
     "",
     "jobs:",
     "  backup:",
-    "    runs-on: ubuntu-24.04",
+    `    runs-on: ${runner}`,
     "    if: (github.event_name != 'schedule' || vars.PAYLOAD_BACKUPS_GITHUB_SCHEDULE == 'enabled') && (github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))",
     "    steps:",
     "      - uses: actions/checkout@" + CHECKOUT_SHA + " # v7.0.1",
@@ -87,7 +99,7 @@ const workflowContents = (appDirectory: string, installDirectory: string, schedu
     "      - name: Install PostgreSQL 18 client",
     "        run: |",
     "          sudo apt-get update",
-    "          sudo apt-get install --yes ca-certificates curl gnupg",
+    "          sudo apt-get install --yes ca-certificates curl gnupg age",
     "          sudo install -d /usr/share/postgresql-common/pgdg",
     "          sudo curl --fail --silent --show-error --location https://www.postgresql.org/media/keys/ACCC4CF8.asc --output /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc",
     "          fingerprint=$(gpg --show-keys --with-colons /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc | awk -F: '$1 == \"fpr\" { print $10; exit }')",
@@ -108,17 +120,18 @@ const workflowContents = (appDirectory: string, installDirectory: string, schedu
     "        working-directory: " + JSON.stringify(installDir),
     "      - name: Create R2 backup",
     "        env:",
-    "          PAYLOAD_BACKUPS_DATABASE_URL: ${{ secrets.PAYLOAD_BACKUPS_DATABASE_URL }}",
-    "          PAYLOAD_BACKUPS_R2_ACCOUNT_ID: ${{ secrets.PAYLOAD_BACKUPS_R2_ACCOUNT_ID }}",
-    "          PAYLOAD_BACKUPS_R2_BUCKET: ${{ secrets.PAYLOAD_BACKUPS_R2_BUCKET }}",
-    "          PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID: ${{ secrets.PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID }}",
-    "          PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY: ${{ secrets.PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY }}",
-    "          PAYLOAD_BACKUPS_NAMESPACE: ${{ vars.PAYLOAD_BACKUPS_NAMESPACE }}",
-    "          PAYLOAD_BACKUPS_MAX_BYTES: ${{ vars.PAYLOAD_BACKUPS_MAX_BYTES }}",
-    "          PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS: ${{ secrets.PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS }}",
-    "          PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY: ${{ vars.PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY }}",
-    "          PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY: ${{ secrets.PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY }}",
-    "          BACKUP_REQUEST_ID: ${{ inputs.request_id || github.run_id }}",
+    `          PAYLOAD_BACKUPS_DATABASE_URL: ${actionsExpression("secrets.PAYLOAD_BACKUPS_DATABASE_URL")}`,
+    `          PAYLOAD_BACKUPS_R2_ACCOUNT_ID: ${actionsExpression("secrets.PAYLOAD_BACKUPS_R2_ACCOUNT_ID")}`,
+    `          PAYLOAD_BACKUPS_R2_BUCKET: ${actionsExpression("secrets.PAYLOAD_BACKUPS_R2_BUCKET")}`,
+    `          PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID: ${actionsExpression("secrets.PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID")}`,
+    `          PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY: ${actionsExpression("secrets.PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY")}`,
+    `          PAYLOAD_BACKUPS_NAMESPACE: ${actionsExpression("vars.PAYLOAD_BACKUPS_NAMESPACE")}`,
+    `          PAYLOAD_BACKUPS_RETENTION: ${actionsExpression("inputs.retention || vars.PAYLOAD_BACKUPS_RETENTION")}`,
+    `          PAYLOAD_BACKUPS_MAX_BYTES: ${actionsExpression("vars.PAYLOAD_BACKUPS_MAX_BYTES")}`,
+    `          PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS: ${actionsExpression("secrets.PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS")}`,
+    `          PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY: ${actionsExpression("vars.PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY")}`,
+    `          PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY: ${actionsExpression("secrets.PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY")}`,
+    `          BACKUP_REQUEST_ID: ${actionsExpression("inputs.request_id || github.run_id")}`,
     '        run: bun run payload-backups create --occurrence-key "$BACKUP_REQUEST_ID"',
     "        working-directory: " + JSON.stringify(workdir),
     "",
@@ -177,7 +190,13 @@ export const generateGitHubActionsWorkflow = async (
   const destination = assertInside(root, normalized, "Workflow path");
   await assertNoSymlink(root, destination);
   const scheduleCron = normalizeCronExpression(options.scheduleCron ?? "17 3 * * *");
-  const content = workflowContents(appRelative, installDirectory, scheduleCron);
+  const runner = options.runner ?? "ubuntu-24.04";
+  if (runner !== "ubuntu-24.04" && runner !== "ubuntu-latest") {
+    throw new Error(
+      "Runner must be ubuntu-24.04 or ubuntu-latest; ubuntu-slim cannot install the required PostgreSQL tools without elevated privileges.",
+    );
+  }
+  const content = workflowContents(appRelative, installDirectory, scheduleCron, runner);
   await mkdir(dirname(destination), { recursive: true });
   try {
     await writeFile(destination, content, { encoding: "utf8", flag: "wx", mode: 0o644 });

@@ -65,7 +65,7 @@ suite("admin endpoints enforce access in every operation", () => {
     const url = new URL(ADMIN_URL);
     url.pathname = `/${databaseName}`;
     workDir = await mkdtemp(join(tmpdir(), "payload-backups-admin-"));
-    const fs = createFilesystemStorage(join(workDir, "storage"));
+    const fs = createFilesystemStorage(join(workDir, "storage"), NS);
     storage = {
       ...fs,
       delete: (key) =>
@@ -76,8 +76,9 @@ suite("admin endpoints enforce access in every operation", () => {
         connectionString: url.toString(),
         plugins: [
           backups({
-            storage,
-            namespace: NS,
+            storage: { ...storage, namespace: NS },
+            retention: { daily: 0, weekly: 0, monthly: 0 },
+
             access: { manage: isAdmin, download: isAdmin },
           }),
         ],
@@ -142,6 +143,7 @@ suite("admin endpoints enforce access in every operation", () => {
     expect(status.storage.engine).toBe("postgres");
     expect(status.usage.maxBytes).toBeNull();
     expect(status.encryption).toBe("not configured");
+    expect(status.retention.policy).toEqual({ daily: 0, weekly: 0, monthly: 0 });
     expect(status.access).toEqual({ manage: true, download: true });
   });
 
@@ -158,6 +160,7 @@ suite("admin endpoints enforce access in every operation", () => {
       id,
       createdAt: "2026-11-28T02:00:00.000Z",
       bytes: 100,
+      retentionPolicy: { daily: 0, weekly: 0, monthly: 0 },
     });
     const refused = await endpoint!.handler(withId(["admin"]));
     expect(refused.status).toBe(409);
@@ -177,13 +180,16 @@ suite("admin endpoints enforce access in every operation", () => {
   const deleteRoute = () => routeOf("/payload-backups/snapshots/:id/delete", "post");
   const checkRoute = () => routeOf("/payload-backups/snapshots/:id/delete-check", "get");
   const listedIds = async () =>
-    (await listSnapshots({ storage, namespace: NS })).completed.map((r) => r.manifest.snapshotId);
+    (await listSnapshots({ storage: { ...storage, namespace: NS } })).completed.map(
+      (r) => r.manifest.snapshotId,
+    );
   const commit = (iso: string, extra: { pinned?: boolean } = {}) =>
     writeSyntheticSnapshot(storage, workDir, {
       namespace: NS,
       id: snapshotIdAt(iso),
       createdAt: iso.replace("Z", ".000Z"),
       bytes: 100,
+      retentionPolicy: { daily: 0, weekly: 0, monthly: 0 },
       ...extra,
     });
 
@@ -266,7 +272,8 @@ suite("admin endpoints enforce access in every operation", () => {
   test("a partial delete reports the ID and leftovers, unlists the snapshot, and resumes on retry", async () => {
     const id = snapshotIdAt("2028-06-03T00:00:00Z");
     await commit("2028-06-03T00:00:00Z");
-    const totalBefore = (await listSnapshots({ storage, namespace: NS })).totalBytes;
+    const totalBefore = (await listSnapshots({ storage: { ...storage, namespace: NS } }))
+      .totalBytes;
 
     failingKey = `${NS}/snapshots/${id}/database.dump`;
     const failed = await deleteRoute().handler(requestFor(id, ["admin"]));
@@ -277,14 +284,51 @@ suite("admin endpoints enforce access in every operation", () => {
     expect(body.error).toContain("Run delete");
     expect(await listedIds()).not.toContain(id);
     // Nothing was removed, so the budget total has not dropped yet.
-    expect((await listSnapshots({ storage, namespace: NS })).totalBytes).toBe(totalBefore);
+    expect((await listSnapshots({ storage: { ...storage, namespace: NS } })).totalBytes).toBe(
+      totalBefore,
+    );
 
     failingKey = "";
     const resumed = await deleteRoute().handler(requestFor(id, ["admin"]));
     expect(resumed.status).toBe(200);
     expect(await resumed.json()).toEqual({ deleted: id });
     expect(await listedIds()).not.toContain(id);
-    expect((await listSnapshots({ storage, namespace: NS })).totalBytes).toBeLessThan(totalBefore);
+    expect(
+      (await listSnapshots({ storage: { ...storage, namespace: NS } })).totalBytes,
+    ).toBeLessThan(totalBefore);
     expect((await checkRoute().handler(requestFor(id, ["admin"]))).status).toBe(404);
+  });
+
+  test("Admin retention preview and snapshot labels use the configured policy", async () => {
+    const dates = [
+      "2040-01-01T00:00:00Z",
+      "2040-01-02T00:00:00Z",
+      "2040-01-03T00:00:00Z",
+      "2040-01-04T00:00:00Z",
+      "2040-01-05T00:00:00Z",
+    ];
+    for (const date of dates) await commit(date);
+    const targetIds = dates.map((date) => snapshotIdAt(date));
+    const expectedDeleted = targetIds.slice(0, 2);
+
+    const preview = await previewCleanup(payload, { req: reqFor(["admin"]) });
+    expect(
+      preview.remove
+        .map(({ snapshotId }) => snapshotId)
+        .filter((id) => targetIds.includes(id))
+        .sort(),
+    ).toEqual(expectedDeleted.sort());
+
+    const page = await snapshotPage(reqFor(["admin"]), null, 50);
+    for (const item of page.items.filter(({ id }) => targetIds.includes(id))) {
+      expect(item.retention).toEqual(
+        expectedDeleted.includes(item.id) ? ["removal-candidate"] : ["recent"],
+      );
+    }
+    const status = await backupStatus(reqFor(["admin"]));
+    expect(status.retention.policy).toEqual({ daily: 0, weekly: 0, monthly: 0 });
+    expect(status.retention.retainedSnapshots).toBe(
+      (await listedIds()).length - preview.remove.length,
+    );
   });
 });

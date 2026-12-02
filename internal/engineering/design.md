@@ -1,4 +1,6 @@
-# Supported integration scope
+# Historical integration scope (2026-11-29)
+
+This record predates the current candidate. Current hosted R2 verification is blocked, and hosted GitHub Actions execution has not been performed.
 
 This status document records the first-party integration scope. Implementation details and operator procedures live in
 the linked guides.
@@ -12,8 +14,8 @@ the linked guides.
 
 The package keeps generic database, storage, scheduler and executor adapter contracts for custom integrations. Retention, capacity
 management, encryption, notifications, Admin UI, CLI and restore safeguards are included. See
-[requirements evidence](requirements-evidence.md), [database compatibility](database-compatibility.md),
-[R2 verification](r2.md), and [Cloudflare deployment](cloudflare-deployment.md).
+[requirements evidence](requirements-evidence.md), [database and restore limits](../../docs/recovery.md),
+[R2 verification](r2.md), and [deployment guide](../../docs/deployment.md).
 
 ## Live verification limits
 

@@ -11,6 +11,8 @@ import {
   localBackupExecutor,
 } from "../core/executor.js";
 import type { ManifestSigningOptions } from "../core/manifest.js";
+import { normalizeRetentionPolicy, type RetentionPolicy } from "../core/retention.js";
+import { defineBackupTriggerProvider, type BackupTriggerProvider } from "../core/scheduler.js";
 import { assertNamespace, type BackupStorageAdapter } from "../core/storage.js";
 import { parseRecipients } from "../encryption/age.js";
 import { BACKUP_JOB_QUEUE } from "../scheduler/payload.js";
@@ -26,18 +28,18 @@ export type BackupsPluginOptions = {
   enabled?: boolean;
   /** Required when enabled. */
   storage?: BackupStorageAdapter;
-  /** Required when enabled. Lowercase segments separated by "/", for example "acme/production". */
-  namespace?: string;
   /** Explicit database source. PostgreSQL overrides must match Payload's configured database. */
   database?: { connectionString: string };
   /** Defaults to the first-party PostgreSQL adapter. Custom adapters require an explicit database source. */
   databaseAdapter?: BackupDatabaseAdapter;
+  /** Calendar retention; omitted fields use the package defaults. */
+  retention?: RetentionPolicy;
   /** Five-field cron in UTC. Requires `jobs.autoRun` in the Payload config. */
   schedule?: { cron: string };
   /**
    * Encrypts each artifact with age before upload. Public keys only: the backup runner never needs a
    * private key. Include a recovery recipient whose identity is kept outside the application.
-   * Omitted means unencrypted artifacts, as before. See docs/encryption.md.
+   * Omitted means unencrypted artifacts. See the recovery guide for key handling.
    */
   encryption?: { recipients: string[] };
   /** Authenticate manifests independently of the storage account. */
@@ -49,6 +51,8 @@ export type BackupsPluginOptions = {
   scheduler?: { secret: string };
   /** Runs backup requests locally by default, or dispatches them through a remote executor. */
   executor?: BackupExecutorAdapter;
+  /** Optional open trigger provider. Native providers generate OS/GitHub configuration; event-driven providers may invoke execution. */
+  trigger?: BackupTriggerProvider;
   /**
    * Declares the one owner of recurring executions. Use github-actions when the generated workflow
    * contains a schedule; it cannot be combined with Payload or Cloudflare scheduling.
@@ -64,14 +68,15 @@ export type BackupsPluginOptions = {
 
 export type ResolvedBackupsOptions = {
   storage: BackupStorageAdapter;
-  namespace: string;
   database?: { connectionString: string };
   databaseAdapter: BackupDatabaseAdapter;
+  retention: Required<RetentionPolicy>;
   schedule?: { cron: string };
   encryption?: { recipients: string[] };
   manifestSigning?: ManifestSigningOptions;
   access: { manage?: BackupAccessFunction; download?: BackupAccessFunction };
   executor: BackupExecutorAdapter;
+  triggerProvider?: BackupTriggerProvider;
   scheduleSource?: "payload" | "cloudflare-worker" | "github-actions";
 };
 
@@ -94,7 +99,9 @@ export const assertCron = (cron: string): void => {
   const shape = `payload-backups: schedule.cron "${cron}" must have five fields: minute hour day-of-month month day-of-week (UTC).`;
   if (fields.length !== 5) throw new Error(shape);
   fields.forEach((field, index) => {
-    const [name, min, max] = CRON_FIELDS[index]!;
+    const fieldDefinition = CRON_FIELDS[index];
+    if (!fieldDefinition) throw new Error(shape);
+    const [name, min, max] = fieldDefinition;
     if (field === "*") return;
     for (const part of field.split(",")) {
       const match = CRON_PART.exec(part);
@@ -103,12 +110,11 @@ export const assertCron = (cron: string): void => {
           `payload-backups: schedule.cron ${name} "${part}" is not supported. Use numbers, ranges a-b, lists, steps */n, or *.`,
         );
       }
-      const [start, end] =
-        match[1] === "*"
-          ? [min, max]
-          : match[1]!.includes("-")
-            ? (match[1]!.split("-").map(Number) as [number, number])
-            : [Number(match[1]), Number(match[1])];
+      const value = match[1];
+      if (value === undefined) throw new Error(shape);
+      const range = value.split("-").map(Number);
+      const start = value === "*" ? min : (range[0] ?? Number.NaN);
+      const end = value === "*" ? max : (range[1] ?? range[0] ?? Number.NaN);
       if (start < min || end > max || start > end) {
         throw new Error(
           `payload-backups: schedule.cron ${name} "${part}" is out of range ${min}-${max} or reversed.`,
@@ -162,12 +168,11 @@ export const resolveBackupsOptions = (
       "payload-backups: storage is required when the plugin is enabled. Pass a storage adapter, for example cloudflareR2BackupStorage(...), or set enabled: false.",
     );
   }
-  if (!options.namespace) {
-    throw new Error(
-      'payload-backups: namespace is required. Use a stable identifier such as "acme/production".',
-    );
+  if (!options.storage.namespace) {
+    throw new Error("payload-backups: storage.namespace is required.");
   }
-  assertNamespace(options.namespace);
+  assertNamespace(options.storage.namespace);
+  const retention = normalizeRetentionPolicy(options.retention);
   const databaseAdapter = options.databaseAdapter ?? postgresBackupDatabase;
   assertDatabaseAdapter(databaseAdapter);
   if (databaseAdapter.engine !== "postgres" && !options.database) {
@@ -196,6 +201,9 @@ export const resolveBackupsOptions = (
     }
   }
   const executor = defineBackupExecutor(options.executor ?? localBackupExecutor());
+  const triggerProvider = options.trigger
+    ? defineBackupTriggerProvider(options.trigger)
+    : undefined;
   if (executor.databaseEngines && !executor.databaseEngines.includes(databaseAdapter.engine)) {
     throw new Error(
       `payload-backups: executor "${executor.name}" does not support the ${databaseAdapter.engine} database adapter.`,
@@ -231,11 +239,12 @@ export const resolveBackupsOptions = (
   }
   return {
     storage: options.storage,
-    namespace: options.namespace,
     database: options.database,
     databaseAdapter,
+    retention,
     schedule: options.schedule,
     executor,
+    triggerProvider,
     scheduleSource,
     encryption: options.encryption && {
       recipients: parseRecipients(options.encryption.recipients),

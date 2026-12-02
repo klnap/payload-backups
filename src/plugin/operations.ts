@@ -42,7 +42,7 @@ const occurrenceMarker = (namespace: string, key: string, suffix = "") =>
 const assertCoordinationSafe = (storage: ResolvedBackupsOptions["storage"]): void => {
   if (storage.coordinationSafe !== true) {
     throw new Error(
-      `payload-backups: storage "${storage.name}" does not guarantee coordination safety, so backups are refused. See docs/coordination.md.`,
+      `payload-backups: storage "${storage.name}" does not guarantee coordination safety, so backups are refused. See the recovery guide at https://github.com/klnap/payload-backups/blob/main/docs/recovery.md.`,
     );
   }
 };
@@ -108,14 +108,13 @@ export const runBackup = async (
 ): Promise<BackupRunResult> => {
   return runBackupOccurrence({
     storage: options.storage,
-    namespace: options.namespace,
     occurrenceKey: options.occurrenceKey,
     run: (onWarning) =>
       createSnapshot(
         {
           storage: options.storage,
-          namespace: options.namespace,
           databaseAdapter: options.databaseAdapter,
+          retention: options.retention,
           encryption: options.encryption,
           manifestSigning: options.manifestSigning,
           onWarning,
@@ -135,9 +134,9 @@ export const acceptDispatch = async (
   options: ResolvedBackupsOptions,
   occurrence: OccurrenceDispatch,
 ): Promise<"accepted" | "duplicate"> => {
-  if (occurrence.namespace !== options.namespace) {
+  if (occurrence.namespace !== options.storage.namespace) {
     throw new Error(
-      `payload-backups: dispatch names namespace "${occurrence.namespace}", but this installation uses "${options.namespace}".`,
+      `payload-backups: dispatch names namespace "${occurrence.namespace}", but this installation uses "${options.storage.namespace}".`,
     );
   }
   assertCoordinationSafe(options.storage);
@@ -145,7 +144,7 @@ export const acceptDispatch = async (
   // occurrence. Both map to one key so the two schedulers cannot run the same instant twice.
   const instant = occurrence.key.slice(occurrence.key.indexOf("@") + 1);
   const occurrenceKey = `schedule:${instant}`;
-  const queued = occurrenceMarker(options.namespace, occurrenceKey, ".queued");
+  const queued = occurrenceMarker(options.storage.namespace, occurrenceKey, ".queued");
   if (!(await createQueuedMarker(options.storage, queued))) return "duplicate";
   try {
     await payload.jobs.queue({
@@ -195,7 +194,11 @@ export const queueBackup = async (
   await assertAllowed(args.req, options.access.manage);
   if (options.executor.mode === "remote") {
     const requestId = `manual:${randomUUID()}`;
-    const request = { requestId, trigger: "manual" as const };
+    const request: BackupExecutionRequest = {
+      requestId,
+      trigger: "manual",
+      retention: options.retention,
+    };
     const execution = await dispatchRemote(options, request, () =>
       options.executor.execute(request, () =>
         runBackupReported(payload, { ...options, occurrenceKey: requestId }),
@@ -222,23 +225,29 @@ export const executeBackup = async (
   const request: BackupExecutionRequest = {
     requestId: options.occurrenceKey,
     trigger: options.trigger,
+    retention: options.retention,
   };
   const runLocally = () =>
     runBackupReported(payload, { ...options, occurrenceKey: options.occurrenceKey });
-  if (options.executor.mode !== "remote") return options.executor.execute(request, runLocally);
-  return dispatchRemote(options, request, () => options.executor.execute(request, runLocally));
+  const execute = () =>
+    options.executor.mode !== "remote"
+      ? options.executor.execute(request, runLocally)
+      : dispatchRemote(options, request, () => options.executor.execute(request, runLocally));
+  return options.triggerProvider?.invoke
+    ? options.triggerProvider.invoke(request, execute)
+    : execute();
 };
 
 const executionKeys = (options: ResolvedBackupsOptions, requestId: string) => {
   const digest = createHash("sha256").update(requestId).digest("hex");
   return {
-    claim: options.namespace + "/executions/" + digest + ".json",
-    result: options.namespace + "/executions/" + digest + ".result.json",
+    claim: options.storage.namespace + "/executions/" + digest + ".json",
+    result: options.storage.namespace + "/executions/" + digest + ".result.json",
   };
 };
 
 const latestExecutionKey = (options: ResolvedBackupsOptions) =>
-  options.namespace + "/executions/latest.json";
+  options.storage.namespace + "/executions/latest.json";
 
 const writeLatestExecution = async (
   options: ResolvedBackupsOptions,
@@ -463,8 +472,8 @@ export const listBackups = async (
 /** Snapshot access context. Both paths use the resolved storage and namespace. */
 const contextOf = (options: ResolvedBackupsOptions) => ({
   storage: options.storage,
-  namespace: options.namespace,
   databaseAdapter: options.databaseAdapter,
+  retention: options.retention,
   manifestSigning: options.manifestSigning,
 });
 
@@ -488,7 +497,7 @@ export const runBackupReported = async (
     await reportIncident(
       payload,
       options.storage,
-      options.namespace,
+      options.storage.namespace,
       "backup-failed",
       "The backup run failed. Check the Payload job log for the error.",
     );
@@ -496,7 +505,7 @@ export const runBackupReported = async (
       await reportIncident(
         payload,
         options.storage,
-        options.namespace,
+        options.storage.namespace,
         "capacity-exceeded",
         "No snapshot is eligible for removal, so the next backup does not fit the storage budget.",
       );
@@ -507,12 +516,12 @@ export const runBackupReported = async (
     await resolveIncident(
       payload,
       options.storage,
-      options.namespace,
+      options.storage.namespace,
       "backup-failed",
       "A backup committed again.",
     );
     // The snapshot is committed; a notification problem must not change that outcome.
-    await notifyBackupCompleted(payload, options.namespace, result.snapshotId).catch(
+    await notifyBackupCompleted(payload, options.storage.namespace, result.snapshotId).catch(
       () => undefined,
     );
   }
@@ -534,7 +543,7 @@ export const verifyBackup = async (
     await resolveIncident(
       payload,
       options.storage,
-      options.namespace,
+      options.storage.namespace,
       "verification-failed",
       `Snapshot ${args.id} verified.`,
     );
@@ -544,7 +553,7 @@ export const verifyBackup = async (
       await reportIncident(
         payload,
         options.storage,
-        options.namespace,
+        options.storage.namespace,
         "verification-failed",
         `Snapshot ${args.id} failed verification. Inspect the namespace, then verify again.`,
       );
@@ -632,7 +641,7 @@ export const openBackupArtifact = async (
   if (!record) {
     throw new SnapshotError(
       "not-found",
-      `No committed snapshot ${args.id} in namespace ${options.namespace}.`,
+      `No committed snapshot ${args.id} in namespace ${options.storage.namespace}.`,
     );
   }
   const dir = await mkdtemp(join(tmpdir(), "payload-backups-download-"));

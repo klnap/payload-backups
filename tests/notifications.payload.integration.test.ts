@@ -43,7 +43,7 @@ suite("backup notifications through the Payload email path", () => {
   const suffix = randomBytes(4).toString("hex");
   const databaseName = `c_notify_${suffix}`;
   let payload: Payload;
-  const storage = createFilesystemStorage(mkdtempSync(join(tmpdir(), "pb-notify-")));
+  const storage = createFilesystemStorage(mkdtempSync(join(tmpdir(), "pb-notify-")), "test/notify");
   let sent: SentEmail[];
   let failNext: boolean;
   const adminReq = { user: { roles: ["admin"], collection: "users" } } as unknown as PayloadRequest;
