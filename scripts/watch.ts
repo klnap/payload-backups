@@ -46,10 +46,10 @@ async function build() {
   if (
     !files.includes("index.js") ||
     !files.includes("index.d.ts") ||
-    !files.some((file) => file.startsWith("admin/"))
+    !files.includes("cli/index.js")
   ) {
     throw new Error(
-      "TypeScript did not produce the expected runtime, declarations, and Admin UI outputs.",
+      "TypeScript did not produce the expected runtime, declarations, and CLI outputs.",
     );
   }
   await mkdir(output, { recursive: true });

@@ -1,7 +1,7 @@
 {
   "name": "@klnap/payload-backups",
   "version": "0.2.0",
-  "description": "Database-aware, recovery-first backups for Payload CMS: native dumps, immutable snapshots, GFS retention, capacity budgets and a standalone restore CLI.",
+  "description": "Headless PostgreSQL backups for Payload CMS with independent execution, configurable retention, integrity verification, encryption, and disaster recovery.",
   "type": "module",
   "private": false,
   "sideEffects": false,
@@ -9,24 +9,19 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./cloudflare-worker": {
-      "types": "./dist/cloudflare/worker.d.ts",
-      "import": "./dist/cloudflare/worker.js"
-    },
-    "./admin": {
-      "types": "./dist/admin/view.d.ts",
-      "import": "./dist/admin/view.js"
     }
   },
   "types": "./dist/index.d.ts",
   "bin": {
-    "payload-backups": "./dist/cli/index.js"
+    "payload-backups": "dist/cli/index.js"
   },
   "files": [
     "dist",
     "README.md",
+    "AGENTS.md",
     "CHANGELOG.md",
+    "PERFORMANCE.md",
+    "SECURITY.md",
     "LICENSE"
   ],
   "engines": {
@@ -68,8 +63,7 @@
     "format": "biome format .",
     "format:write": "biome format --write .",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "PAYLOAD_BACKUPS_REQUIRE_TOOLS=1 bun test --timeout 120000 --path-ignore-patterns \"tests/worker*\"",
-    "test:worker": "node --import ./workers/backups/test/register.mjs --test tests/worker-runtime.test.ts",
+    "test": "PAYLOAD_BACKUPS_REQUIRE_TOOLS=1 bun test --timeout 120000",
     "verify:package": "publint --strict && attw --profile esm-only --pack .",
     "check": "bun run format && bun run lint && bun run typecheck && bun run test && bun run build && bun run verify:package",
     "prepublishOnly": "node -e \"if (require('./package.json').private) throw new Error('This package is private and cannot be published')\"",
@@ -82,28 +76,23 @@
     "@biomejs/biome": "2.6.8",
     "@changesets/cli": "3.0.3",
     "@payloadcms/db-postgres": "3.94.2",
-    "@payloadcms/next": "3.94.2",
-    "@payloadcms/ui": "3.94.2",
     "@types/bun": "1.4.5",
     "@types/node": "^22",
-    "@types/react": "19.2.14",
-    "npm": "12.2.3",
     "payload": "3.94.2",
     "publint": "0.3.25",
-    "react": "19.2.9",
-    "react-dom": "19.2.9",
-    "typescript": "7.0.2",
-    "wrangler": "4.168.0"
+    "typescript": "7.0.2"
   },
   "peerDependencies": {
-    "@payloadcms/next": "3.94.2",
-    "@payloadcms/ui": "3.94.2",
-    "payload": "~3.94.2",
-    "react": "~19.2.9 || ^19.3.1",
-    "react-dom": "~19.2.9 || ^19.3.1"
+    "payload": "~3.94.2"
   },
   "peerDependenciesMeta": {},
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1177.0"
-  }
+  },
+  "main": "dist/index.js",
+  "directories": {
+    "example": "example",
+    "test": "tests"
+  },
+  "author": ""
 }

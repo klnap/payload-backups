@@ -17,7 +17,7 @@ test("filesystem storage refuses keys that traverse a symlink", async () => {
   await writeFile(source, "new object");
   await symlink(outside, join(root, "namespace"));
   await symlink(join(outside, "victim"), join(root, "safe", "linked"));
-  const storage = createFilesystemStorage(root);
+  const storage = createFilesystemStorage(root, "test/migrated");
 
   try {
     await expect(storage.delete("namespace/victim")).rejects.toMatchObject({ code: "invalid-key" });

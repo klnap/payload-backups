@@ -4,6 +4,24 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Verify an existing npm publication without publishing or writing release metadata
+        required: false
+        type: boolean
+        default: false
+      verify_version:
+        description: Existing package version to verify (verify-only mode)
+        required: false
+        type: string
+      verify_source_sha:
+        description: Exact source commit expected by the release tag (verify-only mode)
+        required: false
+        type: string
+      verify_tarball_sha512:
+        description: SHA-512 hex digest of the immutable packed tarball (verify-only mode)
+        required: false
+        type: string
 
 permissions: {}
 
@@ -32,9 +50,72 @@ jobs:
       - uses: changesets/action/select-mode@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         id: mode
 
+  verify-existing-publication:
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_only == true && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - run: bun install --frozen-lockfile --ignore-scripts
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+
+      - name: Record Node and external npm toolchain versions
+        run: |
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
+
+      - name: Verify existing npm publication and source commit without mutation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFY_VERSION: ${{ inputs.verify_version }}
+          VERIFY_SOURCE_SHA: ${{ inputs.verify_source_sha }}
+          VERIFY_TARBALL_SHA512: ${{ inputs.verify_tarball_sha512 }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
+          import { mkdtempSync, readFileSync } from "node:fs";
+          import os from "node:os";
+          import path from "node:path";
+          const version = process.env.VERIFY_VERSION;
+          const sourceSha = process.env.VERIFY_SOURCE_SHA;
+          const sha512 = process.env.VERIFY_TARBALL_SHA512;
+          if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) throw new Error("verify_version must be an exact semver version.");
+          if (!/^[a-f0-9]{40}$/.test(sourceSha ?? "")) throw new Error("verify_source_sha must be a 40-character commit SHA.");
+          if (!/^[a-f0-9]{128}$/.test(sha512 ?? "")) throw new Error("verify_tarball_sha512 must be 128 lowercase hex characters.");
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          const spec = `${pkg.name}@${version}`;
+          const integrity = JSON.parse(execFileSync("npm", ["view", spec, "dist.integrity", "--json"], { encoding: "utf8" }));
+          const expected = `sha512-${Buffer.from(sha512, "hex").toString("base64")}`;
+          if (!String(integrity).split(/\s+/).includes(expected)) throw new Error(`npm integrity for ${spec} does not match the supplied tarball SHA-512.`);
+          const attestations = JSON.parse(execFileSync("npm", ["view", spec, "dist.attestations", "--json"], { encoding: "utf8" }));
+          if (!attestations) throw new Error(`npm has no provenance attestations for ${spec}.`);
+          const consumer = mkdtempSync(path.join(os.tmpdir(), "npm-release-verify-only-"));
+          execFileSync("npm", ["install", "--prefix", consumer, "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", spec], { stdio: "inherit" });
+          execFileSync("npm", ["audit", "signatures", "--prefix", consumer], { stdio: "inherit" });
+          const commit = JSON.parse(execFileSync("gh", ["api", `repos/${process.env.GITHUB_REPOSITORY}/commits/${sourceSha}`], { encoding: "utf8" }));
+          if (commit.sha !== sourceSha) throw new Error(`GitHub could not verify source commit ${sourceSha}.`);
+          console.log(`Verified existing ${spec}, artifact SHA-512, npm signatures and provenance, and source commit ${sourceSha}. This read-only check does not create or validate the v${version} tag or GitHub Release.`);
+          NODE
+
   version:
     needs: prepare
-    if: needs.prepare.outputs.mode == 'version'
+    if: needs.prepare.outputs.mode == 'version' && inputs.verify_only != true
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -53,8 +134,8 @@ jobs:
     env:
       PAYLOAD_BACKUPS_TEST_POSTGRES_URL: postgresql://payload_backups:payload-backups-ci-only@localhost:5432/payload_backups?sslmode=disable
     permissions:
-      contents: write
-      pull-requests: write
+      contents: write # Changesets creates the version PR and updates release files.
+      pull-requests: write # Changesets opens and updates the version PR.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,6 +161,19 @@ jobs:
           echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
           test "$(/usr/lib/postgresql/18/bin/pg_dump --version | sed -E 's/.* ([0-9]+)\..*/\1/')" = "18"
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+
+      - name: Record Node and external npm toolchain versions
+        run: |
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
+
       - uses: changesets/action/version@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           github-token: ${{ github.token }}
@@ -90,7 +184,7 @@ jobs:
 
   pack:
     needs: prepare
-    if: needs.prepare.outputs.mode == 'publish'
+    if: needs.prepare.outputs.mode == 'publish' && inputs.verify_only != true
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -112,6 +206,7 @@ jobs:
       contents: read
     outputs:
       pack-dir-artifact-id: ${{ steps.pack.outputs.pack-dir-artifact-id }}
+      tarball-sha512: ${{ steps.verify-release-artifact.outputs.tarball-sha512 }}
       source-sha: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -140,13 +235,16 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 24.22.3
           package-manager-cache: false
 
-      - name: Use the pinned npm CLI
+      - name: Record Node and external npm toolchain versions
         run: |
-          echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
-          test "$(./node_modules/.bin/npm --version)" = "12.2.3"
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
 
       - name: Check release identity before packing
         env:
@@ -159,6 +257,15 @@ jobs:
           if (!pkg.name || pkg.name.endsWith("/package-name")) throw new Error("Set the final npm package name.");
           if (pkg.repository?.url !== `git+${process.env.EXPECTED_REPOSITORY}`) throw new Error("package.json repository.url must match this GitHub repository.");
           if (pkg.publishConfig?.access !== "public" || pkg.publishConfig?.registry !== "https://registry.npmjs.org/") throw new Error("Publishing must target the public npm registry.");
+          if (pkg.name === "@klnap/payload-backups" && pkg.version !== "0.2.0") {
+            const readme = readFileSync("README.md", "utf8");
+            if (/^> \*\*Pre-release:\*\*/m.test(readme) || /Wait for the next release before using it from npm\./.test(readme)) {
+              throw new Error("Remove the temporary candidate warning from README.md before publishing a version after 0.2.0.");
+            }
+            if (/The registry's published version is `0\.2\.0`|repository candidate|pending release plan proposes `0\.3\.0`|package metadata still says `0\.2\.0`/i.test(readme)) {
+              throw new Error("Update README.md to describe the published package before preparing a release after 0.2.0.");
+            }
+          }
           NODE
 
       - run: bun run check
@@ -188,6 +295,7 @@ jobs:
           path: ${{ runner.temp }}/changesets-pack
 
       - name: Verify the exact packed release artifact
+        id: verify-release-artifact
         env:
           PACK_DIR: ${{ runner.temp }}/changesets-pack
           EXPECTED_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}.git
@@ -195,26 +303,38 @@ jobs:
           node --input-type=module <<'NODE'
           import { createHash } from "node:crypto";
           import { execFileSync } from "node:child_process";
-          import { readFileSync } from "node:fs";
+          import { appendFileSync, lstatSync, readFileSync, realpathSync } from "node:fs";
           import path from "node:path";
-          const root = process.env.PACK_DIR;
+          const root = path.resolve(process.env.PACK_DIR);
           const plan = JSON.parse(readFileSync(path.join(root, "publish-plan.json"), "utf8"));
           const releases = plan.plan.flat().filter((release) => release.kind === "publish");
           if (releases.length !== 1) throw new Error(`Expected one package tarball, found ${releases.length}.`);
           const release = releases[0];
-          const tarball = path.join(root, release.tarball.path);
+          const tarball = path.resolve(root, release.tarball.path);
+          const realRoot = realpathSync(root);
+          const realTarball = realpathSync(tarball);
+          if (!realTarball.startsWith(`${realRoot}${path.sep}`) || lstatSync(tarball).isSymbolicLink()) {
+            throw new Error("Publish plan tarball path is invalid.");
+          }
           const bytes = readFileSync(tarball);
           const integrity = `sha256-${createHash("sha256").update(bytes).digest("base64")}`;
           if (integrity !== release.tarball.integrity) throw new Error("Packed tarball integrity does not match Changesets publish plan.");
+          const tarballSha512 = createHash("sha512").update(bytes).digest("hex");
+          appendFileSync(process.env.GITHUB_OUTPUT, `tarball-sha512=${tarballSha512}\n`);
+          appendFileSync(
+            process.env.GITHUB_STEP_SUMMARY,
+            `### Immutable release artifact\n\n- Package: \`${release.name}@${release.version}\`\n- Source commit: \`${process.env.GITHUB_SHA}\`\n- Tarball SHA-512: \`${tarballSha512}\`\n\nUse these exact values with the Release workflow's read-only \`verify_only\` dispatch if npm publication succeeded but registry verification timed out.\n`,
+          );
           const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).trim().split("\n");
-          const allowed = new Set(["package/package.json", "package/README.md", "package/CHANGELOG.md", "package/LICENSE"]);
+          const allowed = new Set(["package/package.json", "package/README.md", "package/AGENTS.md", "package/CHANGELOG.md", "package/PERFORMANCE.md", "package/SECURITY.md", "package/LICENSE"]);
           if (files.some((file) => !allowed.has(file) && !file.startsWith("package/dist/"))) throw new Error(`Unexpected tarball file: ${files.find((file) => !allowed.has(file) && !file.startsWith("package/dist/"))}`);
-          for (const file of ["package/dist/index.js", "package/dist/index.d.ts", "package/dist/cloudflare/worker.js", "package/dist/admin/view.js", "package/dist/cli/index.js"]) {
+          for (const file of ["package/dist/index.js", "package/dist/index.d.ts", "package/dist/cli/index.js"]) {
             if (!files.includes(file)) throw new Error(`Missing tarball file: ${file}`);
           }
           if (files.some((file) => /package\/dist\/adapters\/database\/(d1|mongodb|sqlite)\./.test(file))) throw new Error("Deferred database adapter found in tarball.");
           const pkg = JSON.parse(execFileSync("tar", ["-xOf", tarball, "package/package.json"], { encoding: "utf8" }));
-          if (Object.keys(pkg.exports ?? {}).sort().join() !== [".", "./admin", "./cloudflare-worker"].sort().join()) throw new Error("Unexpected public exports.");
+          if (Object.keys(pkg.exports ?? {}).sort().join() !== ".") throw new Error("Unexpected public exports.");
+          if (files.some((file) => /package\/dist\/(admin\/|cloudflare\/worker|scheduler\/dispatch)/.test(file))) throw new Error("Archived Admin or Worker scheduler code found in tarball.");
           if (pkg.name !== release.name || pkg.version !== release.version) throw new Error("Tarball identity does not match the Changesets release plan.");
           if (pkg.repository?.url !== `git+${process.env.EXPECTED_REPOSITORY}`) throw new Error("Tarball repository does not match the source repository.");
           if (pkg.private === true || pkg.publishConfig?.access !== "public" || pkg.publishConfig?.registry !== "https://registry.npmjs.org/") throw new Error("Tarball publishing metadata is unsafe.");
@@ -223,9 +343,10 @@ jobs:
           }
           const consumer = path.join(process.env.RUNNER_TEMP, "release-consumer");
           execFileSync("mkdir", ["-p", consumer]);
-          execFileSync("npm", ["install", "--prefix", consumer, "--ignore-scripts", "--no-audit", "--no-fund", tarball], { stdio: "inherit" });
+          execFileSync("npm", ["install", "--prefix", consumer, "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", tarball], { stdio: "inherit" });
           const name = JSON.stringify(pkg.name);
           const fs = await import("node:fs/promises");
+          await fs.symlink(path.join(process.env.GITHUB_WORKSPACE, "node_modules/payload"), path.join(consumer, "node_modules/payload"), "dir");
           await fs.writeFile(path.join(consumer, "consumer.mts"), `import { selectRetention } from ${name};\nconst result: { keep: readonly unknown[]; prune: readonly string[] } = selectRetention([], { daily: 1 });\n// @ts-expect-error Retention counts must be numbers.\nselectRetention([], { daily: "1" });\nvoid result;\n`);
           await fs.writeFile(path.join(consumer, "consumer.mjs"), `import assert from "node:assert/strict";\nimport { DEFAULT_RETENTION_POLICY, selectRetention } from ${name};\nassert.deepEqual(selectRetention([]), { keep: [], prune: [] });\nassert.equal(DEFAULT_RETENTION_POLICY.daily, 14);\n`);
           await fs.writeFile(path.join(consumer, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", strict: true, noEmit: true, skipLibCheck: true, types: [] }, include: ["consumer.mts"] }));
@@ -236,12 +357,12 @@ jobs:
 
   publish:
     needs: [prepare, pack]
-    if: needs.prepare.outputs.mode == 'publish'
+    if: needs.prepare.outputs.mode == 'publish' && inputs.verify_only != true
     runs-on: ubuntu-24.04
     environment: npm
     permissions:
-      contents: write
-      id-token: write
+      contents: read
+      id-token: write # npm Trusted Publishing exchanges this job's OIDC identity.
     outputs:
       published: ${{ steps.publish.outputs.published }}
       published-packages: ${{ steps.publish.outputs.published-packages }}
@@ -261,13 +382,45 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 24.22.3
           package-manager-cache: false
 
-      - name: Use the pinned npm CLI
+      - name: Record Node and external npm toolchain versions
         run: |
-          echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
-          test "$(./node_modules/.bin/npm --version)" = "12.2.3"
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.pack.outputs.pack-dir-artifact-id }}
+          path: ${{ runner.temp }}/release-pack-verification
+
+      - name: Verify publication tarball SHA-512
+        env:
+          PACK_DIR: ${{ runner.temp }}/release-pack-verification
+          EXPECTED_SHA512: ${{ needs.pack.outputs.tarball-sha512 }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import { readFileSync, lstatSync, realpathSync } from "node:fs";
+          import path from "node:path";
+          const root = path.resolve(process.env.PACK_DIR);
+          const plan = JSON.parse(readFileSync(path.join(root, "publish-plan.json"), "utf8"));
+          const releases = plan.plan.flat().filter((release) => release.kind === "publish");
+          if (releases.length !== 1) throw new Error(`Expected one package tarball, found ${releases.length}.`);
+          const tarball = path.resolve(root, releases[0].tarball.path);
+          const realRoot = realpathSync(root);
+          const realTarball = realpathSync(tarball);
+          if (!realTarball.startsWith(`${realRoot}${path.sep}`) || lstatSync(tarball).isSymbolicLink()) {
+            throw new Error("Publish plan tarball path is invalid.");
+          }
+          const actual = createHash("sha512").update(readFileSync(tarball)).digest("hex");
+          if (actual !== process.env.EXPECTED_SHA512) throw new Error("Downloaded publish tarball SHA-512 does not match the verified pack artifact.");
+          console.log(`Verified SHA-512 for ${releases[0].name}@${releases[0].version}.`);
+          NODE
 
       - uses: changesets/action/publish@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         id: publish
@@ -275,41 +428,79 @@ jobs:
           github-token: ${{ github.token }}
           pack-dir-artifact-id: ${{ needs.pack.outputs.pack-dir-artifact-id }}
           create-github-releases: false
-          push-git-tags: true
+          push-git-tags: false
 
-      - name: Verify release tag and create GitHub Release
-        if: steps.publish.outputs.published == 'true'
+  create-release:
+    needs: [pack, publish, verify-publication]
+    if: needs.publish.outputs.published == 'true' && needs.verify-publication.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # Creates the immutable source tag and GitHub Release.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create or verify source tag and GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          PUBLISHED_PACKAGES: ${{ steps.publish.outputs.published-packages }}
-          RELEASE_SOURCE_SHA: ${{ github.sha }}
+          PUBLISHED_PACKAGES: ${{ needs.publish.outputs.published-packages }}
+          RELEASE_SOURCE_SHA: ${{ needs.pack.outputs.source-sha }}
         run: |
-          TAG="$(node --input-type=module <<'NODE'
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
           import { readFileSync } from "node:fs";
+          const repo = process.env.GITHUB_REPOSITORY;
+          const base = `repos/${repo}/git`;
           const published = JSON.parse(process.env.PUBLISHED_PACKAGES);
           const pkg = JSON.parse(readFileSync("package.json", "utf8"));
-          if (published.length !== 1) throw new Error(`Expected one published package, found ${published.length}.`);
-          if (published[0].name !== pkg.name || published[0].version !== pkg.version) throw new Error("Published package does not match package.json.");
-          process.stdout.write(`v${pkg.version}`);
+          if (published.length !== 1 || published[0].name !== pkg.name || published[0].version !== pkg.version) {
+            throw new Error("Published package does not match package.json.");
+          }
+          if (process.env.RELEASE_SOURCE_SHA !== process.env.GITHUB_SHA) {
+            throw new Error("Packed release source SHA does not match the checked out commit.");
+          }
+          const tag = `v${pkg.version}`;
+          const api = (path, args = []) => JSON.parse(execFileSync("gh", ["api", path, ...args], { encoding: "utf8" }));
+          const targetCommit = (ref) => {
+            if (ref.object.type === "commit") return ref.object.sha;
+            if (ref.object.type !== "tag") throw new Error(`Unsupported tag object type: ${ref.object.type}`);
+            const annotated = api(`${base}/tags/${ref.object.sha}`);
+            if (annotated.tag !== tag || annotated.object.type !== "commit") {
+              throw new Error(`Release tag ${tag} has unexpected annotated tag metadata.`);
+            }
+            return annotated.object.sha;
+          };
+          const readTag = () => api(`${base}/ref/tags/${tag}`);
+          let ref;
+          try {
+            ref = readTag();
+          } catch {
+            const annotated = api(`${base}/tags`, ["-X", "POST", "-f", `tag=${tag}`, "-f", `message=Release ${tag}`, "-f", `object=${process.env.RELEASE_SOURCE_SHA}`, "-f", "type=commit"]);
+            try {
+              api(`${base}/refs`, ["-X", "POST", "-f", `ref=refs/tags/${tag}`, "-f", `sha=${annotated.sha}`]);
+            } catch {
+              // A concurrent run may have created the same ref; verify its target below.
+            }
+            ref = readTag();
+          }
+          if (targetCommit(ref) !== process.env.RELEASE_SOURCE_SHA) {
+            throw new Error(`Release tag ${tag} points to a different source commit.`);
+          }
+          let release;
+          try {
+            release = JSON.parse(execFileSync("gh", ["release", "view", tag, "--json", "tagName,isDraft,isPrerelease"], { encoding: "utf8" }));
+          } catch {
+            execFileSync("gh", ["release", "create", tag, "--verify-tag", "--generate-notes"], { stdio: "inherit" });
+            release = JSON.parse(execFileSync("gh", ["release", "view", tag, "--json", "tagName,isDraft,isPrerelease"], { encoding: "utf8" }));
+          }
+          if (release.tagName !== tag || release.isDraft || release.isPrerelease) {
+            throw new Error(`GitHub Release ${tag} exists with conflicting state.`);
+          }
+          console.log(`Verified source tag and GitHub Release ${tag}.`);
           NODE
-          )"
-          TAG_SHA="$(TAG="$TAG" node --input-type=module <<'NODE'
-          import { execFileSync } from "node:child_process";
-          const base = `repos/${process.env.GITHUB_REPOSITORY}/git`;
-          const ref = JSON.parse(execFileSync("gh", ["api", `${base}/ref/tags/${process.env.TAG}`], { encoding: "utf8" }));
-          const object = ref.object.type === "tag"
-            ? JSON.parse(execFileSync("gh", ["api", `${base}/tags/${ref.object.sha}`], { encoding: "utf8" })).object
-            : ref.object;
-          process.stdout.write(object.sha);
-          NODE
-          )"
-          if [ "$TAG_SHA" != "$RELEASE_SOURCE_SHA" ]; then
-            echo "Release tag $TAG points to ${TAG_SHA:-no commit}, expected $RELEASE_SOURCE_SHA." >&2
-            exit 1
-          fi
-          gh release create "$TAG" --verify-tag --generate-notes
 
-  verify-release:
+  verify-publication:
     needs: [pack, publish]
     if: needs.publish.outputs.published == 'true'
     runs-on: ubuntu-24.04
@@ -326,24 +517,28 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 24.22.3
           package-manager-cache: false
 
-      - name: Use the pinned npm CLI
+      - name: Record Node and external npm toolchain versions
         run: |
-          echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
-          test "$(./node_modules/.bin/npm --version)" = "12.2.3"
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
 
       # Publication can be accepted before npm serves the new packument and provenance.
-      # This bounded wait never republishes; if it expires, rerun only the verification jobs.
+      # This bounded wait never republishes; if it expires, use its read-only check then repair metadata manually.
       - name: Wait for npm to serve the published version
+        env:
+          RELEASE_SOURCE_SHA: ${{ needs.pack.outputs.source-sha }}
+          RELEASE_TARBALL_SHA512: ${{ needs.pack.outputs.tarball-sha512 }}
         run: node scripts/await-registry.mjs
 
-      - name: Verify npm publication, provenance, Git tag, release, and changelog
+      - name: Verify npm publication, provenance, and changelog before creating release metadata
         env:
-          GH_TOKEN: ${{ github.token }}
-          EXPECTED_REPOSITORY: ${{ github.repository }}
-          RELEASE_SOURCE_SHA: ${{ needs.pack.outputs.source-sha }}
+          EXPECTED_SHA512: ${{ needs.pack.outputs.tarball-sha512 }}
           PUBLISHED_PACKAGES: ${{ needs.publish.outputs.published-packages }}
         run: |
           node --input-type=module <<'NODE'
@@ -359,6 +554,10 @@ jobs:
           const spec = `${pkg.name}@${pkg.version}`;
           const integrity = JSON.parse(execFileSync("npm", ["view", spec, "dist.integrity", "--json"], { encoding: "utf8" }));
           if (!integrity) throw new Error(`npm has no integrity for ${spec}.`);
+          const expectedIntegrity = `sha512-${Buffer.from(process.env.EXPECTED_SHA512, "hex").toString("base64")}`;
+          if (!String(integrity).split(/\s+/).includes(expectedIntegrity)) {
+            throw new Error(`npm integrity for ${spec} does not match the verified publish artifact SHA-512.`);
+          }
           const attestations = JSON.parse(execFileSync("npm", ["view", spec, "dist.attestations", "--json"], { encoding: "utf8" }));
           if (!attestations) throw new Error(`npm has no provenance attestations for ${spec}.`);
           // npm 12 wraps `view <pkg> dist-tags` output in an array; npm 11 returns the object.
@@ -366,23 +565,64 @@ jobs:
           const distTags = Array.isArray(distTagsOutput) ? distTagsOutput[0] : distTagsOutput;
           if (distTags.latest !== pkg.version) throw new Error(`The latest dist-tag points to ${distTags.latest}, not ${pkg.version}.`);
           const verifyDir = mkdtempSync(path.join(os.tmpdir(), "npm-release-verify-"));
-          execFileSync("npm", ["install", "--prefix", verifyDir, "--ignore-scripts", "--no-audit", "--no-fund", spec], { stdio: "inherit" });
+          execFileSync("npm", ["install", "--prefix", verifyDir, "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", spec], { stdio: "inherit" });
           execFileSync("npm", ["audit", "signatures", "--prefix", verifyDir], { stdio: "inherit" });
           const changelog = readFileSync("CHANGELOG.md", "utf8");
           if (!changelog.includes(`## ${pkg.version}`)) throw new Error(`CHANGELOG.md has no entry for ${pkg.version}.`);
-          const tag = `v${pkg.version}`;
-          const ref = JSON.parse(execFileSync("gh", ["api", `repos/${process.env.EXPECTED_REPOSITORY}/git/ref/tags/${tag}`], { encoding: "utf8" }));
-          const object = ref.object.type === "tag"
-            ? JSON.parse(execFileSync("gh", ["api", `repos/${process.env.EXPECTED_REPOSITORY}/git/tags/${ref.object.sha}`], { encoding: "utf8" })).object
-            : ref.object;
-          if (object.sha !== process.env.RELEASE_SOURCE_SHA) throw new Error(`${tag} does not point to the published source commit.`);
+          console.log(`Verified npm ${spec}, latest dist-tag, provenance, signatures, and changelog before creating release metadata.`);
+          NODE
+
+  verify-release:
+    needs: [pack, publish, verify-publication, create-release]
+    if: needs.publish.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Verify final source tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SOURCE_SHA: ${{ needs.pack.outputs.source-sha }}
+          PUBLISHED_PACKAGES: ${{ needs.publish.outputs.published-packages }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
+          const repo = process.env.GITHUB_REPOSITORY;
+          const published = JSON.parse(process.env.PUBLISHED_PACKAGES);
+          if (published.length !== 1 || typeof published[0].version !== "string") {
+            throw new Error("Published package metadata is invalid.");
+          }
+          const tag = `v${published[0].version}`;
+          const base = `repos/${repo}/git`;
+          const ref = JSON.parse(execFileSync("gh", ["api", `${base}/ref/tags/${tag}`], { encoding: "utf8" }));
+          let object = ref.object;
+          if (object.type === "tag") {
+            const annotated = JSON.parse(execFileSync("gh", ["api", `${base}/tags/${object.sha}`], { encoding: "utf8" }));
+            if (annotated.tag !== tag) throw new Error(`${tag} resolves to an annotated tag with a different name.`);
+            object = annotated.object;
+          }
+          if (object.sha !== process.env.RELEASE_SOURCE_SHA) {
+            throw new Error(`${tag} does not point to the verified source commit.`);
+          }
           const release = JSON.parse(execFileSync("gh", ["release", "view", tag, "--json", "tagName,isDraft,isPrerelease"], { encoding: "utf8" }));
-          if (release.tagName !== tag || release.isDraft || release.isPrerelease) throw new Error(`GitHub Release ${tag} is missing or incomplete.`);
-          console.log(`Verified npm ${spec}, latest dist-tag, provenance, ${tag}, GitHub Release, and changelog.`);
+          if (release.tagName !== tag || release.isDraft || release.isPrerelease) {
+            throw new Error(`GitHub Release ${tag} is missing or incomplete.`);
+          }
+          console.log(`Verified source tag and GitHub Release ${tag}.`);
           NODE
 
   outcome:
-    needs: [prepare, version, pack, publish, verify-release]
+    needs:
+      [
+        prepare,
+        version,
+        pack,
+        publish,
+        verify-publication,
+        create-release,
+        verify-release,
+        verify-existing-publication,
+      ]
     if: always()
     runs-on: ubuntu-24.04
     permissions:
@@ -397,10 +637,13 @@ jobs:
       - name: Verify release outcome
         env:
           PREPARE_RESULT: ${{ needs.prepare.result }}
-          RELEASE_MODE: ${{ needs.prepare.outputs.mode }}
+          RELEASE_MODE: ${{ inputs.verify_only && 'verify-only' || needs.prepare.outputs.mode }}
           VERSION_RESULT: ${{ needs.version.result }}
           PACK_RESULT: ${{ needs.pack.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
+          PUBLICATION_VERIFY_RESULT: ${{ needs.verify-publication.result }}
+          CREATE_RELEASE_RESULT: ${{ needs.create-release.result }}
+          VERIFY_ONLY_RESULT: ${{ needs.verify-existing-publication.result }}
           PUBLISHED: ${{ needs.publish.outputs.published }}
           VERIFY_RESULT: ${{ needs.verify-release.result }}
         run: bun run scripts/release-outcome.ts

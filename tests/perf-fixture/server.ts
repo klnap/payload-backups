@@ -16,7 +16,7 @@ if (!connectionString || !storageDir)
 const config = buildTestConfig({
   connectionString,
   push: false,
-  plugins: [backups({ storage: createFilesystemStorage(storageDir), namespace })],
+  plugins: [backups({ storage: createFilesystemStorage(storageDir, namespace) })],
 });
 const payload = await getPayload({ config });
 

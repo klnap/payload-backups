@@ -55,7 +55,7 @@ suite("occurrence semantics (real PostgreSQL)", () => {
     JSON.stringify({ claimedAt: new Date(Date.now() - msAgo).toISOString() });
 
   const countSnapshots = async (storage: BackupStorageAdapter) =>
-    (await listSnapshots({ storage, namespace: NS })).completed.length;
+    (await listSnapshots({ storage: { ...storage, namespace: NS } })).completed.length;
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-occ-sem-"));
@@ -79,9 +79,9 @@ suite("occurrence semantics (real PostgreSQL)", () => {
   });
 
   test("a failure immediately after the claim writes the failed marker and a re-run throws", async () => {
-    const storage = createFilesystemStorage(join(dir, "fail-after-claim"));
+    const storage = createFilesystemStorage(join(dir, "fail-after-claim"), NS);
     const occurrenceKey = "schedule:2026-12-01T02:00:00.000Z";
-    const options = { storage, namespace: NS, occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
 
     await expect(runBackup(unreachable(), options)).rejects.toBeDefined();
     expect(await storage.stat(markerKey(occurrenceKey))).not.toBeNull();
@@ -93,9 +93,9 @@ suite("occurrence semantics (real PostgreSQL)", () => {
   });
 
   test("a successful retry after a failed attempt does not succeed silently", async () => {
-    const storage = createFilesystemStorage(join(dir, "retry-after-failure"));
+    const storage = createFilesystemStorage(join(dir, "retry-after-failure"), NS);
     const occurrenceKey = "schedule:2026-12-02T02:00:00.000Z";
-    const options = { storage, namespace: NS, occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
 
     await expect(runBackup(unreachable(), options)).rejects.toBeDefined();
     // The source is healthy now, but the occurrence is not retried: the failure stays visible.
@@ -106,11 +106,11 @@ suite("occurrence semantics (real PostgreSQL)", () => {
   });
 
   test("a claim without a done marker, older than the run window, throws as interrupted and is never skipped", async () => {
-    const storage = createFilesystemStorage(join(dir, "interrupted"));
+    const storage = createFilesystemStorage(join(dir, "interrupted"), NS);
     const occurrenceKey = "schedule:2026-12-03T02:00:00.000Z";
     // The process died after the claim and before any marker. The claim is older than the window.
     await putMarker(storage, markerKey(occurrenceKey), claimedAt(CLAIM_WINDOW_MS + MINUTE));
-    const options = { storage, namespace: NS, occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
 
     await expect(runBackup(payloadFor(source), options)).rejects.toThrow(
       /interrupted before it recorded completion/,
@@ -120,10 +120,10 @@ suite("occurrence semantics (real PostgreSQL)", () => {
   });
 
   test("the claim window governs: a claim just inside the window is skipped as in progress", async () => {
-    const storage = createFilesystemStorage(join(dir, "window-inside"));
+    const storage = createFilesystemStorage(join(dir, "window-inside"), NS);
     const occurrenceKey = "schedule:2026-12-04T02:00:00.000Z";
     await putMarker(storage, markerKey(occurrenceKey), claimedAt(CLAIM_WINDOW_MS - MINUTE));
-    const options = { storage, namespace: NS, occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
 
     await expect(runBackup(payloadFor(source), options)).resolves.toEqual({
       status: "skipped",
@@ -133,13 +133,13 @@ suite("occurrence semantics (real PostgreSQL)", () => {
   });
 
   test("an expired lease does not change a fresh claim: the occurrence is still in progress, not interrupted", async () => {
-    const storage = createFilesystemStorage(join(dir, "lease-expired"));
+    const storage = createFilesystemStorage(join(dir, "lease-expired"), NS);
     const occurrenceKey = "schedule:2026-12-05T02:00:00.000Z";
     // The holder's lease has lapsed, but its claim is inside the window, so the claim governs.
     await acquireLease({ storage, namespace: NS }, "lapsed-holder", 1);
     await Bun.sleep(5);
     await putMarker(storage, markerKey(occurrenceKey), claimedAt(MINUTE));
-    const options = { storage, namespace: NS, occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
 
     await expect(runBackup(payloadFor(source), options)).resolves.toEqual({
       status: "skipped",
@@ -148,10 +148,10 @@ suite("occurrence semantics (real PostgreSQL)", () => {
   });
 
   test("a duplicate delivery while the first run is in progress is skipped, and writes no snapshot", async () => {
-    const storage = createFilesystemStorage(join(dir, "duplicate-in-progress"));
+    const storage = createFilesystemStorage(join(dir, "duplicate-in-progress"), NS);
     const occurrenceKey = "schedule:2026-12-06T02:00:00.000Z";
     await putMarker(storage, markerKey(occurrenceKey), claimedAt(MINUTE));
-    const options = { storage, namespace: NS, occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
 
     const duplicate = await runBackup(payloadFor(source), options);
     expect(duplicate).toEqual({ status: "skipped", reason: "occurrence-in-progress" });
@@ -159,9 +159,9 @@ suite("occurrence semantics (real PostgreSQL)", () => {
   });
 
   test("two overlapping runs of one occurrence in one process produce exactly one snapshot", async () => {
-    const storage = createFilesystemStorage(join(dir, "overlap"));
+    const storage = createFilesystemStorage(join(dir, "overlap"), NS);
     const occurrenceKey = "schedule:2026-12-07T02:00:00.000Z";
-    const options = { storage, namespace: NS, occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
 
     const outcomes = await Promise.all([
       runBackup(payloadFor(source), options),
@@ -187,7 +187,7 @@ suite("occurrence semantics (real PostgreSQL)", () => {
         "try {",
         "  const result = await runBackup(",
         "    { db: { poolOptions: { connectionString: url } } } as never,",
-        "    { storage: createFilesystemStorage(root), namespace, occurrenceKey } as never,",
+        "    { storage: createFilesystemStorage(root, namespace), occurrenceKey } as never,",
         "  );",
         "  console.log(JSON.stringify({ result }));",
         "} catch (error) {",
@@ -208,13 +208,13 @@ suite("occurrence semantics (real PostgreSQL)", () => {
     expect(second.error).toBeUndefined();
     const statuses = [first.result?.status, second.result?.status].sort();
     expect(statuses).toEqual(["completed", "skipped"]);
-    expect(await countSnapshots(createFilesystemStorage(root))).toBe(1);
+    expect(await countSnapshots(createFilesystemStorage(root, NS))).toBe(1);
   });
 
   test("a completed backup followed by a lost response is skipped, with one snapshot", async () => {
-    const storage = createFilesystemStorage(join(dir, "lost-response"));
+    const storage = createFilesystemStorage(join(dir, "lost-response"), NS);
     const occurrenceKey = "schedule:2026-12-09T02:00:00.000Z";
-    const options = { storage, namespace: NS, occurrenceKey } as never;
+    const options = { storage, occurrenceKey } as never;
 
     expect((await runBackup(payloadFor(source), options)).status).toBe("completed");
     // The scheduler never saw the response, so it delivers the same occurrence again.
@@ -226,16 +226,15 @@ suite("occurrence semantics (real PostgreSQL)", () => {
   });
 
   test("an interrupted occurrence does not block later occurrences, which run normally", async () => {
-    const storage = createFilesystemStorage(join(dir, "recovery"));
+    const storage = createFilesystemStorage(join(dir, "recovery"), NS);
     const stuck = "schedule:2026-12-10T02:00:00.000Z";
     await putMarker(storage, markerKey(stuck), claimedAt(CLAIM_WINDOW_MS + MINUTE));
 
     await expect(
-      runBackup(payloadFor(source), { storage, namespace: NS, occurrenceKey: stuck } as never),
+      runBackup(payloadFor(source), { storage, occurrenceKey: stuck } as never),
     ).rejects.toThrow(/interrupted/);
     const next = await runBackup(payloadFor(source), {
       storage,
-      namespace: NS,
       occurrenceKey: "schedule:2026-12-11T02:00:00.000Z",
     } as never);
     expect(next.status).toBe("completed");

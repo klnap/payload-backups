@@ -1,33 +1,7 @@
-import type { Config, Endpoint, Plugin, TaskConfig } from "payload";
-import { BACKUPS_NAV_LINK, BACKUPS_VIEW, BACKUPS_VIEW_KEY } from "../admin/constants.js";
-import { backupEndpoints } from "../admin/endpoints.js";
-import { BACKUP_SETTINGS_SLUG, backupSettingsGlobal } from "../notifications/settings.js";
-import { handleBackupDispatch } from "../scheduler/dispatch.js";
+import type { Config, Plugin, TaskConfig } from "payload";
 import { BACKUP_JOB_QUEUE } from "../scheduler/payload.js";
-import { DISPATCH_PATH } from "../scheduler/protocol.js";
-import { assertSecret } from "../scheduler/signing.js";
-import { acceptDispatch, CUSTOM_KEY, executeBackup } from "./operations.js";
-import {
-  BACKUP_TASK_SLUG,
-  type BackupsPluginOptions,
-  type ResolvedBackupsOptions,
-  resolveBackupsOptions,
-} from "./options.js";
-
-/**
- * Signed dispatch from the Cloudflare Worker. Payload mounts endpoints under `/api`, so the endpoint
- * path is DISPATCH_PATH without that prefix.
- */
-const dispatchEndpoint = (secret: string, resolved: ResolvedBackupsOptions): Endpoint => ({
-  path: DISPATCH_PATH.slice("/api".length),
-  method: "post",
-  handler: (req) =>
-    // PayloadRequest is a Request at runtime; its members are typed optional, so the cast is explicit.
-    handleBackupDispatch(req as Request, {
-      secret,
-      accept: (occurrence) => acceptDispatch(req.payload, resolved, occurrence),
-    }),
-});
+import { CUSTOM_KEY, executeBackup } from "./operations.js";
+import { BACKUP_TASK_SLUG, type BackupsPluginOptions, resolveBackupsOptions } from "./options.js";
 
 /**
  * Payload plugin that backs up the Postgres database behind the initialized adapter. It adds one
@@ -83,45 +57,9 @@ export const backups = (options: BackupsPluginOptions): Plugin => {
       }),
     };
 
-    if (config.globals?.some((global) => global.slug === BACKUP_SETTINGS_SLUG)) {
-      throw new Error(
-        `payload-backups: a global named "${BACKUP_SETTINGS_SLUG}" already exists. Rename the host global.`,
-      );
-    }
-    if (config.admin?.components?.views?.[BACKUPS_VIEW_KEY]) {
-      throw new Error(
-        `payload-backups: an admin view named "${BACKUPS_VIEW_KEY}" already exists. Rename the host view.`,
-      );
-    }
-    if (options.scheduler) assertSecret(options.scheduler.secret);
-    // Without a manage function, the settings global denies every read and update.
-    const manage = resolved.access.manage ?? (() => false);
-    const components = config.admin?.components;
-
     return {
       ...config,
-      admin: {
-        ...config.admin,
-        components: {
-          ...components,
-          afterNavLinks: [...(components?.afterNavLinks ?? []), BACKUPS_NAV_LINK],
-          views: {
-            ...components?.views,
-            [BACKUPS_VIEW_KEY]: {
-              Component: BACKUPS_VIEW,
-              path: "/backups",
-              meta: { title: "Backups" },
-            },
-          },
-        },
-      },
       custom: { ...config.custom, [CUSTOM_KEY]: resolved },
-      endpoints: [
-        ...(config.endpoints ?? []),
-        ...backupEndpoints(),
-        ...(options.scheduler ? [dispatchEndpoint(options.scheduler.secret, resolved)] : []),
-      ],
-      globals: [...(config.globals ?? []), backupSettingsGlobal(manage)],
       jobs: { ...config.jobs, tasks: [...existing, task] },
     };
   };

@@ -5,6 +5,7 @@ import {
   BackupExecutorError,
   defineBackupExecutor,
 } from "../core/executor.js";
+import { normalizeRetentionPolicy } from "../core/retention.js";
 
 export type GitHubActionsBackupExecutorOptions = {
   owner: string;
@@ -139,13 +140,19 @@ export const githubActionsBackupExecutor = (
     databaseEngines: ["postgres"] as const,
     async execute(execution: BackupExecutionRequest): Promise<BackupExecutionResult> {
       safeRequest(execution);
+      const inputs = {
+        request_id: execution.requestId,
+        ...(execution.retention !== undefined && {
+          retention: JSON.stringify(normalizeRetentionPolicy(execution.retention)),
+        }),
+      };
       const response = await request(
         `${base}/workflows/${encodeURIComponent(options.workflow)}/dispatches`,
         {
           method: "POST",
           body: JSON.stringify({
             ref: options.ref,
-            inputs: { request_id: execution.requestId },
+            inputs,
           }),
         },
       );

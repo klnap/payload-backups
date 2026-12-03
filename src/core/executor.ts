@@ -1,10 +1,13 @@
 import type { BackupOccurrenceResult } from "./occurrence.js";
 import type { DatabaseEngine } from "./database.js";
+import type { RetentionPolicy } from "./retention.js";
 
 export type BackupExecutionRequest = {
   /** Stable identifier reused for retries of this logical request. */
   requestId: string;
   trigger: "manual" | "schedule";
+  /** Optional normalized policy transported to a remote runner when explicitly configured. */
+  retention?: RetentionPolicy;
 };
 
 export type BackupExecutionState = "accepted" | "running" | "completed" | "failed" | "unknown";

@@ -79,8 +79,8 @@ suite("delete against a real PostgreSQL database", () => {
       "create table orders (id serial primary key, total numeric); insert into orders (total) select g from generate_series(1, 2000) g;",
     );
     ctx = {
-      storage: createFilesystemStorage(join(dir, "storage")),
-      namespace: NAMESPACE,
+      storage: createFilesystemStorage(join(dir, "storage"), NAMESPACE),
+
       now: () => new Date(clock),
       retention: { daily: 100, weekly: 0, monthly: 0 },
     };

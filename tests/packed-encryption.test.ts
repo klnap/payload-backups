@@ -1,15 +1,16 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { generateIdentity, type TestIdentity } from "./support/age-keys.js";
 import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 // Packed-artifact encryption check. Packs this package, installs the tarball into a fresh Payload
-// consumer with `bun add`, and drives encryption only through the installed public API and CLI: the
+// consumer using the repository's pinned Payload host peers, and drives encryption only through
+// the installed public API and CLI: the
 // plugin's queue path, verifySnapshotRestore, and payload-backups. Row counts and checksums are computed here,
 // from the rows the test seeds, never from the implementation's output.
 const run = promisify(execFile);
@@ -70,7 +71,7 @@ import { buildConfig, createLocalReq, getPayload } from "payload";
 const KEY_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._=-]*$/;
 const notFound = (error) => error.code === "ENOENT";
 
-const directoryStorage = (root) => {
+const directoryStorage = (root, namespace) => {
   const pathOf = (key) => {
     const segments = key.split("/");
     if (!segments.every((segment) => KEY_SEGMENT.test(segment))) {
@@ -85,6 +86,7 @@ const directoryStorage = (root) => {
   };
   return {
     name: "consumer-directory",
+    namespace,
     coordinationSafe: true,
     async put(key, sourceFile, options = {}) {
       const target = pathOf(key);
@@ -150,13 +152,13 @@ const directoryStorage = (root) => {
 
 const emit = (result) => process.stdout.write("RESULT " + JSON.stringify(result) + "\\n");
 const [command, root, namespace, ...args] = process.argv.slice(2);
-const storage = directoryStorage(root);
+const storage = directoryStorage(root, namespace);
 
 if (command === "verify-restore") {
   const [id, connectionString, identityFile] = args;
   const identity = identityFile === "-" ? undefined : await readFile(identityFile, "utf8");
   try {
-    const verification = await verifySnapshotRestore({ storage, namespace }, id, {
+    const verification = await verifySnapshotRestore({ storage }, id, {
       server: { connectionString },
       identity,
     });
@@ -187,7 +189,6 @@ const payload = await getPayload({
     plugins: [
       backups({
         storage,
-        namespace,
         access: { manage: () => true, download: () => true },
         encryption: recipients.length > 0 ? { recipients } : undefined,
       }),
@@ -342,15 +343,20 @@ suite("packed package: encryption through the public API and installed CLI", () 
 
   beforeAll(async () => {
     tmp = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "pb-packed-enc-"));
-    await run("bun", ["run", "build"], { cwd: REPO, env: ENV, timeout: 600_000 });
-    const pack = join(tmp, "pack");
-    await mkdir(pack);
-    await run("bun", ["pm", "pack", "--destination", pack], {
-      cwd: REPO,
-      env: ENV,
-      timeout: 600_000,
-    });
-    const tarball = join(pack, (await readdir(pack)).find((name) => name.endsWith(".tgz")) ?? "");
+    let tarball: string;
+    if (process.env.PAYLOAD_BACKUPS_TEST_TARBALL) {
+      tarball = resolve(process.env.PAYLOAD_BACKUPS_TEST_TARBALL);
+    } else {
+      await run("bun", ["run", "build"], { cwd: REPO, env: ENV, timeout: 600_000 });
+      const pack = join(tmp, "pack");
+      await mkdir(pack);
+      await run("bun", ["pm", "pack", "--destination", pack], {
+        cwd: REPO,
+        env: ENV,
+        timeout: 600_000,
+      });
+      tarball = join(pack, (await readdir(pack)).find((name) => name.endsWith(".tgz")) ?? "");
+    }
 
     consumer = join(tmp, "consumer");
     await mkdir(consumer);
@@ -358,11 +364,23 @@ suite("packed package: encryption through the public API and installed CLI", () 
       join(consumer, "package.json"),
       '{"name":"consumer","private":true,"type":"module"}\n',
     );
-    await run("bun", ["add", tarball, "payload@3.94.2", "@payloadcms/db-postgres@3.94.2"], {
-      cwd: consumer,
-      env: ENV,
-      timeout: 900_000,
-    });
+    await run(
+      "npm",
+      ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", tarball],
+      { cwd: consumer, env: ENV, timeout: 900_000 },
+    );
+    await symlink(
+      join(REPO, "node_modules/payload"),
+      join(consumer, "node_modules/payload"),
+      "dir",
+    );
+    const payloadcmsScope = join(consumer, "node_modules/@payloadcms");
+    await mkdir(payloadcmsScope, { recursive: true });
+    await symlink(
+      join(REPO, "node_modules/@payloadcms/db-postgres"),
+      join(payloadcmsScope, "db-postgres"),
+      "dir",
+    );
     await writeFile(join(consumer, "flow.ts"), CONSUMER_FLOW);
     cliBin = join(consumer, "node_modules", ".bin", "payload-backups");
 

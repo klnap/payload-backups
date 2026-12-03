@@ -5,10 +5,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { getPayload, type Payload, type PayloadRequest } from "payload";
-import { libpqEnvironment } from "../src/adapters/database/postgres.js";
+import { getPayload, type Payload } from "payload";
 import type { BackupStorageAdapter } from "../src/core/storage.js";
-import { BACKUP_SETTINGS_SLUG } from "../src/notifications/settings.js";
 import { backups } from "../src/plugin/backups.js";
 import { CUSTOM_KEY, runBackupReported } from "../src/plugin/operations.js";
 import type { ResolvedBackupsOptions } from "../src/plugin/options.js";
@@ -30,9 +28,6 @@ const RECIPIENT = "ops@example.test";
 
 type SentEmail = { to: string[]; subject: string; text: string; html: string };
 
-const isAdmin = ({ req }: { req: PayloadRequest }) =>
-  (req.user as { roles?: string[] } | null)?.roles?.includes("admin") === true;
-
 const psqlAdmin = (sql: string) =>
   run("psql", ["--no-password", "-v", "ON_ERROR_STOP=1", "-tAX", "-c", sql, ADMIN_URL]);
 
@@ -52,16 +47,15 @@ suite("notification wiring through the plugin lifecycle", () => {
     const url = new URL(ADMIN_URL);
     url.pathname = `/${databaseName}`;
     workDir = await mkdtemp(join(tmpdir(), "payload-backups-wiring-"));
-    storage = createFilesystemStorage(join(workDir, "storage"));
+    storage = createFilesystemStorage(join(workDir, "storage"), NAMESPACE);
 
     payload = await getPayload({
       config: buildTestConfig({
         connectionString: url.toString(),
         plugins: [
           backups({
-            storage,
-            namespace: NAMESPACE,
-            access: { manage: isAdmin, download: isAdmin },
+            storage: { ...storage, namespace: NAMESPACE },
+            notifications: { recipients: [RECIPIENT] },
           }),
         ],
       }),
@@ -78,11 +72,6 @@ suite("notification wiring through the plugin lifecycle", () => {
       sent.push(message);
       return undefined;
     }) as unknown as Payload["sendEmail"];
-    await payload.updateGlobal({
-      slug: BACKUP_SETTINGS_SLUG as never,
-      overrideAccess: true,
-      data: { recipients: [{ email: RECIPIENT }] } as never,
-    });
   });
 
   afterAll(async () => {
@@ -95,11 +84,11 @@ suite("notification wiring through the plugin lifecycle", () => {
     await rm(workDir, { recursive: true, force: true });
   });
 
-  test("the plugin registers the backup-settings global guarded by access.manage", () => {
-    const global = payload.config.globals.find((item) => item.slug === BACKUP_SETTINGS_SLUG);
-    expect(global).toBeDefined();
-    expect(global!.access?.read).toBeFunction();
-    expect(global!.access?.update).toBeFunction();
+  test("the plugin stores server-side notification options without registering an Admin global", () => {
+    expect(payload.config.globals.some((item) => item.slug === "backup-settings")).toBe(false);
+    expect(
+      (payload.config.custom.payloadBackups as ResolvedBackupsOptions).notifications?.recipients,
+    ).toEqual([RECIPIENT]);
   });
 
   test("a failed run reports backup-failed and still throws the original error", async () => {

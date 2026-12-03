@@ -27,7 +27,6 @@ export type DoctorCheck = {
 export type DoctorOptions = {
   /** Filesystem storage root. Used for the configuration check. */
   storageRoot?: string;
-  namespace: string;
   storage: BackupStorageAdapter;
   maxBytes?: number;
   rpoMs?: number;
@@ -66,8 +65,8 @@ const toolVersion = async (name: string): Promise<DoctorCheck> => {
 const configurationChecks = async (options: DoctorOptions): Promise<DoctorCheck[]> => {
   const checks: DoctorCheck[] = [];
   try {
-    assertNamespace(options.namespace);
-    checks.push(ok("config:namespace", `Namespace "${options.namespace}" is valid.`));
+    assertNamespace(options.storage.namespace);
+    checks.push(ok("config:namespace", `Namespace "${options.storage.namespace}" is valid.`));
   } catch (error) {
     checks.push(
       problem(
@@ -99,7 +98,7 @@ const configurationChecks = async (options: DoctorOptions): Promise<DoctorCheck[
 
 const storageReachable = async (options: DoctorOptions): Promise<DoctorCheck> => {
   try {
-    for await (const _first of options.storage.list(`${options.namespace}/`)) break;
+    for await (const _first of options.storage.list(`${options.storage.namespace}/`)) break;
     return ok("storage:reachable", "Storage lists the namespace.");
   } catch (error) {
     return problem(
@@ -114,7 +113,6 @@ const storageReachable = async (options: DoctorOptions): Promise<DoctorCheck> =>
 const snapshotAge = async (options: DoctorOptions): Promise<DoctorCheck> => {
   const { completed } = await listSnapshots({
     storage: options.storage,
-    namespace: options.namespace,
     now: options.now,
     manifestSigning: options.manifestSigning,
   });
@@ -123,7 +121,7 @@ const snapshotAge = async (options: DoctorOptions): Promise<DoctorCheck> => {
     return problem(
       "snapshot:latest",
       options.rpoMs === undefined ? "warn" : "fail",
-      `No committed snapshot in namespace ${options.namespace}.`,
+      `No committed snapshot in namespace ${options.storage.namespace}.`,
       "Run `payload-backups create` once, then check that the schedule runs.",
     );
   }
@@ -158,8 +156,8 @@ const snapshotAge = async (options: DoctorOptions): Promise<DoctorCheck> => {
   };
 };
 
-const latestRestore = async ({ storage, namespace }: DoctorOptions): Promise<DoctorCheck> => {
-  const { state } = await readState(storage, namespace);
+const latestRestore = async ({ storage }: DoctorOptions): Promise<DoctorCheck> => {
+  const { state } = await readState(storage, storage.namespace);
   const report = state.lastRestore;
   if (!report) {
     return problem(
@@ -185,7 +183,6 @@ const capacityCheck = async (options: DoctorOptions): Promise<DoctorCheck> => {
   }
   const { totalBytes } = await listSnapshots({
     storage: options.storage,
-    namespace: options.namespace,
     now: options.now,
   });
   const ratio = totalBytes / options.maxBytes;
@@ -200,7 +197,7 @@ const capacityCheck = async (options: DoctorOptions): Promise<DoctorCheck> => {
 const leaseCheck = async (options: DoctorOptions): Promise<DoctorCheck> => {
   const held = await namespaceLeaseHeld({
     storage: options.storage,
-    namespace: options.namespace,
+    namespace: options.storage.namespace,
     now: options.now,
   });
   return held
@@ -218,7 +215,6 @@ const reconcileCheck = async (options: DoctorOptions): Promise<DoctorCheck> => {
   const plan = await planReconcile(
     {
       storage: options.storage,
-      namespace: options.namespace,
       now: options.now,
       maxBytes: options.maxBytes,
       manifestSigning: options.manifestSigning,

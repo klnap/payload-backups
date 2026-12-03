@@ -7,6 +7,7 @@ import {
   LeaseError,
   readState,
   releaseLease,
+  setRetentionPolicy,
   SKEW_MARGIN_MS,
   withLease,
 } from "../src/core/coordination.js";
@@ -51,7 +52,7 @@ describe("coordination state", () => {
   });
 
   test("twelve concurrent acquisitions yield exactly one winner", async () => {
-    const storage = createFilesystemStorage(join(dir, "race"));
+    const storage = createFilesystemStorage(join(dir, "race"), "race/prod");
     const ctx = { storage, namespace: "race/prod", now: clockAt(T0).now };
     const results = await Promise.allSettled(
       Array.from({ length: 12 }, (_, i) => acquireLease(ctx, `runner-${i}`, 60_000)),
@@ -65,7 +66,7 @@ describe("coordination state", () => {
   });
 
   test("twelve concurrent creators of the same state version: exactly one create succeeds", async () => {
-    const storage = createFilesystemStorage(join(dir, "create-race"));
+    const storage = createFilesystemStorage(join(dir, "create-race"), "race/prod");
     const work = await mkdtemp(join(dir, "cr-"));
     const files = await Promise.all(
       Array.from({ length: 12 }, async (_, i) => {
@@ -86,7 +87,7 @@ describe("coordination state", () => {
   });
 
   test("an expired lease is taken over; the stale holder's next record is refused", async () => {
-    const storage = createFilesystemStorage(join(dir, "stale"));
+    const storage = createFilesystemStorage(join(dir, "stale"), "stale/prod");
     const clock = clockAt(T0);
     const ctx = { storage, namespace: "stale/prod", now: clock.now };
     const stale = await acquireLease(ctx, "runner-a", 1_000);
@@ -104,7 +105,7 @@ describe("coordination state", () => {
   });
 
   test("a writer that read version V and then loses the create to a rival cannot publish", async () => {
-    const base = createFilesystemStorage(join(dir, "stale-writer"));
+    const base = createFilesystemStorage(join(dir, "stale-writer"), "sw/prod");
     const ns = "sw/prod";
     const clock = clockAt(T0);
     const ctx = { storage: base, namespace: ns, now: clock.now };
@@ -140,7 +141,7 @@ describe("coordination state", () => {
   });
 
   test("a live lease blocks other owners until it is released", async () => {
-    const storage = createFilesystemStorage(join(dir, "live"));
+    const storage = createFilesystemStorage(join(dir, "live"), "live/prod");
     const clock = clockAt(T0);
     const ctx = { storage, namespace: "live/prod", now: clock.now };
     const first = await acquireLease(ctx, "a", 60_000);
@@ -152,7 +153,7 @@ describe("coordination state", () => {
   });
 
   test("withLease releases after success and after failure", async () => {
-    const storage = createFilesystemStorage(join(dir, "release"));
+    const storage = createFilesystemStorage(join(dir, "release"), "release/prod");
     const ctx = { storage, namespace: "release/prod", now: clockAt(T0).now };
     await withLease(ctx, "a", 60_000, async () => "ok");
     await expect(
@@ -164,7 +165,7 @@ describe("coordination state", () => {
   });
 
   test("a concurrent prune is refused while another runner holds the namespace", async () => {
-    const storage = createFilesystemStorage(join(dir, "prune"));
+    const storage = createFilesystemStorage(join(dir, "prune"), "prune/prod");
     const ns = "prune/prod";
     const work = await mkdtemp(join(dir, "prune-work-"));
     await writeSyntheticSnapshot(storage, work, {
@@ -175,19 +176,24 @@ describe("coordination state", () => {
     });
     const holder = await acquireLease({ storage, namespace: ns }, "backup-runner", 60_000);
     await expect(
-      pruneSnapshots({ storage, namespace: ns, retention: { daily: 0 } }),
+      pruneSnapshots({ storage: { ...storage, namespace: ns }, retention: { daily: 0 } }),
     ).rejects.toMatchObject({
       code: "busy",
     });
     await holder.assertHeld();
     await releaseLease({ storage, namespace: ns }, holder);
     await expect(
-      pruneSnapshots({ storage, namespace: ns, retention: { daily: 0 } }),
+      pruneSnapshots({ storage: { ...storage, namespace: ns }, retention: { daily: 0 } }),
+    ).rejects.toMatchObject({ code: "retention-policy-conflict" });
+    const policy = { daily: 0, weekly: 8, monthly: 6 };
+    await setRetentionPolicy({ storage, namespace: ns }, "operator", 60_000, policy, 1);
+    await expect(
+      pruneSnapshots({ storage: { ...storage, namespace: ns }, retention: policy }),
     ).resolves.toEqual([]);
   });
 
   test("a stale delete after takeover cannot remove a published snapshot", async () => {
-    const storage = createFilesystemStorage(join(dir, "stale-delete"));
+    const storage = createFilesystemStorage(join(dir, "stale-delete"), "sd/prod");
     const ns = "sd/prod";
     const work = await mkdtemp(join(dir, "sd-work-"));
     const id = snapshotIdAt("2026-02-01T00:00:00Z");
@@ -205,12 +211,12 @@ describe("coordination state", () => {
     await expect(stale.record({ type: "delete", snapshotId: id })).rejects.toMatchObject({
       code: "lost",
     });
-    const listing = await listSnapshots({ storage, namespace: ns, now: clock.now });
+    const listing = await listSnapshots({ storage: { ...storage, namespace: ns }, now: clock.now });
     expect(listing.completed.map((r) => r.manifest.snapshotId)).toEqual([id]);
   });
 
   test("an ambiguous create that was applied is confirmed as committed; a second writer does not apply it again", async () => {
-    const base = createFilesystemStorage(join(dir, "ambiguous"));
+    const base = createFilesystemStorage(join(dir, "ambiguous"), "amb/prod");
     const ns = "amb/prod";
     const clock = clockAt(T0);
     const ctx = { storage: base, namespace: ns, now: clock.now };
@@ -257,20 +263,18 @@ describe("coordination state", () => {
     expect((await readState(base, ns)).state.changeId).toBe(before.state.changeId);
   });
 
-  test("an ambiguous create whose outcome cannot be read raises unknown with the intended version", async () => {
-    const base = createFilesystemStorage(join(dir, "ambiguous-unknown"));
+  test("an ambiguous write whose outcome cannot be read raises unknown", async () => {
+    const base = createFilesystemStorage(join(dir, "ambiguous-unknown"), "amu/prod");
     const ns = "amu/prod";
     const clock = clockAt(T0);
     let armed = false;
     let broken = false;
-    let intended = 0;
     const lossy: BackupStorageAdapter = {
       ...base,
       put: async (key, file, options) => {
         const applied = await base.put(key, file, options);
         if (armed && !broken && key.includes("/coordination/")) {
           broken = true;
-          intended = Number(/(\d{12})\.json$/.exec(key)?.[1]);
           throw new Error("response lost");
         }
         return applied;
@@ -302,7 +306,7 @@ describe("coordination state", () => {
   });
 
   test("a holder that crashes after uploading artifacts keeps its landed bytes charged until an operator clears them", async () => {
-    const storage = createFilesystemStorage(join(dir, "crash"));
+    const storage = createFilesystemStorage(join(dir, "crash"), "crash/prod");
     const ns = "crash/prod";
     const clock = clockAt(T0);
     const ctx = { storage, namespace: ns, now: clock.now };
@@ -333,7 +337,7 @@ describe("coordination state", () => {
   });
 
   test("after 50 writes the state is one object that is never deleted, and reads return the latest", async () => {
-    const storage = createFilesystemStorage(join(dir, "prune-versions"));
+    const storage = createFilesystemStorage(join(dir, "prune-versions"), "pv/prod");
     const ns = "pv/prod";
     const work = await mkdtemp(join(dir, "pv-work-"));
     const id = snapshotIdAt("2026-07-07T00:00:00Z");
@@ -355,9 +359,12 @@ describe("coordination state", () => {
   });
 
   test("pinning an unknown or deleted snapshot is refused", async () => {
-    const storage = createFilesystemStorage(join(dir, "pin-unknown"));
+    const storage = createFilesystemStorage(join(dir, "pin-unknown"), "pin-unknown/prod");
     await expect(
-      pinSnapshot({ storage, namespace: "pin-unknown/prod" }, snapshotIdAt("2026-03-03T00:00:00Z")),
+      pinSnapshot(
+        { storage: { ...storage, namespace: "pin-unknown/prod" } },
+        snapshotIdAt("2026-03-03T00:00:00Z"),
+      ),
     ).rejects.toMatchObject({ code: "not-found" });
   });
 });
@@ -374,7 +381,7 @@ describe("review regressions: expiry, skew, namespaces", () => {
   });
 
   test("a holder past its own expiry fails closed even when no takeover has happened", async () => {
-    const storage = createFilesystemStorage(join(dir, "own-expiry"));
+    const storage = createFilesystemStorage(join(dir, "own-expiry"), "oe/prod");
     const clock = clockAt(T0);
     const ctx = { storage, namespace: "oe/prod", now: clock.now };
     const lease = await acquireLease(ctx, "a", 1_000);
@@ -387,7 +394,7 @@ describe("review regressions: expiry, skew, namespaces", () => {
   });
 
   test("a takeover inside the skew margin is refused; after the margin it succeeds", async () => {
-    const storage = createFilesystemStorage(join(dir, "skew"));
+    const storage = createFilesystemStorage(join(dir, "skew"), "skew/prod");
     const clock = clockAt(T0);
     const ctx = { storage, namespace: "skew/prod", now: clock.now };
     await acquireLease(ctx, "a", 1_000);
@@ -398,7 +405,7 @@ describe("review regressions: expiry, skew, namespaces", () => {
   });
 
   test("a nested namespace's state is never read as the parent namespace's state", async () => {
-    const storage = createFilesystemStorage(join(dir, "nested"));
+    const storage = createFilesystemStorage(join(dir, "nested"), "acme/state");
     const clock = clockAt(T0);
     await acquireLease(
       { storage, namespace: "acme/state", now: clock.now },
@@ -411,7 +418,7 @@ describe("review regressions: expiry, skew, namespaces", () => {
   });
 
   test("an invalid namespace is rejected by the lease protocol itself", async () => {
-    const storage = createFilesystemStorage(join(dir, "badns"));
+    const storage = createFilesystemStorage(join(dir, "badns"), "badns/test");
     await expect(acquireLease({ storage, namespace: "../escape" }, "x", 1_000)).rejects.toThrow();
   });
 });

@@ -79,9 +79,3 @@ export const settle = (pending: PendingAction): IncidentState =>
   pending.action === "recovery"
     ? { open: false, lastSentAt: null }
     : { open: true, lastSentAt: pending.at };
-
-/** Manual test emails: at most one per namespace every 10 minutes. */
-export const TEST_EMAIL_INTERVAL_MS = 10 * 60 * 1000;
-
-export const canSendTestEmail = (lastSentAt: number | undefined, now: number): boolean =>
-  lastSentAt === undefined || now - lastSentAt >= TEST_EMAIL_INTERVAL_MS;

@@ -59,7 +59,7 @@ describe("deleteSnapshot refusals and lifecycle", () => {
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-delete-"));
-    storage = createFilesystemStorage(join(dir, "storage"));
+    storage = createFilesystemStorage(join(dir, "storage"), NAMESPACE);
     for (const day of DAYS) {
       await writeSyntheticSnapshot(storage, dir, {
         namespace: NAMESPACE,
@@ -68,7 +68,7 @@ describe("deleteSnapshot refusals and lifecycle", () => {
         bytes: SIZE,
       });
     }
-    ctx = { storage, namespace: NAMESPACE };
+    ctx = { storage: { ...storage, namespace: NAMESPACE } };
   });
 
   afterAll(async () => {
@@ -134,7 +134,7 @@ describe("deleteSnapshot partial failure, resume, and capacity", () => {
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "pb-delete-partial-"));
-    storage = createFilesystemStorage(join(dir, "storage"));
+    storage = createFilesystemStorage(join(dir, "storage"), NAMESPACE);
     for (const day of DAYS) {
       await writeSyntheticSnapshot(storage, dir, {
         namespace: NAMESPACE,
@@ -143,7 +143,7 @@ describe("deleteSnapshot partial failure, resume, and capacity", () => {
         bytes: SIZE,
       });
     }
-    ctx = { storage, namespace: NAMESPACE };
+    ctx = { storage: { ...storage, namespace: NAMESPACE } };
   });
 
   afterAll(async () => {
@@ -204,6 +204,48 @@ describe("deleteSnapshot partial failure, resume, and capacity", () => {
     await deleteSnapshot(ctx, idOf(22));
     expect((await listSnapshots(ctx)).totalBytes).toBe(before - bytes);
   });
+});
+
+test("equal-timestamp snapshots use the same deterministic newest-three order as retention", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pb-delete-tied-time-"));
+  try {
+    const namespace = "delete/tied-time";
+    const storage = createFilesystemStorage(join(dir, "storage"), namespace);
+    const createdAt = "2026-12-01T12:00:00.000Z";
+    const ids = ["00000001", "00000002", "00000003", "00000004"].map((suffix) =>
+      snapshotIdAt(createdAt, suffix),
+    );
+    for (const id of [...ids].reverse()) {
+      await writeSyntheticSnapshot(storage, dir, {
+        namespace,
+        id,
+        createdAt,
+        bytes: SIZE,
+      });
+    }
+
+    const ctx = { storage };
+    expect(
+      (await listSnapshots(ctx)).completed.map((record) => record.manifest.snapshotId),
+    ).toEqual(ids);
+    await expect(checkDeletion(ctx, ids[0])).rejects.toMatchObject({ code: "retention-floor" });
+    const expectedKeys = [
+      `${namespace}/snapshots/${ids[0]}/database.dump`,
+      `${namespace}/snapshots/${ids[0]}/manifest.json`,
+    ];
+    const keys: string[] = [];
+    for await (const object of storage.list(`${namespace}/snapshots/${ids[0]}/`))
+      keys.push(object.key);
+    expect(keys.sort()).toEqual(expectedKeys.sort());
+    await expect(deleteSnapshot(ctx, ids[0])).rejects.toMatchObject({ code: "retention-floor" });
+    const afterDeleteAttempt: string[] = [];
+    for await (const object of storage.list(`${namespace}/snapshots/${ids[0]}/`)) {
+      afterDeleteAttempt.push(object.key);
+    }
+    expect(afterDeleteAttempt.sort()).toEqual(expectedKeys.sort());
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 const physicalBytes = async (storage: BackupStorageAdapter, id: string): Promise<number> => {

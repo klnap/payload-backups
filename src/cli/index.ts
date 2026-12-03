@@ -8,13 +8,13 @@ import {
   type PostgresSource,
   redactedTarget,
 } from "../adapters/database/postgres.js";
-import { CloudflareError } from "../cloudflare/errors.js";
 import {
-  DEFAULT_DIRECTORY,
-  DEFAULT_WORKER_NAME,
-  generateCloudflareProject,
-} from "../cloudflare/generator.js";
-import { clearRestoreHold, SNAPSHOT_ID } from "../core/coordination.js";
+  adoptRetentionPolicy,
+  clearRestoreHold,
+  getRetentionPolicy,
+  setRetentionPolicy,
+  SNAPSHOT_ID,
+} from "../core/coordination.js";
 import { type BackupManifest, type ManifestSigningOptions, sha256File } from "../core/manifest.js";
 import { runBackupOccurrence } from "../core/occurrence.js";
 import { applyReconcile, hasWork, needsOperator, planReconcile } from "../core/reconcile.js";
@@ -38,10 +38,12 @@ import {
 import { assertNamespace } from "../core/storage.js";
 import { runDoctor } from "../doctor/doctor.js";
 import { parseRecipients } from "../encryption/age.js";
+import { normalizeRetentionPolicy } from "../core/retention.js";
 import {
   type GenerateGitHubActionsWorkflowResult,
   generateGitHubActionsWorkflow,
 } from "../github/generator.js";
+import { localCronBackupTrigger } from "../scheduler/providers.js";
 import { createFilesystemStorage } from "../storage/filesystem.js";
 import { cloudflareR2BackupStorage } from "../storage/r2/adapter.js";
 import { confirmAction, isInteractive, UsageError } from "./prompt.js";
@@ -59,6 +61,11 @@ Commands:
   delete <id>                 Irreversibly delete a committed snapshot (refused when pinned or
                               among the 3 newest completed snapshots)
   prune [--dry-run]           Apply the retention policy (or only show the plan)
+  retention-policy show      Show the adopted namespace policy and revision
+  retention-policy adopt --yes
+                              Adopt the configured policy and migrate a legacy namespace
+  retention-policy set --from-revision <n> --yes
+                              Deliberately change policy after inspecting its current revision
   cleanup [--dry-run]         Abort expired reservations and remove orphaned uploads (or only show the plan)
   reconcile [--dry-run]       Classify unresolved storage obligations, then resolve the provably safe ones
                               (exit 1 when an operator must intervene; the plan prints each procedure)
@@ -66,11 +73,10 @@ Commands:
   release-restore-hold <id> <token> --yes
                               Release a hold after confirming that its restore process has stopped
   doctor                      Read-only health checks
-  init cloudflare [--name <name>] [--dir <dir>] [--overwrite]
-                              Generate the Cloudflare scheduler Worker project (default name
-                              payload-backups, default dir workers/payload-backups)
-  init github-actions [--root <repo>] [--dir <app-path>] [--name <file>] [--path <workflow-path>]
+  init github-actions [--root <repo>] [--dir <app-path>] [--name <file>] [--path <workflow-path>] [--cron <expression>] [--runner ubuntu-24.04|ubuntu-latest]
                               Generate a non-destructive GitHub Actions workflow
+  init local --cron <expression> --namespace <name>
+                              Print a native crontab entry; does not edit your crontab
 
 Options:
   --storage-dir <path>      Filesystem storage root (env: PAYLOAD_BACKUPS_STORAGE_DIR)
@@ -79,6 +85,7 @@ Options:
   --rpo-hours <hours>       Fail doctor when backup age exceeds this objective
   --occurrence-key <key>    Stable execution ID (create; retries of this request reuse it)
   --root <path>             Git repository root for init github-actions
+  --runner <label>          GitHub runner label (ubuntu-24.04 default, or ubuntu-latest)
   --path <path>             Workflow path under .github/workflows/
   --confirm-target <name>   Restore only: the target database name, for scripts
   --identity <file>         Restore only: age identity file for an encrypted snapshot
@@ -93,6 +100,7 @@ Environment:
   PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID, PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY
   PAYLOAD_BACKUPS_ENCRYPTION_RECIPIENTS  Optional whitespace-separated age recipients
   PAYLOAD_BACKUPS_MAX_BYTES              Optional capacity budget in decimal bytes
+  PAYLOAD_BACKUPS_RETENTION              Optional JSON object with daily, weekly, monthly counts
 
 Exit codes: 0 success, 1 operation failed, 2 usage error or refused.
 `;
@@ -105,6 +113,7 @@ const parsed = (() => {
         "storage-dir": { type: "string" },
         namespace: { type: "string" },
         "max-bytes": { type: "string" },
+        "from-revision": { type: "string" },
         "rpo-hours": { type: "string" },
         "occurrence-key": { type: "string" },
         "confirm-target": { type: "string" },
@@ -115,11 +124,11 @@ const parsed = (() => {
         force: { type: "boolean", default: false },
         out: { type: "string" },
         dir: { type: "string" },
-        "target-dir": { type: "string" },
         root: { type: "string" },
         path: { type: "string" },
+        cron: { type: "string" },
+        runner: { type: "string" },
         name: { type: "string" },
-        overwrite: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -148,15 +157,54 @@ const requireEnv = (name: string): string => {
   return value;
 };
 
+const requireConfigured = (value: string | undefined, name: string): string => {
+  if (!value) throw new UsageError(`${name} is not set.`);
+  return value;
+};
+
 const manifestSigningFromEnv = (): ManifestSigningOptions | undefined => {
   const publicKey = process.env.PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY;
   const privateKey = process.env.PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY || undefined;
+  let trustedPublicKeys: string[] | undefined;
+  try {
+    const raw = process.env.PAYLOAD_BACKUPS_MANIFEST_TRUSTED_PUBLIC_KEYS;
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed) || !parsed.every((key) => typeof key === "string"))
+        throw new Error();
+      trustedPublicKeys = parsed;
+    }
+  } catch {
+    throw new UsageError(
+      "PAYLOAD_BACKUPS_MANIFEST_TRUSTED_PUBLIC_KEYS must be a JSON array of PEM public keys.",
+    );
+  }
   if (!publicKey && privateKey) {
     throw new UsageError(
       "PAYLOAD_BACKUPS_MANIFEST_PRIVATE_KEY requires PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY.",
     );
   }
-  return publicKey ? { publicKey, privateKey } : undefined;
+  if (!publicKey && trustedPublicKeys?.length)
+    throw new UsageError("Historical trusted keys require PAYLOAD_BACKUPS_MANIFEST_PUBLIC_KEY.");
+  return publicKey ? { publicKey, privateKey, trustedPublicKeys } : undefined;
+};
+
+const retentionFromEnv = () => {
+  const raw = process.env.PAYLOAD_BACKUPS_RETENTION;
+  if (raw === undefined || raw === "") return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new UsageError("PAYLOAD_BACKUPS_RETENTION must contain a valid JSON policy object.");
+  }
+  try {
+    return normalizeRetentionPolicy(value);
+  } catch (error) {
+    throw new UsageError(
+      `Invalid PAYLOAD_BACKUPS_RETENTION: ${error instanceof Error ? error.message : "invalid policy"}`,
+    );
+  }
 };
 
 const contextFromOptions = (): SnapshotContext => {
@@ -196,14 +244,18 @@ const contextFromOptions = (): SnapshotContext => {
   return {
     storage: r2Configured
       ? cloudflareR2BackupStorage({
-          accountId: r2.accountId!,
-          bucket: r2.bucket!,
-          accessKeyId: r2.accessKeyId!,
-          secretAccessKey: r2.secretAccessKey!,
+          accountId: requireConfigured(r2.accountId, "PAYLOAD_BACKUPS_R2_ACCOUNT_ID"),
+          bucket: requireConfigured(r2.bucket, "PAYLOAD_BACKUPS_R2_BUCKET"),
+          accessKeyId: requireConfigured(r2.accessKeyId, "PAYLOAD_BACKUPS_R2_ACCESS_KEY_ID"),
+          secretAccessKey: requireConfigured(
+            r2.secretAccessKey,
+            "PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY",
+          ),
+          namespace,
         })
-      : createFilesystemStorage(root!),
-    namespace,
+      : createFilesystemStorage(requireConfigured(root, "--storage-dir"), namespace),
     maxBytes,
+    retention: retentionFromEnv(),
     manifestSigning: manifestSigningFromEnv(),
     ...(recipients?.length && { encryption: { recipients: parseRecipients(recipients) } }),
   };
@@ -224,7 +276,8 @@ const exists = (path: string): Promise<boolean> =>
 const completedById = async (ctx: SnapshotContext, id: string): Promise<SnapshotRecord> => {
   const { completed } = await listSnapshots(ctx);
   const record = completed.find((r) => r.manifest.snapshotId === id);
-  if (!record) throw new Error(`No committed snapshot ${id} in namespace ${ctx.namespace}.`);
+  if (!record)
+    throw new Error(`No committed snapshot ${id} in namespace ${ctx.storage.namespace}.`);
   return record;
 };
 
@@ -357,6 +410,69 @@ const commandPrune = async (ctx: SnapshotContext): Promise<number> => {
   return 0;
 };
 
+const commandRetentionPolicy = async (ctx: SnapshotContext): Promise<number> => {
+  const action = positional(1, "show|adopt|set");
+  const leaseContext = {
+    storage: ctx.storage,
+    namespace: ctx.storage.namespace,
+    now: ctx.now,
+  };
+  if (action === "show") {
+    const current = await getRetentionPolicy(leaseContext);
+    emit(
+      current,
+      current.policy
+        ? `Retention policy revision ${current.revision}: ${JSON.stringify(current.policy)} (coordination v${current.protocolVersion}).`
+        : `No retention policy is adopted (coordination v${current.protocolVersion}).`,
+    );
+    return 0;
+  }
+  if (action !== "adopt" && action !== "set") {
+    throw new UsageError(`Unknown retention-policy action "${action}".`);
+  }
+  if (!values.yes) {
+    throw new UsageError(`Pass --yes to confirm retention-policy ${action}.`);
+  }
+  const rawPolicy = process.env.PAYLOAD_BACKUPS_RETENTION;
+  if (rawPolicy === undefined || rawPolicy === "") {
+    throw new UsageError(
+      `Set PAYLOAD_BACKUPS_RETENTION to the exact normalized policy before retention-policy ${action}.`,
+    );
+  }
+  const policy = retentionFromEnv();
+  if (!policy) throw new UsageError("PAYLOAD_BACKUPS_RETENTION is required for this operation.");
+  if (action === "adopt") {
+    const result = await adoptRetentionPolicy(
+      leaseContext,
+      "cli-retention-adopt",
+      60 * 60_000,
+      policy,
+    );
+    emit(
+      result,
+      `Adopted retention policy at revision ${result.revision}: ${JSON.stringify(result.policy)}.`,
+    );
+    return 0;
+  }
+  const revisionText = values["from-revision"];
+  const revision = revisionText === undefined ? Number.NaN : Number(revisionText);
+  if (!Number.isSafeInteger(revision) || revision < 1 || revision >= Number.MAX_SAFE_INTEGER) {
+    throw new UsageError("retention-policy set requires --from-revision <positive revision>.");
+  }
+  const result = await setRetentionPolicy(
+    leaseContext,
+    "cli-retention-set",
+    60 * 60_000,
+    policy,
+    revision,
+  );
+  emit(
+    result,
+    `Changed retention policy to revision ${result.revision}: ${JSON.stringify(result.policy)}.`,
+  );
+  return 0;
+};
+
 const commandCleanup = async (ctx: SnapshotContext): Promise<number> => {
   const plan = await planCleanup(ctx);
   if (values["dry-run"]) {
@@ -443,7 +559,7 @@ const commandDelete = async (ctx: SnapshotContext): Promise<number> => {
     record
       ? [
           `Snapshot: ${id}`,
-          `Namespace: ${ctx.namespace}`,
+          `Namespace: ${ctx.storage.namespace}`,
           `Created: ${record.manifest.createdAt}`,
           `Size: ${record.storedBytes} bytes`,
           `Pinned: ${record.pinned ? "yes" : "no"}`,
@@ -473,13 +589,12 @@ const commandDoctor = async (): Promise<number> => {
   if (!namespace) throw new UsageError("--namespace is required.");
   const { storage, maxBytes } = root
     ? {
-        storage: createFilesystemStorage(root),
+        storage: createFilesystemStorage(root, namespace),
         maxBytes: values["max-bytes"] === undefined ? undefined : Number(values["max-bytes"]),
       }
     : contextFromOptions();
   const checks = await runDoctor({
     storageRoot: root,
-    namespace,
     storage,
     maxBytes,
     rpoMs,
@@ -502,14 +617,37 @@ const commandDoctor = async (): Promise<number> => {
 
 const commandInit = async (): Promise<number> => {
   const kind = positional(1, "generator");
+  if (kind === "local") {
+    if (!values.cron || !values.namespace) {
+      throw new UsageError("init local requires --cron and --namespace.");
+    }
+    const generated = localCronBackupTrigger().generate({
+      cron: values.cron,
+      namespace: values.namespace,
+      command: [
+        process.execPath,
+        resolve(process.cwd(), "node_modules/.bin/payload-backups"),
+        "create",
+        "--namespace",
+        values.namespace,
+      ],
+    });
+    emit(
+      generated,
+      `${generated.configuration}\n\n${generated.instructions.map((line) => `- ${line}`).join("\n")}`,
+    );
+    return 0;
+  }
   if (kind === "github-actions") {
     let result: GenerateGitHubActionsWorkflowResult;
     try {
       result = await generateGitHubActionsWorkflow({
         repositoryRoot: values.root,
-        applicationDirectory: values.dir ?? values["target-dir"],
+        applicationDirectory: values.dir,
         workflowName: values.name,
         workflowPath: values.path,
+        scheduleCron: values.cron,
+        runner: values.runner,
       });
     } catch (error) {
       throw new UsageError(
@@ -524,39 +662,7 @@ const commandInit = async (): Promise<number> => {
     );
     return 0;
   }
-  if (kind !== "cloudflare") throw new UsageError(`Unknown generator "${kind}".`);
-  const directory = values.dir ?? values["target-dir"] ?? DEFAULT_DIRECTORY;
-  if (values.overwrite) {
-    await confirmAction({
-      yes: values.yes,
-      question: `Update unchanged generated files in ${resolve(directory)}? Customized files are never changed. Type y to confirm [y/N]: `,
-    });
-  }
-  try {
-    const result = await generateCloudflareProject({
-      name: values.name ?? DEFAULT_WORKER_NAME,
-      directory,
-      overwrite: values.overwrite,
-    });
-    const { written, customized, unchanged } = result;
-    const notes =
-      customized.length > 0 ? `\nLeft customized files alone:\n${customized.join("\n")}` : "";
-    emit(
-      result,
-      unchanged
-        ? `Already initialized and unchanged: ${result.directory}`
-        : `Wrote ${written.length} file(s):\n${written.join("\n")}${notes}`,
-    );
-    return 0;
-  } catch (error) {
-    if (!(error instanceof CloudflareError)) throw error;
-    if (json) {
-      process.stderr.write(`${JSON.stringify({ error: error.message, code: error.code })}\n`);
-    } else {
-      process.stderr.write(`payload-backups: [${error.code}] ${error.message}\n`);
-    }
-    return error.exitStatus;
-  }
+  throw new UsageError(`Unknown generator "${kind}". Supported generators: local, github-actions.`);
 };
 
 const main = async (): Promise<number> => {
@@ -613,7 +719,6 @@ const main = async (): Promise<number> => {
         }
         const result = await runBackupOccurrence({
           storage: context.storage,
-          namespace: context.namespace,
           occurrenceKey,
           run: (onWarning) => createSnapshot({ ...context, onWarning }, source),
         });
@@ -662,6 +767,8 @@ const main = async (): Promise<number> => {
     }
     case "prune":
       return commandPrune(contextFromOptions());
+    case "retention-policy":
+      return commandRetentionPolicy(contextFromOptions());
     case "cleanup":
       return commandCleanup(contextFromOptions());
     case "reconcile":
@@ -688,7 +795,18 @@ const main = async (): Promise<number> => {
           "Pass the exact snapshot ID, its restore hold token and --yes after confirming the restore has stopped.",
         );
       }
-      if (!(await clearRestoreHold(contextFromOptions(), id, token))) {
+      const context = contextFromOptions();
+      if (
+        !(await clearRestoreHold(
+          {
+            storage: context.storage,
+            namespace: context.storage.namespace,
+            now: context.now,
+          },
+          id,
+          token,
+        ))
+      ) {
         throw new UsageError("The token does not match an active restore hold. Nothing changed.");
       }
       emit({ released: id }, `Released the restore hold on ${id}.`);

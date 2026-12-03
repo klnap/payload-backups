@@ -61,7 +61,7 @@ suite("plugin runner encrypts when encryption is configured (real PostgreSQL)", 
   });
 
   test("the stored artifact is ciphertext and its manifest records the encryption", async () => {
-    const storage = createFilesystemStorage(join(dir, "enc"));
+    const storage = createFilesystemStorage(join(dir, "enc"), "enc/prod");
     const identity = await generateIdentity(dir, "ops");
     const payload = { db: { poolOptions: { connectionString: source } } } as never;
     const result = await runBackup(payload, {
@@ -73,7 +73,7 @@ suite("plugin runner encrypts when encryption is configured (real PostgreSQL)", 
     } as never);
     expect(result.status).toBe("completed");
 
-    const listing = await listSnapshots({ storage, namespace: "enc/prod" });
+    const listing = await listSnapshots({ storage: { ...storage, namespace: "enc/prod" } });
     expect(listing.completed).toHaveLength(1);
     const record = listing.completed[0]!;
     expect(record.manifest.encryption?.recipientCount).toBe(1);
@@ -91,7 +91,10 @@ suite("plugin runner encrypts when encryption is configured (real PostgreSQL)", 
     expect(head.startsWith("age-encryption.org/v1")).toBe(true);
     // Verification of the encrypted artifact checks its hash without any identity.
     await expect(
-      verifySnapshot({ storage, namespace: "enc/prod" }, record.manifest.snapshotId),
+      verifySnapshot(
+        { storage: { ...storage, namespace: "enc/prod" } },
+        record.manifest.snapshotId,
+      ),
     ).resolves.toBeDefined();
   });
 });

@@ -1,23 +1,2 @@
-import type { BackupSchedulerAdapter } from "../core/scheduler.js";
-import { assertNamespace } from "../core/storage.js";
-import { parseCron } from "./cron.js";
-
 /** Dedicated Payload queue for backup jobs. The Payload jobs autorun must process this queue. */
 export const BACKUP_JOB_QUEUE = "payload-backups";
-
-/**
- * Payload-native scheduler. Its schedule is declared in the Payload config at build time, so
- * `syncSchedule` only validates the input and cannot register anything at runtime. `health` reports
- * `unknown` because this adapter cannot observe the Payload schedule.
- */
-export const payloadBackupScheduler = (): BackupSchedulerAdapter => ({
-  name: "payload-jobs",
-  kind: "payload-jobs",
-  async syncSchedule(spec) {
-    parseCron(spec.cron);
-    assertNamespace(spec.namespace);
-  },
-  async health() {
-    return { status: "unknown" };
-  },
-});

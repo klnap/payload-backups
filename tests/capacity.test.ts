@@ -16,7 +16,6 @@ import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { snapshotIdAt, writeSyntheticSnapshot } from "./support/synthetic.js";
 
 const SNAPSHOT_BYTES = 350_000; // 350 kB stands in for 350 MB. All ratios are preserved.
-const BUDGET = 8_000_000; // 8 kB-scaled equivalent of 8 GB.
 
 describe("reserve heuristic", () => {
   test("reserve is 150% of the largest of the last seven successful sizes", () => {
@@ -114,11 +113,11 @@ describe("post-commit reduction on real storage", () => {
   };
 
   test("seeded 22-snapshot history: retention keeps 19, and a 7.0 MB-scaled budget repairs the reserve by removing the oldest weekly-tier snapshot", async () => {
-    const storage = createFilesystemStorage(join(dir, "seeded"));
+    const storage = createFilesystemStorage(join(dir, "seeded"), "cap/seeded");
     const work = await mkdtemp(join(dir, "w-"));
     const ns = "cap/seeded";
     await seedTwentyTwo(storage, ns, work);
-    const ctx: SnapshotContext = { storage, namespace: ns, maxBytes: 7_000_000 };
+    const ctx: SnapshotContext = { storage: { ...storage, namespace: ns }, maxBytes: 7_000_000 };
 
     // createSnapshot runs retention before reserve reduction; mirror that order here.
     const pruned = await pruneSnapshots(ctx);
@@ -141,7 +140,7 @@ describe("post-commit reduction on real storage", () => {
   });
 
   test("steady daily history: a shortfall is repaired from the lowest rank, never from recent or pinned snapshots", async () => {
-    const storage = createFilesystemStorage(join(dir, "steady"));
+    const storage = createFilesystemStorage(join(dir, "steady"), "cap/steady");
     const work = await mkdtemp(join(dir, "w-"));
     const ns = "cap/steady";
     const day = 86_400_000;
@@ -160,13 +159,13 @@ describe("post-commit reduction on real storage", () => {
       new Date(start + 10 * day).toISOString().replace(/\.\d{3}Z$/, ".000Z"),
       "0000000b",
     );
-    const withoutBudget: SnapshotContext = { storage, namespace: ns };
+    const withoutBudget: SnapshotContext = { storage: { ...storage, namespace: ns } };
     await pruneSnapshots(withoutBudget);
     const retained = (await listSnapshots(withoutBudget)).completed.length;
     expect(retained).toBeGreaterThan(14);
 
     const budget = retained * SNAPSHOT_BYTES + 100_000; // 525 kB reserve cannot fit without removal
-    const ctx: SnapshotContext = { storage, namespace: ns, maxBytes: budget };
+    const ctx: SnapshotContext = { storage: { ...storage, namespace: ns }, maxBytes: budget };
     const report = await withLease({ storage, namespace: ns }, "test", 60_000, (lease) =>
       reserveAfterCommit(ctx, lease),
     );
@@ -184,7 +183,7 @@ describe("post-commit reduction on real storage", () => {
   });
 
   test("a reserve that cannot be reached is reported, not forced, and protected history survives", async () => {
-    const storage = createFilesystemStorage(join(dir, "tiny"));
+    const storage = createFilesystemStorage(join(dir, "tiny"), "cap/tiny");
     const work = await mkdtemp(join(dir, "w-"));
     const ns = "cap/tiny";
     await writeSyntheticSnapshot(storage, work, {
@@ -199,7 +198,7 @@ describe("post-commit reduction on real storage", () => {
       createdAt: "2026-11-27T02:00:00.000Z",
       bytes: SNAPSHOT_BYTES,
     });
-    const ctx: SnapshotContext = { storage, namespace: ns, maxBytes: 600_000 };
+    const ctx: SnapshotContext = { storage: { ...storage, namespace: ns }, maxBytes: 600_000 };
     const report = await withLease({ storage, namespace: ns }, "test", 60_000, (lease) =>
       reserveAfterCommit(ctx, lease),
     );
@@ -215,7 +214,7 @@ describe("post-commit reduction on real storage", () => {
       return seed / 2_147_483_648;
     };
     for (let run = 0; run < 12; run++) {
-      const storage = createFilesystemStorage(join(dir, `prop-${run}`));
+      const storage = createFilesystemStorage(join(dir, `prop-${run}`), `prop/run${run}`);
       const work = await mkdtemp(join(dir, "pw-"));
       const ns = `prop/run${run}`;
       const count = 6 + Math.floor(random() * 14);
@@ -236,9 +235,9 @@ describe("post-commit reduction on real storage", () => {
           pinned,
         });
       }
-      const listing = await listSnapshots({ storage, namespace: ns });
+      const listing = await listSnapshots({ storage: { ...storage, namespace: ns } });
       const budget = Math.floor(listing.totalBytes * (0.5 + random() * 0.6));
-      const ctx: SnapshotContext = { storage, namespace: ns, maxBytes: budget };
+      const ctx: SnapshotContext = { storage: { ...storage, namespace: ns }, maxBytes: budget };
       const newestThree = listing.completed.slice(0, 3).map((r) => r.manifest.snapshotId);
 
       const report = await withLease({ storage, namespace: ns }, "test", 60_000, (lease) =>
@@ -291,7 +290,7 @@ describe("adversarial budget: stalled upload lands after takeover and reservatio
   });
 
   test("A cannot publish or delete; landed bytes are counted by B; the overage is at most A's late artifact", async () => {
-    const base = createFilesystemStorage(join(dir, "adversarial"));
+    const base = createFilesystemStorage(join(dir, "adversarial"), "adv/prod");
     const ns = "adv/prod";
     const work = await mkdtemp(join(dir, "w-"));
     const start = Date.parse("2026-11-28T14:00:00Z");
@@ -350,7 +349,9 @@ describe("adversarial budget: stalled upload lands after takeover and reservatio
         admitReservation(ctx, bytesB),
       ),
     ).rejects.toMatchObject({ code: "capacity-exceeded" });
-    expect((await listSnapshots({ storage: base, namespace: ns, now })).reservedBytes).toBe(bytesA);
+    expect((await listSnapshots({ storage: { ...base, namespace: ns }, now })).reservedBytes).toBe(
+      bytesA,
+    );
 
     // A's bytes land now, after A's reservation passed its deadline.
     release();
@@ -367,10 +368,12 @@ describe("adversarial budget: stalled upload lands after takeover and reservatio
     await expect(leaseA.record({ type: "delete", snapshotId: idB })).rejects.toMatchObject({
       code: "lost",
     });
-    expect((await listSnapshots({ storage: base, namespace: ns, now })).completed).toEqual([]);
+    expect((await listSnapshots({ storage: { ...base, namespace: ns }, now })).completed).toEqual(
+      [],
+    );
 
     // Landed bytes plus A's remaining charge stay within the budget; B's next admission still refuses.
-    const landed = await listSnapshots({ storage: base, namespace: ns, now });
+    const landed = await listSnapshots({ storage: { ...base, namespace: ns }, now });
     expect(landed.totalBytes).toBe(bytesA);
     expect(landed.totalBytes).toBeLessThanOrEqual(BUDGET);
     const { state } = await readState(base, ns);

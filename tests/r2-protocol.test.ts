@@ -218,6 +218,7 @@ export class R2Model {
     const model = this;
     return {
       name: "cloudflare-r2",
+      namespace: NS,
       coordinationSafe: true,
       async put(key, sourceFile, options) {
         const body = await readFile(sourceFile, "utf8");
@@ -432,7 +433,6 @@ describe("R2 model: coordination protocol against documented conditional-write s
           void m.track(acquireLease(ctxOf(m), `B${i}`, TTL)).catch(() => undefined);
       });
       const [outcome] = await run(m, [stalled]);
-      const head = await headOf(m);
       expectFenced(
         m,
         "resurrection",

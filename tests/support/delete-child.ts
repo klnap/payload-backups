@@ -7,9 +7,8 @@ import { once } from "node:events";
 import { createFilesystemStorage } from "../../src/storage/filesystem.js";
 
 const [root, namespace, id, targetUrl] = process.argv.slice(2) as [string, string, string, string];
-const storage = createFilesystemStorage(root);
+const storage = createFilesystemStorage(root, namespace);
 const ctx: SnapshotContext = {
-  namespace,
   storage: {
     ...storage,
     async get(key, path) {

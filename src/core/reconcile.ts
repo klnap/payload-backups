@@ -9,9 +9,9 @@ import {
 } from "./coordination.js";
 import { type BackupManifest, parseManifest, sha256File } from "./manifest.js";
 import {
+  confirmedOrphanIds,
   cleanupIncomplete,
-  listSnapshots,
-  planCleanup,
+  listSnapshotsFromState,
   type SnapshotContext,
 } from "./snapshots.js";
 import { assertNamespace, BackupStorageError } from "./storage.js";
@@ -48,6 +48,7 @@ export type ReconcileItem = {
 };
 
 export type ReconcilePlan = {
+  /** Resolved namespace copied from the storage provider for operator reporting. */
   namespace: string;
   budgetBytes?: number;
   occupiedBytes: number;
@@ -96,9 +97,9 @@ const landedMatches = async (
   }
   if (
     size !== manifest.artifact.size ||
-    manifest.namespace !== ctx.namespace ||
+    manifest.namespace !== ctx.storage.namespace ||
     manifest.artifact.key !== key ||
-    artifactKeyOf(ctx.namespace, manifest.snapshotId) !== key
+    artifactKeyOf(ctx.storage.namespace, manifest.snapshotId) !== key
   )
     return false;
   const dir = await mkdtemp(join(tmpdir(), "payload-backups-reconcile-"));
@@ -120,7 +121,7 @@ const classifyReservation = async (
   entry: Extract<SnapshotState, { status: "reserved" }>,
   inputs: { leaseHeld: boolean; now: number; uploads: number; verify: boolean },
 ): Promise<ReconcileItem | undefined> => {
-  const key = artifactKeyOf(ctx.namespace, id);
+  const key = artifactKeyOf(ctx.storage.namespace, id);
   const landed = await ctx.storage.stat(key);
   if (inputs.leaseHeld && inputs.now < entry.reservedUntil) {
     return {
@@ -187,14 +188,18 @@ export const planReconcile = async (
   ctx: SnapshotContext,
   options: { verify: boolean },
 ): Promise<ReconcilePlan> => {
-  assertNamespace(ctx.namespace);
-  const { state } = await readState(ctx.storage, ctx.namespace);
-  const listing = await listSnapshots(ctx);
-  // Orphans past the incomplete grace, as the protocol's own cleanup defines them.
-  const confirmedOrphans = new Set((await planCleanup(ctx)).remove);
-  const leaseHeld = await namespaceLeaseHeld(ctx);
+  assertNamespace(ctx.storage.namespace);
+  const { state } = await readState(ctx.storage, ctx.storage.namespace);
+  const listing = await listSnapshotsFromState(ctx, state);
+  // Use the same validated listing; planCleanup would list and authenticate every manifest again.
   const now = (ctx.now ?? (() => new Date()))().getTime();
-  const prefix = `${ctx.namespace}/snapshots/`;
+  const confirmedOrphans = new Set(confirmedOrphanIds(state, listing, now));
+  const leaseHeld = await namespaceLeaseHeld({
+    storage: ctx.storage,
+    namespace: ctx.storage.namespace,
+    now: ctx.now,
+  });
+  const prefix = `${ctx.storage.namespace}/snapshots/`;
 
   const uploads = new Map<string, string[]>();
   if (ctx.storage.listUploads) {
@@ -276,7 +281,7 @@ export const planReconcile = async (
   }
 
   const plan: ReconcilePlan = {
-    namespace: ctx.namespace,
+    namespace: ctx.storage.namespace,
     budgetBytes: ctx.maxBytes,
     occupiedBytes: listing.totalBytes - listing.reservedBytes,
     reservedBytes: listing.reservedBytes,

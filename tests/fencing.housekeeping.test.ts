@@ -71,12 +71,12 @@ suiteWith(missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTG
 
     test("a retention failure after the commit keeps the snapshot listed and reports a warning", async () => {
       const ns = "housekeeping/library";
-      const storage = createFilesystemStorage(join(dir, "library"));
+      const storage = createFilesystemStorage(join(dir, "library"), "housekeeping/library");
       await seedDailyHistory(storage, ns, dir);
       const warnings: string[] = [];
       const ctx: SnapshotContext = {
-        storage: deleteFails(storage),
-        namespace: ns,
+        storage: { ...deleteFails(storage), namespace: ns },
+
         onWarning: (message) => warnings.push(message),
       };
 
@@ -84,7 +84,7 @@ suiteWith(missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTG
 
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toContain("retention failed");
-      const listed = await listSnapshots({ storage, namespace: ns });
+      const listed = await listSnapshots({ storage: { ...storage, namespace: ns } });
       expect(listed.completed.map((item) => item.manifest.snapshotId)).toContain(
         manifest.snapshotId,
       );
@@ -92,7 +92,7 @@ suiteWith(missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTG
 
     test("a run with a retention failure after the commit is reported as completed with the warning", async () => {
       const ns = "housekeeping/run";
-      const storage = createFilesystemStorage(join(dir, "run"));
+      const storage = createFilesystemStorage(join(dir, "run"), "housekeeping/run");
       await seedDailyHistory(storage, ns, dir);
       const payload = { db: { poolOptions: { connectionString: source } } } as never;
 
@@ -106,7 +106,7 @@ suiteWith(missingPrerequisites(["pg_dump", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTG
       if (result.status !== "completed") throw new Error("the run must complete");
       expect(result.warnings).toHaveLength(1);
       expect(result.warnings[0]).toContain("retention failed");
-      const listed = await listSnapshots({ storage, namespace: ns });
+      const listed = await listSnapshots({ storage: { ...storage, namespace: ns } });
       expect(listed.completed.map((item) => item.manifest.snapshotId)).toContain(result.snapshotId);
     });
   },

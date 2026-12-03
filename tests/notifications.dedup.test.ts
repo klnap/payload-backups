@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Payload } from "payload";
-import { reportIncident, resolveIncident } from "../src/notifications/send.js";
+import { reportIncident } from "../src/notifications/send.js";
 import { PENDING_RETRY_MS } from "../src/notifications/state.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 
@@ -28,9 +28,10 @@ const sentSubjects = (mailbox: string): string[] =>
 /** In-process stub Payload with the same mailbox contract as the child process. */
 const stubPayload = (mailbox: string): Payload =>
   ({
+    config: {
+      custom: { payloadBackups: { notifications: { recipients: ["ops@example.test"] } } },
+    },
     logger: { error: () => undefined },
-    findGlobal: async () => ({ recipients: [{ email: "ops@example.test" }] }),
-    updateGlobal: async () => undefined,
     sendEmail: async (message: { subject: string; to: string[] }) => {
       appendFileSync(mailbox, `${JSON.stringify({ subject: message.subject, to: message.to })}\n`);
     },
@@ -106,7 +107,7 @@ describe("incident dedup across processes", () => {
     await killAt(proc, marker);
 
     expect(sentSubjects(mailbox)).toHaveLength(0);
-    const storage = createFilesystemStorage(root);
+    const storage = createFilesystemStorage(root, "dedup/prod");
     const versions: string[] = [];
     for await (const object of storage.list(`${NAMESPACE}/notifications/backup-failed/`)) {
       versions.push(object.key);
@@ -146,7 +147,7 @@ describe("incident dedup across processes", () => {
     await killAt(proc, marker);
     expect(sentSubjects(mailbox)).toEqual([OPEN_SUBJECT]);
 
-    const storage = createFilesystemStorage(root);
+    const storage = createFilesystemStorage(root, "dedup/prod");
     await reportIncident(
       stubPayload(mailbox),
       storage,

@@ -15,7 +15,7 @@ const run = promisify(execFile);
 test("a prune process and explicit deletion preserve the artifact until restore finishes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pb-restore-coordination-"));
   const root = join(dir, "storage");
-  const storage = createFilesystemStorage(root);
+  const storage = createFilesystemStorage(root, "restore/coordination");
   const namespace = "restore/coordination";
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
@@ -34,7 +34,7 @@ test("a prune process and explicit deletion preserve the artifact until restore 
       await finish.promise;
     },
   };
-  const ctx = { storage, namespace, databaseAdapter };
+  const ctx = { storage, databaseAdapter };
   const first = snapshotIdAt("2026-01-02T00:00:00Z");
   const artifact = `${namespace}/snapshots/${first}/database.dump`;
   const cli = (...args: string[]) =>
@@ -67,11 +67,16 @@ test("a prune process and explicit deletion preserve the artifact until restore 
       await expect(deleteSnapshot(ctx, first, { allowPinned: true })).rejects.toMatchObject({
         code: "restore-in-progress",
       });
-      await withLease(ctx, "another-backup", 60_000, async (lease) => {
-        expect(
-          await lease.record({ type: "reserve", snapshotId: first, bytes: 42, reservedUntil: 0 }),
-        ).toBe(false);
-      });
+      await withLease(
+        { storage: ctx.storage, namespace: ctx.storage.namespace },
+        "another-backup",
+        60_000,
+        async (lease) => {
+          expect(
+            await lease.record({ type: "reserve", snapshotId: first, bytes: 42, reservedUntil: 0 }),
+          ).toBe(false);
+        },
+      );
     } finally {
       finish.resolve();
       await restored;
@@ -82,7 +87,7 @@ test("a prune process and explicit deletion preserve the artifact until restore 
       import { restoreSnapshot } from ${JSON.stringify(snapshotModule)};
       import { createFilesystemStorage } from ${JSON.stringify(storageModule)};
       await restoreSnapshot({
-        storage: createFilesystemStorage(${JSON.stringify(root)}),
+        storage: createFilesystemStorage(${JSON.stringify(root)}, ${JSON.stringify(namespace)}),
         namespace: ${JSON.stringify(namespace)},
         databaseAdapter: {
           engine: "postgres",

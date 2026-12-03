@@ -19,6 +19,7 @@ import {
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import {
+  assertNamespace,
   assertSafeKey,
   type BackupStorageAdapter,
   BackupStorageError,
@@ -48,6 +49,7 @@ export type CloudflareR2Options = {
   bucket: string;
   accessKeyId: string;
   secretAccessKey: string;
+  namespace: string;
 };
 
 type R2AdapterOptions = CloudflareR2Options & {
@@ -84,6 +86,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export const createR2BackupStorageForTesting = (
   options: R2AdapterOptions,
 ): BackupStorageAdapter => {
+  assertNamespace(options.namespace);
   const sdk: R2SendClient =
     options.client ??
     new S3Client({
@@ -236,7 +239,7 @@ export const createR2BackupStorageForTesting = (
   /**
    * Uploads in parts. The upload is created before any part and is known to the key only: a lost create
    * response leaves an upload that only `abortUploads` can find. Completion is conditional, so a fenced key
-   * (see docs/coordination.md) refuses it. A definitive failure aborts the upload. An ambiguous completion is
+   * refuses it. A definitive failure aborts the upload. An ambiguous completion is
    * never aborted here: it is decided by reading the object back.
    */
   const putMultipart = async (
@@ -368,7 +371,8 @@ export const createR2BackupStorageForTesting = (
 
   return {
     name: "cloudflare-r2",
-    // Live R2 evidence and provider guarantees satisfy the coordination contract (see docs/r2.md).
+    namespace: options.namespace,
+    // Coordination safety is exercised by the storage contract and protocol tests.
     coordinationSafe: true,
 
     async put(key, sourceFile, putOptions) {

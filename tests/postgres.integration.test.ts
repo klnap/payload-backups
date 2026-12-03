@@ -21,6 +21,9 @@ import {
   SnapshotError,
   verifySnapshot,
 } from "../src/core/snapshots.js";
+import { localBackupExecutor } from "../src/core/executor.js";
+import { runBackupWithProviders } from "../src/core/configuration.js";
+import { defineBackupTriggerProvider } from "../src/core/scheduler.js";
 import { verifySnapshotRestore } from "../src/index.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
@@ -91,8 +94,8 @@ suite("PostgreSQL vertical slice (real database)", () => {
   });
 
   const ctxFor = (overrides: Partial<SnapshotContext> = {}): SnapshotContext => ({
-    storage: createFilesystemStorage(storageRoot),
-    namespace: "test/production",
+    storage: createFilesystemStorage(storageRoot, "test/production"),
+
     ...overrides,
   });
 
@@ -122,7 +125,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
         );
       }
 
-      const ctx = ctxFor({ namespace: "rt/libpq-environment" });
+      const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "rt/libpq-environment") });
       const previousAddress = process.env.PGHOSTADDR;
       process.env.PGHOSTADDR = otherHost ?? "invalid-numeric-address";
       const manifest = await createSnapshot(ctx, { connectionString: sourceUrl }).finally(() => {
@@ -145,13 +148,13 @@ suite("PostgreSQL vertical slice (real database)", () => {
     const target = await createDatabase("pb_dst_roundtrip");
 
     const manifest = await createSnapshot(
-      { ...ctxFor(), namespace: "rt/prod" },
+      { ...ctxFor(), storage: createFilesystemStorage(storageRoot, "rt/prod") },
       { connectionString: sourceUrl },
     );
     expect(manifest.engine).toBe("postgres");
     expect(manifest.artifact.size).toBeGreaterThan(0);
 
-    const ctx = ctxFor({ namespace: "rt/prod" });
+    const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "rt/prod") });
     const { completed, incomplete } = await listSnapshots(ctx);
     expect(completed.map((r) => r.manifest.snapshotId)).toEqual([manifest.snapshotId]);
     expect(incomplete).toEqual([]);
@@ -186,7 +189,9 @@ suite("PostgreSQL vertical slice (real database)", () => {
     const source = await createDatabase("pb_src_restore_verify");
     await psql(source, FIXTURE_SQL);
     await psql(source, "create extension pg_trgm");
-    const ctx = ctxFor({ namespace: "rt/restore-verification" });
+    const ctx = ctxFor({
+      storage: createFilesystemStorage(storageRoot, "rt/restore-verification"),
+    });
     const manifest = await createSnapshot(ctx, { connectionString: source });
     const server = { connectionString: ADMIN_URL };
 
@@ -241,7 +246,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
     if (!ADMIN_URL) throw new Error("Missing test PostgreSQL URL.");
     const database = `pb_dump_interrupt_${randomUUID().replaceAll("-", "")}`;
     const source = await createDatabase(database);
-    const ctx = ctxFor({ namespace: "rt/interrupted-dump" });
+    const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "rt/interrupted-dump") });
     const connection = { connectionString: source };
 
     try {
@@ -291,7 +296,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
   });
 
   test("a missing coordination state refuses listing when an uncommitted artifact exists", async () => {
-    const ctx = ctxFor({ namespace: "partial/prod" });
+    const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "partial/prod") });
     const partial = join(workDir, "partial.dump");
     await writeFile(partial, "not really a dump");
     await ctx.storage.put(
@@ -310,7 +315,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
   test("a corrupted artifact fails verification and restore", async () => {
     const sourceUrl = await createDatabase("pb_src_corrupt");
     await psql(sourceUrl, FIXTURE_SQL);
-    const ctx = ctxFor({ namespace: "corrupt/prod" });
+    const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "corrupt/prod") });
     const manifest = await createSnapshot(ctx, { connectionString: sourceUrl });
 
     const artifactPath = join(storageRoot, ...manifest.artifact.key.split("/"));
@@ -330,7 +335,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
   test("restore refuses a target database that already has user tables", async () => {
     const sourceUrl = await createDatabase("pb_src_nonempty");
     await psql(sourceUrl, FIXTURE_SQL);
-    const ctx = ctxFor({ namespace: "nonempty/prod" });
+    const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "nonempty/prod") });
     const manifest = await createSnapshot(ctx, { connectionString: sourceUrl });
     const target = await createDatabase("pb_dst_nonempty");
     await psql(target, "create table existing (id int)");
@@ -351,7 +356,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
     const source = await createDatabase("pb_src_restore_connected");
     const target = await createDatabase("pb_dst_restore_connected");
     await psql(source, "create table restored (marker text); insert into restored values ('ok')");
-    const ctx = ctxFor({ namespace: "rt/restore-connected" });
+    const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "rt/restore-connected") });
     const manifest = await createSnapshot(ctx, { connectionString: source });
     const client = spawn("psql", ["--no-password", "-qtAX", "-v", "ON_ERROR_STOP=1"], {
       env: { ...process.env, ...libpqEnvironment(target) },
@@ -378,7 +383,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
     const source = await createDatabase("pb_src_restore_literal");
     const target = await createDatabase("pb_restore='literal");
     await psql(source, "create table restored (marker text); insert into restored values ('ok')");
-    const ctx = ctxFor({ namespace: "rt/restore-literal" });
+    const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "rt/restore-literal") });
     const manifest = await createSnapshot(ctx, { connectionString: source });
     await restoreSnapshot(ctx, manifest.snapshotId, { connectionString: target });
     expect((await psql(target, "select marker from restored")).stdout.trim()).toBe("ok");
@@ -387,7 +392,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
   test("restore refuses a target with non-table user objects before reading the archive", async () => {
     const sourceUrl = await createDatabase("pb_src_non_table");
     await psql(sourceUrl, "create table source_data (id integer)");
-    const ctx = ctxFor({ namespace: "non-table/prod" });
+    const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "non-table/prod") });
     const manifest = await createSnapshot(ctx, { connectionString: sourceUrl });
     const target = await createDatabase("pb_dst_non_table");
     await psql(
@@ -408,7 +413,7 @@ suite("PostgreSQL vertical slice (real database)", () => {
   test("restore refuses database-level objects even when they are outside a schema", async () => {
     const sourceUrl = await createDatabase("pb_src_database_object");
     await psql(sourceUrl, "create table source_data (id integer)");
-    const ctx = ctxFor({ namespace: "database-object/prod" });
+    const ctx = ctxFor({ storage: createFilesystemStorage(storageRoot, "database-object/prod") });
     const manifest = await createSnapshot(ctx, { connectionString: sourceUrl });
     const target = await createDatabase("pb_dst_database_object");
     await psql(target, "select lo_create(0)");
@@ -422,8 +427,8 @@ suite("PostgreSQL vertical slice (real database)", () => {
     const sourceUrl = await createDatabase("pb_src_retention");
     await psql(sourceUrl, "create table t (id int)");
     const ctx = ctxFor({
-      namespace: "retain/prod",
       retention: { daily: 1, weekly: 0, monthly: 0 },
+      storage: createFilesystemStorage(storageRoot, "retain/prod"),
     });
     const first = (await createSnapshot(ctx, { connectionString: sourceUrl })).snapshotId;
     await pinSnapshot(ctx, first);
@@ -440,11 +445,48 @@ suite("PostgreSQL vertical slice (real database)", () => {
     expect(await pruneSnapshots(ctx)).toEqual([]);
   });
 
+  test("headless provider execution applies its configured zero-retention policy", async () => {
+    const sourceUrl = await createDatabase("pb_src_headless_retention");
+    await psql(sourceUrl, "create table retained_data (id serial primary key, value text)");
+    await psql(sourceUrl, "insert into retained_data (value) values ('verified')");
+    const storage = createFilesystemStorage(
+      join(workDir, "headless-retention"),
+      "headless/retention",
+    );
+    const trigger = defineBackupTriggerProvider({
+      name: "integration-trigger",
+      capabilities: [],
+      generate: () => ({ configuration: "", instructions: [] }),
+    });
+    for (let i = 0; i < 5; i++) {
+      const result = await runBackupWithProviders(
+        {
+          trigger,
+          executor: localBackupExecutor(),
+          storage,
+          retention: { daily: 0, weekly: 0, monthly: 0 },
+        },
+        { connectionString: sourceUrl },
+        { requestId: `headless-retention-${i}`, trigger: "manual" },
+      );
+      expect(result.state).toBe("completed");
+    }
+    const retained = await listSnapshots({ storage });
+    expect(retained.completed).toHaveLength(3);
+    const restored = await createDatabase("pb_dst_headless_retention");
+    await restoreSnapshot({ storage }, retained.completed[0]!.manifest.snapshotId, {
+      connectionString: restored,
+    });
+    expect(
+      (await psql(restored, "select value from retained_data order by id")).stdout.trim(),
+    ).toBe("verified");
+  });
+
   test("capacity: an over-budget backup fails closed and leaves committed snapshots intact", async () => {
     const sourceUrl = await createDatabase("pb_src_capacity");
     await psql(sourceUrl, FIXTURE_SQL);
-    const storage = createFilesystemStorage(join(workDir, "cap-storage"));
-    const base = { storage, namespace: "cap/prod" };
+    const storage = createFilesystemStorage(join(workDir, "cap-storage"), "cap/prod");
+    const base = { storage };
     const first = await createSnapshot(base, { connectionString: sourceUrl });
     const used = (await listSnapshots(base)).completed[0]?.storedBytes ?? 0;
 

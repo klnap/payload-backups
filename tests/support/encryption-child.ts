@@ -14,6 +14,6 @@ const [root, namespace, sourceUrl, recipient] = process.argv.slice(2) as [
 
 process.stdout.write("ready\n");
 await createSnapshot(
-  { storage: createFilesystemStorage(root), namespace, encryption: { recipients: [recipient] } },
+  { storage: createFilesystemStorage(root, namespace), encryption: { recipients: [recipient] } },
   { connectionString: sourceUrl },
 );

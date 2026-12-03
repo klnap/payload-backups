@@ -437,7 +437,9 @@ describe("R2 read-only operations do not depend on coordinationSafe", () => {
       const unsafe = { ...storage, coordinationSafe: false };
       const listing = await listSnapshots(ctxOf(unsafe));
       expect(listing.completed.map((r) => r.manifest.snapshotId)).toEqual([idOf(1)]);
-      await expect(acquireLease(ctxOf(unsafe), "refused", 1_000)).rejects.toMatchObject({
+      await expect(
+        acquireLease({ storage: unsafe, namespace: unsafe.namespace }, "refused", 1_000),
+      ).rejects.toMatchObject({
         code: "unsafe-storage",
       });
     } finally {

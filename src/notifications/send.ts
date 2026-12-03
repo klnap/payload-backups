@@ -1,17 +1,10 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Forbidden, type Payload, type PayloadRequest } from "payload";
+import type { Payload } from "payload";
 import { BackupStorageError, type BackupStorageAdapter, assertNamespace } from "../core/storage.js";
-import type { BackupAccessFunction } from "../plugin/options.js";
+import { type BackupSettings, type NotificationEvent, parseBackupSettings } from "./settings.js";
 import {
-  BACKUP_SETTINGS_SLUG,
-  type BackupSettings,
-  type NotificationEvent,
-  parseBackupSettings,
-} from "./settings.js";
-import {
-  canSendTestEmail,
   type IncidentRecord,
   type IncidentType,
   observeFailure,
@@ -24,7 +17,7 @@ import {
 /**
  * Runs notification calls one at a time per namespace inside this process. Cross-process dedup does not
  * depend on it: incident records are created with a no-overwrite put, so only one process can record
- * each transition. See docs/notifications.md.
+ * each transition. The user-facing notification behavior is summarized in the deployment guide.
  */
 const chains = new Map<string, Promise<unknown>>();
 const serialize = <T>(key: string, work: () => Promise<T>): Promise<T> => {
@@ -66,17 +59,12 @@ const compose = (namespace: string, title: string, detail: string, at: number): 
   };
 };
 
-const readSettings = async (payload: Payload): Promise<BackupSettings> =>
-  parseBackupSettings(
-    await payload.findGlobal({ slug: BACKUP_SETTINGS_SLUG as never, overrideAccess: true }),
-  );
-
-const saveDedup = (payload: Payload, dedup: BackupSettings["dedup"]) =>
-  payload.updateGlobal({
-    slug: BACKUP_SETTINGS_SLUG as never,
-    overrideAccess: true,
-    data: { dedup } as never,
-  });
+const readSettings = async (payload: Payload): Promise<BackupSettings> => {
+  const resolved = (payload.config.custom as Record<string, unknown> | undefined)?.payloadBackups as
+    | { notifications?: unknown }
+    | undefined;
+  return parseBackupSettings(resolved?.notifications);
+};
 
 /**
  * Sends one email to every recipient when the event is enabled. Delivery is attempted after the
@@ -340,37 +328,3 @@ export const notifyBackupCompleted = (
       compose(namespace, TITLES["backup-completed"], `Snapshot ${snapshotId} committed.`, at),
     );
   });
-
-/**
- * Sends a test email to the configured recipients. Authorized by `access.manage` and limited to one
- * per namespace every 10 minutes. Unlike the other notifications, delivery errors are returned.
- */
-export const sendTestEmail = async (
-  payload: Payload,
-  args: { req: PayloadRequest; namespace: string; manage: BackupAccessFunction; now?: number },
-): Promise<{ sent: boolean; reason?: "no-recipients" | "rate-limited" }> => {
-  if ((await args.manage({ req: args.req })) !== true) throw new Forbidden(args.req.t);
-  const at = args.now ?? Date.now();
-  return serialize(args.namespace, async () => {
-    const settings = await readSettings(payload);
-    if (!canSendTestEmail(settings.dedup.testEmailAt[args.namespace], at)) {
-      return { sent: false, reason: "rate-limited" as const };
-    }
-    if (settings.recipients.length === 0) return { sent: false, reason: "no-recipients" as const };
-    // Reserve the rate-limit slot before sending, so a concurrent request sees it.
-    await saveDedup(payload, {
-      ...settings.dedup,
-      testEmailAt: { ...settings.dedup.testEmailAt, [args.namespace]: at },
-    });
-    await payload.sendEmail({
-      to: settings.recipients,
-      ...compose(
-        args.namespace,
-        "Backup notification test",
-        "Test email from payload-backups.",
-        at,
-      ),
-    });
-    return { sent: true };
-  });
-};

@@ -1,4 +1,4 @@
-import { assertCron, assertUtcProcess } from "../src/plugin/options.js";
+import { assertCron, assertUtcProcess, resolveBackupsOptions } from "../src/plugin/options.js";
 import { libpqEnvironment } from "../src/adapters/database/postgres.js";
 import type { BackupDatabaseAdapter } from "../src/core/database.js";
 import { githubActionsBackupExecutor } from "../src/executor/github-actions.js";
@@ -17,10 +17,10 @@ const processIsUtc = (): boolean => {
     return false;
   }
 };
-const storage = createFilesystemStorage("/tmp/payload-backups-plugin-unit");
+const storage = createFilesystemStorage("/tmp/payload-backups-plugin-unit", "acme/production");
 const req = { t: undefined } as unknown as PayloadRequest;
 const baseConfig = { secret: "x" } as unknown as Config;
-const options = { storage, namespace: "acme/production" };
+const options = { storage };
 
 describe("backups() plugin config", () => {
   test("merges its task without replacing host tasks or jobs settings", () => {
@@ -33,22 +33,60 @@ describe("backups() plugin config", () => {
     expect(config.jobs?.tasks?.map((t) => t.slug)).toEqual(["host-task", BACKUP_TASK_SLUG]);
   });
 
+  test("registers no backup Admin UI, routes, or globals", () => {
+    const admin = {
+      components: {
+        afterNavLinks: ["host/navigation"],
+        views: { dashboard: { Component: "host/dashboard" } },
+      },
+    };
+    const global = { slug: "host-global", fields: [] };
+    const input = {
+      ...baseConfig,
+      admin,
+      endpoints: [{ path: "/host", method: "get", handler: () => new Response() }],
+      globals: [global],
+    } as unknown as Config;
+    const result = backups(options)(input) as Config;
+    expect(result.admin).toBe(admin);
+    expect(result.endpoints?.map((endpoint) => endpoint.path)).toEqual(["/host"]);
+    expect(result.globals).toEqual([global]);
+  });
+
   test("returns the config unchanged when disabled", () => {
     const input = { ...baseConfig } as Config;
     expect(backups({ enabled: false })(input)).toBe(input);
   });
 
   test("requires storage when enabled", () => {
-    expect(() => backups({ namespace: "acme/production" } as never)(baseConfig)).toThrow(
-      /storage is required/,
-    );
+    expect(() => backups({} as never)(baseConfig)).toThrow(/storage is required/);
   });
 
-  test("validates the namespace", () => {
-    expect(() => backups({ storage, namespace: "Bad Name" })(baseConfig)).toThrow(
+  test("validates the storage provider namespace", () => {
+    expect(() => backups({ storage: { ...storage, namespace: "Bad Name" } })(baseConfig)).toThrow(
       /Invalid namespace/,
     );
-    expect(() => backups({ storage } as never)(baseConfig)).toThrow(/namespace is required/);
+    expect(() =>
+      backups({ storage: { ...storage, namespace: undefined } as never })(baseConfig),
+    ).toThrow(/namespace/i);
+  });
+
+  test("normalizes partial retention settings and rejects unknown policy fields", () => {
+    expect(
+      resolveBackupsOptions({ ...options, retention: { weekly: 0 } }, baseConfig).retention,
+    ).toEqual({ daily: 14, weekly: 0, monthly: 6 });
+    expect(
+      resolveBackupsOptions(
+        { ...options, retention: { daily: 0, weekly: 0, monthly: 0 } },
+        baseConfig,
+      ).retention,
+    ).toEqual({ daily: 0, weekly: 0, monthly: 0 });
+    expect(() =>
+      resolveBackupsOptions(
+        { ...options, retention: { daily: 1, yearly: 2 } as never },
+        baseConfig,
+      ),
+    ).toThrow(/Unknown retention option/);
   });
 
   test("custom database adapters require an explicit source and are retained in resolved options", () => {
@@ -114,6 +152,15 @@ describe("backups() plugin config", () => {
         }),
       })(baseConfig),
     ).toThrow(/does not support the customdb database adapter/);
+  });
+
+  test("rejects the removed Cloudflare Worker schedule source at runtime", () => {
+    expect(() =>
+      resolveBackupsOptions(
+        { ...options, scheduleSource: "cloudflare-worker" as never },
+        baseConfig,
+      ),
+    ).toThrow(/scheduleSource must be/);
   });
 
   test("rejects a schedule without a scheduler and a non five-field cron", () => {

@@ -274,6 +274,7 @@ export class FileR2Model {
     const model = this;
     return {
       name: "cloudflare-r2",
+      namespace: NS,
       coordinationSafe: true,
       async put(key, sourceFile, options) {
         const body = await readFile(sourceFile);
@@ -469,6 +470,7 @@ export const r2Adapter = (model: FileR2Model, hooks: SdkHooks = {}) => {
       secretAccessKey: "test-secret",
       client,
       limits: TEST_LIMITS,
+      namespace: NS,
     }),
   };
 };
@@ -513,8 +515,7 @@ export const draftOf = async (
 };
 
 export const ctxOf = (storage: BackupStorageAdapter, now?: () => Date): SnapshotContext => ({
-  storage,
-  namespace: NS,
+  storage: { ...storage, namespace: NS },
   now,
 });
 

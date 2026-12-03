@@ -15,6 +15,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join, posix, resolve } from "node:path";
 import {
+  assertNamespace,
   assertSafeKey,
   type BackupStorageAdapter,
   BackupStorageError,
@@ -42,7 +43,8 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  * shortcut: a lock left by a crashed process makes conditional writes fail with "busy" until it is removed
  * by hand; it is never broken automatically, so no late write can slip past a stale lock.
  */
-export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
+export const createFilesystemStorage = (root: string, namespace: string): BackupStorageAdapter => {
+  assertNamespace(namespace);
   const configuredRoot = resolve(root);
 
   const rootOf = async (create: boolean): Promise<string | undefined> => {
@@ -139,6 +141,7 @@ export const createFilesystemStorage = (root: string): BackupStorageAdapter => {
 
   return {
     name: "filesystem",
+    namespace,
     // Creates are link-based and an aborted create is removed before the caller returns. Conditional
     // replacements are compared and renamed under a cross-process lock directory.
     coordinationSafe: true,

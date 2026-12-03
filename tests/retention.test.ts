@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_RETENTION_POLICY,
   isoWeekKey,
+  normalizeRetentionPolicy,
   type RetentionCandidate,
   selectRetention,
 } from "../src/core/retention.js";
@@ -194,6 +195,13 @@ describe("selectRetention", () => {
     expect(sorted.keep.filter((k) => k.id === "c")).toHaveLength(1);
   });
 
+  test("equal timestamps use stable ID ordering for the protected recent selection", () => {
+    const records = ["d", "c", "b", "a"].map((id) => snap(id, "2026-09-10T12:00:00Z"));
+    const decision = selectRetention(records, { daily: 0, weekly: 0, monthly: 0 });
+    expect(keptIds(decision)).toEqual(["a", "b", "c"]);
+    expect(decision.prune).toEqual(["d"]);
+  });
+
   test("omitted fields use defaults; explicit zero disables a rule", () => {
     const records = Array.from({ length: 40 }, (_, i) =>
       snap(`s${i}`, new Date(Date.UTC(2026, 0, 1 + i)).toISOString()),
@@ -215,5 +223,37 @@ describe("selectRetention", () => {
     expect(() => selectRetention([], { daily: -1 })).toThrow(RangeError);
     expect(() => selectRetention([], { weekly: 1.5 })).toThrow(RangeError);
     expect(() => selectRetention([snap("x", "not-a-date")])).toThrow(RangeError);
+  });
+
+  test("normalizes partial policy values without treating zero as missing", () => {
+    expect(normalizeRetentionPolicy()).toEqual({ daily: 14, weekly: 8, monthly: 6 });
+    expect(normalizeRetentionPolicy({ weekly: 0 })).toEqual({ daily: 14, weekly: 0, monthly: 6 });
+    expect(normalizeRetentionPolicy({ daily: 0, weekly: 0, monthly: 0 })).toEqual({
+      daily: 0,
+      weekly: 0,
+      monthly: 0,
+    });
+  });
+
+  test("rejects unknown fields and malformed policy objects", () => {
+    for (const invalid of [{ daily: 1, yearly: 2 }, null, [], "daily:1"]) {
+      expect(() => normalizeRetentionPolicy(invalid as never)).toThrow();
+    }
+  });
+
+  test("rejects non-finite, fractional, negative and unsafe integer values", () => {
+    for (const daily of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      -1,
+      0.5,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      expect(() => normalizeRetentionPolicy({ daily })).toThrow(RangeError);
+    }
+  });
+
+  test("selectRetention rejects unknown runtime fields instead of silently ignoring them", () => {
+    expect(() => selectRetention([], { daily: 1, unexpected: 2 } as never)).toThrow(/unexpected/);
   });
 });

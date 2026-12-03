@@ -53,7 +53,7 @@ test("custom database adapter owns dump verification, manifest metadata and rest
   const work = await mkdtemp(join(tmpdir(), "payload-backups-custom-database-"));
   const { adapter, data } = makeDatabaseAdapter();
   const ctx = {
-    storage: createFilesystemStorage(join(work, "storage")),
+    storage: createFilesystemStorage(join(work, "storage"), "customdb/test"),
     namespace: "customdb/test",
     databaseAdapter: adapter,
   };
@@ -81,7 +81,7 @@ test("an invalid database dump is rejected before any snapshot is committed", as
   const work = await mkdtemp(join(tmpdir(), "payload-backups-invalid-database-"));
   const { adapter } = makeDatabaseAdapter({ rejectArchive: true });
   const ctx = {
-    storage: createFilesystemStorage(join(work, "storage")),
+    storage: createFilesystemStorage(join(work, "storage"), "invaliddb/test"),
     namespace: "invaliddb/test",
     databaseAdapter: adapter,
   };
@@ -100,7 +100,7 @@ test("a snapshot cannot be verified with an adapter for another engine", async (
   const work = await mkdtemp(join(tmpdir(), "payload-backups-database-mismatch-"));
   const { adapter } = makeDatabaseAdapter();
   const custom = {
-    storage: createFilesystemStorage(join(work, "storage")),
+    storage: createFilesystemStorage(join(work, "storage"), "mismatch/test"),
     namespace: "mismatch/test",
     databaseAdapter: adapter,
   };
@@ -108,7 +108,10 @@ test("a snapshot cannot be verified with an adapter for another engine", async (
   try {
     const manifest = await createSnapshot(custom, { connectionString: "custom:source" });
     await expect(
-      verifySnapshot({ storage: custom.storage, namespace: custom.namespace }, manifest.snapshotId),
+      verifySnapshot(
+        { storage: { ...custom.storage, namespace: custom.namespace } },
+        manifest.snapshotId,
+      ),
     ).rejects.toMatchObject({ code: "database-engine-mismatch" });
   } finally {
     await rm(work, { recursive: true, force: true });
@@ -131,7 +134,7 @@ test("restore refuses a non-empty target before reading or applying the archive"
     },
   };
   const ctx = {
-    storage: createFilesystemStorage(join(work, "storage")),
+    storage: createFilesystemStorage(join(work, "storage"), "nonempty/test"),
     namespace: "nonempty/test",
     databaseAdapter: guardedAdapter,
   };

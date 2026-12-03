@@ -22,12 +22,13 @@ describe("coordination safety declarations", () => {
       bucket: "pb-gate-test",
       accessKeyId: "AKIAEXAMPLEEXAMPLE00",
       secretAccessKey: "example-secret-not-used",
+      namespace: "gate/fs",
     });
     expect(r2.coordinationSafe).toBe(true);
   });
 
   test("the filesystem adapter declares coordination safety and may acquire", async () => {
-    const storage = createFilesystemStorage(join(dir, "fs"));
+    const storage = createFilesystemStorage(join(dir, "fs"), "gate/fs");
     expect(storage.coordinationSafe).toBe(true);
     const lease = await acquireLease({ storage, namespace: "gate/fs" }, "owner", 60_000);
     expect(lease.epoch).toBe(1);

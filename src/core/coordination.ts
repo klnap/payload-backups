@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertNamespace, type BackupStorageAdapter, BackupStorageError } from "./storage.js";
+import { normalizeRetentionPolicy, type RetentionPolicy } from "./retention.js";
 
 /**
  * Coordination state: one authoritative object, `<ns>/coordination/state.json`.
@@ -38,7 +39,16 @@ import { assertNamespace, type BackupStorageAdapter, BackupStorageError } from "
 
 export class LeaseError extends Error {
   /** "unknown": the write may or may not have been applied and the state could not decide it. */
-  readonly code: "busy" | "lost" | "unknown" | "unsafe-storage" | "missing-state";
+  readonly code:
+    | "busy"
+    | "lost"
+    | "unknown"
+    | "unsafe-storage"
+    | "missing-state"
+    | "migration-required"
+    | "retention-policy-required"
+    | "retention-policy-conflict"
+    | "retention-policy-revision";
 
   constructor(code: LeaseError["code"], message: string) {
     super(message);
@@ -90,6 +100,12 @@ export type RestoreReport = {
 };
 
 export type NamespaceState = {
+  /** Version 2 changes use a versioned changeId so published 0.2.0 readers fail closed. */
+  protocolVersion?: 2;
+  /** Normalized namespace-wide policy. Absent only before explicit adoption of a legacy namespace. */
+  retentionPolicy?: Required<RetentionPolicy>;
+  /** Monotonic policy revision, starting at 1 on initialization or adoption. */
+  retentionRevision?: number;
   /** Random per write. Identifies this write in the object and in later writes' `recent` history. */
   changeId: string;
   /** changeIds of the states before this one, newest first. "" stands for "no object yet". */
@@ -108,7 +124,8 @@ export type StateChange =
   | { type: "delete"; snapshotId: string }
   | { type: "purge"; snapshotId: string }
   | { type: "hold-restore"; snapshotId: string; token: string }
-  | { type: "pin"; snapshotId: string; pinned: boolean };
+  | { type: "pin"; snapshotId: string; pinned: boolean }
+  | { type: "retention-policy"; policy: Required<RetentionPolicy>; revision: number };
 
 /** Checked against the freshest state inside the write loop. Throw to refuse the write. */
 export type StateGuard = (state: NamespaceState) => Promise<void>;
@@ -126,6 +143,8 @@ export type Lease = {
   readonly expiresAt: number;
   /** Throws `LeaseError("lost")` unless this lease is the active epoch right now. */
   assertHeld: () => Promise<void>;
+  /** Checks the namespace policy and returns the revision protected by this lease. */
+  assertRetentionPolicy: (policy: RetentionPolicy) => Promise<number>;
   /**
    * Applies a change under this lease. Resolves true when the change was written, and false when the state
    * refuses it (for example, a commit with no open reservation); nothing is written then. Throws
@@ -154,6 +173,7 @@ export const SNAPSHOT_ID = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z_[a-f0-9]{8}$/;
 const nowMs = (ctx: LeaseContext) => (ctx.now ?? (() => new Date()))().getTime();
 const stateKey = (ns: string) => `${ns}/${STATE_KEY_SUFFIX}`;
 const newChangeId = () => randomBytes(16).toString("hex");
+const newVersion2ChangeId = () => `v2-${randomBytes(16).toString("hex")}`;
 
 const emptyState = (): NamespaceState => ({
   changeId: "",
@@ -210,12 +230,35 @@ const validSnapshot = (entry: unknown): boolean => {
 
 const parseState = (text: string): NamespaceState => {
   const value = JSON.parse(text) as Partial<NamespaceState>;
+  const isV2 = value.protocolVersion === 2;
+  const changeIdPattern = isV2 ? /^v2-[a-f0-9]{32}$/ : /^[a-f0-9]{32}$/;
+  const historyIdPattern = isV2 ? /^(?:v2-[a-f0-9]{32}|[a-f0-9]{32})$/ : /^[a-f0-9]{32}$/;
+  let policyValid =
+    !isV2 &&
+    value.protocolVersion === undefined &&
+    value.retentionPolicy === undefined &&
+    value.retentionRevision === undefined;
+  if (isV2 && value.retentionPolicy !== undefined && value.retentionRevision !== undefined) {
+    try {
+      const normalized = normalizeRetentionPolicy(value.retentionPolicy);
+      policyValid =
+        Number.isSafeInteger(value.retentionRevision) &&
+        value.retentionRevision >= 1 &&
+        normalized.daily === value.retentionPolicy.daily &&
+        normalized.weekly === value.retentionPolicy.weekly &&
+        normalized.monthly === value.retentionPolicy.monthly;
+    } catch {
+      policyValid = false;
+    }
+  }
   const invalid = [
-    typeof value.changeId !== "string" || !/^[a-f0-9]{32}$/.test(value.changeId),
+    (value.protocolVersion !== undefined && !isV2) ||
+      typeof value.changeId !== "string" ||
+      !changeIdPattern.test(value.changeId),
     !Array.isArray(value.recent) ||
       value.recent.length > RECENT_CHANGES ||
       !value.recent.every(
-        (id) => typeof id === "string" && (id === "" || /^[a-f0-9]{32}$/.test(id)),
+        (id) => typeof id === "string" && (id === "" || historyIdPattern.test(id)),
       ) ||
       new Set(value.recent).size !== value.recent.length ||
       (typeof value.changeId === "string" && value.recent.includes(value.changeId)),
@@ -227,6 +270,7 @@ const parseState = (text: string): NamespaceState => {
       ),
     value.lease !== undefined && !validLease(value.lease),
     value.lastRestore !== undefined && !validRestoreReport(value.lastRestore),
+    !policyValid,
   ];
   if (invalid.some(Boolean)) {
     throw new Error("Malformed coordination state.");
@@ -341,7 +385,8 @@ const isRefused = (error: unknown): boolean =>
 
 const fenced = (state: NamespaceState): NamespaceState => ({
   ...state,
-  changeId: newChangeId(),
+  ...(state.protocolVersion === 2 ? { protocolVersion: 2 as const } : {}),
+  changeId: state.protocolVersion === 2 ? newVersion2ChangeId() : newChangeId(),
   recent: [state.changeId, ...state.recent].slice(0, RECENT_CHANGES),
 });
 
@@ -382,16 +427,26 @@ const transition = async (
   namespace: string,
   apply: (state: NamespaceState) => Promise<NamespaceState | undefined>,
   beforeWrite?: () => void,
+  options: { preserveLegacy?: boolean } = {},
 ): Promise<NamespaceState | undefined> => {
   for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
     const head = await readState(storage, namespace);
     const draft = await apply(head.state);
     if (!draft) return undefined;
+    const protocolVersion =
+      (options.preserveLegacy && head.state.protocolVersion === undefined) ||
+      (head.etag !== undefined &&
+        head.state.protocolVersion === undefined &&
+        draft.protocolVersion !== 2)
+        ? undefined
+        : (2 as const);
     const next: NamespaceState = {
       ...draft,
-      changeId: newChangeId(),
+      ...(protocolVersion === undefined ? { protocolVersion: undefined } : { protocolVersion }),
+      changeId: protocolVersion === undefined ? newChangeId() : newVersion2ChangeId(),
       recent: historyOf(head).slice(0, RECENT_CHANGES),
     };
+    if (next.protocolVersion === undefined) delete next.protocolVersion;
     parseState(JSON.stringify(next));
     // Checked as late as possible: a stall between this check and the write is bounded by WRITE_DEADLINE_MS.
     beforeWrite?.();
@@ -417,6 +472,14 @@ const applyChange = (
   change: StateChange,
   now: number,
 ): NamespaceState | undefined => {
+  if (change.type === "retention-policy") {
+    return {
+      ...state,
+      protocolVersion: 2,
+      retentionPolicy: change.policy,
+      retentionRevision: change.revision,
+    };
+  }
   const snapshots = { ...state.snapshots };
   const id = change.snapshotId;
   const prior = snapshots[id];
@@ -526,6 +589,26 @@ const makeLease = (
       throw new LeaseError("lost", `Lease ${info.epoch} for ${ctx.namespace} is no longer held.`);
     }
   },
+  assertRetentionPolicy: async (input) => {
+    const expected = normalizeRetentionPolicy(input);
+    const { state } = await readState(ctx.storage, ctx.namespace);
+    if (nowMs(ctx) >= info.expiresAt || !holds(state, info)) {
+      throw new LeaseError("lost", `Lease ${info.epoch} for ${ctx.namespace} is no longer held.`);
+    }
+    if (!state.retentionPolicy || state.retentionRevision === undefined) {
+      throw new LeaseError(
+        "retention-policy-required",
+        `Namespace ${ctx.namespace} has no adopted retention policy. Run payload-backups retention-policy adopt --yes with the intended PAYLOAD_BACKUPS_RETENTION value before creating backups or pruning.`,
+      );
+    }
+    if (!sameRetentionPolicy(state.retentionPolicy, expected)) {
+      throw new LeaseError(
+        "retention-policy-conflict",
+        `Retention policy conflict for ${ctx.namespace}: namespace revision ${state.retentionRevision} is ${formatRetentionPolicy(state.retentionPolicy)}, but this runner uses ${formatRetentionPolicy(expected)}. Align its configuration or deliberately change the namespace policy.`,
+      );
+    }
+    return state.retentionRevision;
+  },
   record: async (change, guard) => {
     const refuseIfExpired = () => {
       if (nowMs(ctx) >= info.expiresAt) {
@@ -559,10 +642,46 @@ const makeLease = (
  * Acquires the namespace lease or throws `LeaseError("busy")`. A takeover is valid only after the
  * previous lease has been released or has expired by the taker's clock plus the skew margin.
  */
+export type LeaseAcquireOptions = {
+  /** If this is a brand-new namespace, establish this policy (or the defaults) atomically. */
+  retentionPolicy?: RetentionPolicy;
+  /** Used only by explicit policy adoption to hold an old-format namespace while upgrading it. */
+  allowLegacyMigration?: boolean;
+};
+
+const sameRetentionPolicy = (a: RetentionPolicy, b: RetentionPolicy): boolean => {
+  const left = normalizeRetentionPolicy(a);
+  const right = normalizeRetentionPolicy(b);
+  return (
+    left.daily === right.daily && left.weekly === right.weekly && left.monthly === right.monthly
+  );
+};
+
+const formatRetentionPolicy = (policy: RetentionPolicy): string => {
+  const p = normalizeRetentionPolicy(policy);
+  return `daily=${p.daily}, weekly=${p.weekly}, monthly=${p.monthly}`;
+};
+
+export type RetentionPolicyState = {
+  policy?: Required<RetentionPolicy>;
+  revision?: number;
+  protocolVersion: 1 | 2;
+};
+
+export const getRetentionPolicy = async (ctx: LeaseContext): Promise<RetentionPolicyState> => {
+  const { state } = await readState(ctx.storage, ctx.namespace);
+  return {
+    ...(state.retentionPolicy && { policy: state.retentionPolicy }),
+    ...(state.retentionRevision !== undefined && { revision: state.retentionRevision }),
+    protocolVersion: state.protocolVersion === 2 ? 2 : 1,
+  };
+};
+
 export const acquireLease = async (
   ctx: LeaseContext,
   owner: string,
   ttlMs: number,
+  options: LeaseAcquireOptions = {},
 ): Promise<Lease> => {
   if (ctx.storage.coordinationSafe !== true) {
     // Fail closed before any write: the adapter does not guarantee that an abandoned write cannot land
@@ -576,18 +695,56 @@ export const acquireLease = async (
   if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
     throw new RangeError("Lease TTL must be a positive integer number of milliseconds.");
   }
+  const requestedPolicy =
+    options.retentionPolicy && normalizeRetentionPolicy(options.retentionPolicy);
   const token = randomBytes(16).toString("hex");
-  const written = await transition(ctx.storage, ctx.namespace, async (state) => {
-    const now = nowMs(ctx);
-    if (state.lease && !state.lease.released && now < state.lease.expiresAt + SKEW_MARGIN_MS) {
-      throw new LeaseError("busy", `Namespace ${ctx.namespace} is leased by ${state.lease.owner}.`);
-    }
-    return {
-      ...state,
-      epoch: state.epoch + 1,
-      lease: { owner, token, acquiredAt: now, expiresAt: now + ttlMs, released: false },
-    };
-  });
+  const written = await transition(
+    ctx.storage,
+    ctx.namespace,
+    async (state) => {
+      const now = nowMs(ctx);
+      const isUninitialized = state.changeId === "" && state.epoch === 0 && !state.lease;
+      if (state.protocolVersion !== 2 && !isUninitialized && !options.allowLegacyMigration) {
+        throw new LeaseError(
+          "migration-required",
+          `Namespace ${ctx.namespace} uses the legacy coordination format. Run payload-backups retention-policy adopt --yes once before mutating this namespace; older runners must then be retired.`,
+        );
+      }
+      if (state.lease && !state.lease.released && now < state.lease.expiresAt + SKEW_MARGIN_MS) {
+        throw new LeaseError(
+          "busy",
+          `Namespace ${ctx.namespace} is leased by ${state.lease.owner}.`,
+        );
+      }
+      const next: NamespaceState = {
+        ...state,
+        epoch: state.epoch + 1,
+        lease: { owner, token, acquiredAt: now, expiresAt: now + ttlMs, released: false },
+      };
+      if (isUninitialized) {
+        // Explicit adoption must first acquire a valid legacy-shaped lease, then commit the
+        // operator's selected policy in the following fenced write. Seeding defaults here would
+        // either conflict with the selected policy or create a v1 state carrying v2-only fields.
+        if (!options.allowLegacyMigration) {
+          next.protocolVersion = 2;
+          next.retentionPolicy = requestedPolicy ?? normalizeRetentionPolicy();
+          next.retentionRevision = 1;
+        }
+      } else if (
+        state.retentionPolicy &&
+        requestedPolicy &&
+        !sameRetentionPolicy(state.retentionPolicy, requestedPolicy)
+      ) {
+        throw new LeaseError(
+          "retention-policy-conflict",
+          `Retention policy conflict for ${ctx.namespace}: namespace revision ${state.retentionRevision} is ${formatRetentionPolicy(state.retentionPolicy)}, but this runner uses ${formatRetentionPolicy(requestedPolicy)}. Align its configuration or deliberately change the namespace policy.`,
+        );
+      }
+      return next;
+    },
+    undefined,
+    { preserveLegacy: options.allowLegacyMigration === true },
+  );
   if (!written?.lease) {
     throw new LeaseError("busy", `Namespace ${ctx.namespace} was leased concurrently.`);
   }
@@ -613,11 +770,99 @@ export const withLease = async <T>(
   owner: string,
   ttlMs: number,
   work: (lease: Lease) => Promise<T>,
+  options: LeaseAcquireOptions = {},
 ): Promise<T> => {
-  const lease = await acquireLease(ctx, owner, ttlMs);
+  const lease = await acquireLease(ctx, owner, ttlMs, options);
   try {
     return await work(lease);
   } finally {
     await releaseLease(ctx, lease).catch(() => undefined);
   }
+};
+
+/** Explicitly adopts a normalized policy and upgrades a legacy state in the same fenced write. */
+export const adoptRetentionPolicy = async (
+  ctx: LeaseContext,
+  owner: string,
+  ttlMs: number,
+  input: RetentionPolicy,
+): Promise<{ policy: Required<RetentionPolicy>; revision: number }> => {
+  const policy = normalizeRetentionPolicy(input);
+  return withLease(
+    ctx,
+    owner,
+    ttlMs,
+    async (lease) => {
+      const written = await lease.record(
+        { type: "retention-policy", policy, revision: 1 },
+        async (state) => {
+          if (state.retentionPolicy || state.retentionRevision !== undefined) {
+            throw new LeaseError(
+              "retention-policy-conflict",
+              `Namespace ${ctx.namespace} already has a retention policy. Use retention-policy set with its current revision to change it.`,
+            );
+          }
+        },
+      );
+      if (!written)
+        throw new LeaseError(
+          "unknown",
+          `Retention policy adoption for ${ctx.namespace} was refused.`,
+        );
+      return { policy, revision: 1 };
+    },
+    { allowLegacyMigration: true },
+  );
+};
+
+/** Changes an adopted policy only when the operator supplies the revision they inspected. */
+export const setRetentionPolicy = async (
+  ctx: LeaseContext,
+  owner: string,
+  ttlMs: number,
+  input: RetentionPolicy,
+  expectedRevision: number,
+): Promise<{ policy: Required<RetentionPolicy>; revision: number }> => {
+  const policy = normalizeRetentionPolicy(input);
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+    throw new RangeError("Expected retention revision must be a positive safe integer.");
+  }
+  if (expectedRevision === Number.MAX_SAFE_INTEGER) {
+    throw new RangeError(
+      "Retention policy revision is exhausted and cannot be incremented safely.",
+    );
+  }
+  return withLease(ctx, owner, ttlMs, async (lease) => {
+    let revision = expectedRevision;
+    const written = await lease.record(
+      { type: "retention-policy", policy, revision: expectedRevision + 1 },
+      async (state) => {
+        if (!state.retentionPolicy || state.retentionRevision === undefined) {
+          throw new LeaseError(
+            "retention-policy-required",
+            `Namespace ${ctx.namespace} has no policy. Adopt one before changing it.`,
+          );
+        }
+        if (state.retentionRevision !== expectedRevision) {
+          throw new LeaseError(
+            "retention-policy-revision",
+            `Retention policy revision changed: expected ${expectedRevision}, current revision is ${state.retentionRevision}. Run retention-policy show and retry deliberately.`,
+          );
+        }
+        const deleting = Object.entries(state.snapshots)
+          .filter(([, snapshot]) => snapshot.status === "deleting")
+          .map(([id]) => id);
+        if (deleting.length > 0) {
+          throw new LeaseError(
+            "retention-policy-revision",
+            `Cannot change retention policy while deletion is in progress for ${deleting.join(", ")}. Finish the recorded deletion, then retry with the current revision.`,
+          );
+        }
+        revision = state.retentionRevision + 1;
+      },
+    );
+    if (!written)
+      throw new LeaseError("unknown", `Retention policy update for ${ctx.namespace} was refused.`);
+    return { policy, revision };
+  });
 };

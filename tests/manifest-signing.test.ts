@@ -11,7 +11,7 @@ import { createFilesystemStorage } from "../src/storage/filesystem.js";
 test("the verification key authenticates a backup independently of storage and coordination", async () => {
   const tmp = await mkdtemp(join(tmpdir(), "pb-signed-manifest-"));
   const root = join(tmp, "storage");
-  const storage = createFilesystemStorage(root);
+  const storage = createFilesystemStorage(root, "signed/fixture");
   const namespace = "signed/fixture";
   const keys = generateKeyPairSync("ed25519", {
     publicKeyEncoding: { type: "spki", format: "pem" },
@@ -39,10 +39,16 @@ test("the verification key authenticates a backup independently of storage and c
   const ctx = { storage, namespace, databaseAdapter };
   const reader = { ...ctx, manifestSigning: { publicKey: keys.publicKey } };
   try {
-    const legacy = { ...ctx, namespace: "signed/legacy" };
+    const legacy = {
+      ...ctx,
+      storage: { ...ctx.storage, namespace: "signed/legacy" },
+    };
     const unsigned = await createSnapshot(legacy, { connectionString: "unused" });
     await expect(
-      verifySnapshot({ ...reader, namespace: legacy.namespace }, unsigned.snapshotId),
+      verifySnapshot(
+        { ...reader, storage: { ...reader.storage, namespace: legacy.storage.namespace } },
+        unsigned.snapshotId,
+      ),
     ).rejects.toThrow(/signature/i);
 
     const signed = await createSnapshot(
@@ -52,6 +58,39 @@ test("the verification key authenticates a backup independently of storage and c
     await expect(verifySnapshot(reader, signed.snapshotId)).resolves.toMatchObject({
       snapshotId: signed.snapshotId,
     });
+    const rotated = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const rotationReader = {
+      ...ctx,
+      manifestSigning: { publicKey: rotated.publicKey, trustedPublicKeys: [keys.publicKey] },
+    };
+    const afterRotation = await createSnapshot(
+      {
+        ...ctx,
+        manifestSigning: rotated,
+        storage: { ...ctx.storage, namespace: "signed/rotated" },
+      },
+      { connectionString: "unused" },
+    );
+    await expect(verifySnapshot(rotationReader, signed.snapshotId)).resolves.toMatchObject({
+      snapshotId: signed.snapshotId,
+    });
+    await expect(
+      verifySnapshot(
+        { ...rotationReader, storage: { ...rotationReader.storage, namespace: "signed/rotated" } },
+        afterRotation.snapshotId,
+      ),
+    ).resolves.toMatchObject({
+      snapshotId: afterRotation.snapshotId,
+    });
+    await expect(
+      verifySnapshot(
+        { ...ctx, manifestSigning: { publicKey: rotated.publicKey } },
+        signed.snapshotId,
+      ),
+    ).rejects.toThrow(/signature/i);
     const wrongKey = generateKeyPairSync("ed25519").publicKey.export({
       type: "spki",
       format: "pem",

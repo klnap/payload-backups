@@ -100,7 +100,7 @@ const build = async (options: { livePending?: boolean } = {}) => {
   const dir = await mkdtemp(join(tmpdir(), "pb-reconcile-"));
   created.push(dir);
   const root = join(dir, "storage");
-  const storage = createFilesystemStorage(root);
+  const storage = createFilesystemStorage(root, NS);
   const put = async (key: string, body: Buffer) => {
     const file = join(dir, `obj-${++seq}`);
     await writeFile(file, body);
@@ -184,8 +184,8 @@ const spied = (storage: BackupStorageAdapter) => {
 };
 
 const ctxOf = (storage: BackupStorageAdapter, maxBytes?: number): SnapshotContext => ({
-  storage,
-  namespace: NS,
+  storage: { ...storage, namespace: NS },
+
   maxBytes,
 });
 
@@ -391,7 +391,10 @@ describe("payload-backups doctor: read-only reconcile diagnostics", () => {
   test("doctor counts the unresolved categories, fails on intervention, and writes nothing", async () => {
     const { root, storage } = await build();
     const spy = spied(storage);
-    const checks = await runDoctor({ storageRoot: root, namespace: NS, storage: spy.storage });
+    const checks = await runDoctor({
+      storageRoot: root,
+      storage: { ...spy.storage, namespace: NS },
+    });
     const reconcile = checks.find((check) => check.name === "reconcile");
     expect(reconcile?.status).toBe("fail");
     expect(reconcile?.message).toContain("ambiguous 1");

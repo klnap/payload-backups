@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -111,6 +111,40 @@ suite("age encryption of files", () => {
       const head = (await readFile(out)).subarray(0, 40).toString("latin1");
       expect(head.startsWith("age-encryption.org/v1\n-> X25519 ")).toBe(true);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("accepts age 1.x version output without a v prefix", async () => {
+    const { dir, first, plain } = await setup();
+    const age = Bun.which("age");
+    if (!age) throw new Error("age must be available for this test.");
+    const bin = join(dir, "bin");
+    const previousPath = process.env.PATH;
+    const previousTestAge = process.env.PAYLOAD_BACKUPS_TEST_AGE_BINARY;
+    try {
+      await mkdir(bin);
+      const wrapper = join(bin, "age");
+      await writeFile(
+        wrapper,
+        '#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'1.2.1\\n\'; else exec "$PAYLOAD_BACKUPS_TEST_AGE_BINARY" "$@"; fi\n',
+      );
+      await chmod(wrapper, 0o700);
+      process.env.PAYLOAD_BACKUPS_TEST_AGE_BINARY = age;
+      process.env.PATH = `${bin}:${previousPath ?? ""}`;
+
+      const out = join(dir, "without-v.age");
+      await encryptFile(plain, out, [first.recipient]);
+      expect(
+        (await readFile(out))
+          .subarray(0, 40)
+          .toString("latin1")
+          .startsWith("age-encryption.org/v1\n-> X25519 "),
+      ).toBe(true);
+    } finally {
+      process.env.PATH = previousPath;
+      if (previousTestAge === undefined) delete process.env.PAYLOAD_BACKUPS_TEST_AGE_BINARY;
+      else process.env.PAYLOAD_BACKUPS_TEST_AGE_BINARY = previousTestAge;
       await rm(dir, { recursive: true, force: true });
     }
   });

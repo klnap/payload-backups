@@ -18,7 +18,7 @@ describe("filesystem put honors abort after the link", () => {
   });
 
   test("an aborted create leaves no visible object", async () => {
-    const storage = createFilesystemStorage(join(dir, "store"));
+    const storage = createFilesystemStorage(join(dir, "store"), "test/migrated");
     const source = join(dir, "src.bin");
     await writeFile(source, "payload");
     const controller = new AbortController();
