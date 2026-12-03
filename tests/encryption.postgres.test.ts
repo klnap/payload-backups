@@ -25,7 +25,7 @@ const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
 const suite = suiteWith(
   missingPrerequisites(["age", "age-keygen", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]),
 );
-// Post-quantum keys need age 1.4 or later; without it that test is skipped, which is not a pass.
+// Post-quantum keys need age 1.3 or later; without it that test is skipped, which is not a pass.
 const postQuantum =
   missingPrerequisites(["age", "age-keygen"]).length === 0 && (await ageSupportsPostQuantum());
 const CHILD = join(import.meta.dir, "support", "encryption-child.ts");

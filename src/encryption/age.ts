@@ -5,7 +5,7 @@ import { rm } from "node:fs/promises";
 /**
  * Artifact encryption with the reference `age` CLI (https://age-encryption.org/v1, C2SP age.md).
  * The CLI streams in 64 KiB chunks, so memory does not grow with the artifact. Tested with age
- * v1.3.2 and v1.4.0; X25519 recipients work with any v1.x release, post-quantum recipients need v1.4.0 or later. Install age on the host and keep it on PATH.
+ * v1.3.2 and v1.4.0; X25519 recipients work with any v1.x release, post-quantum recipients need v1.3.0 or later. Install age on the host and keep it on PATH.
  */
 const AGE_TESTED_VERSION = "v1.4.0";
 
@@ -29,7 +29,7 @@ const BECH32_GENERATORS = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1
 /**
  * Recipient syntax, checked before age runs so a mistyped secret fails with an index only. age
  * encodes public keys as Bech32: `age1...` is a 32-byte X25519 key; `age1pq1...` is the native
- * post-quantum hybrid ML-KEM-768 + X25519 key (1,216 bytes, age 1.4 or later). The age CLI does the
+ * post-quantum hybrid ML-KEM-768 + X25519 key (1,216 bytes, age 1.3.0 or later). The age CLI does the
  * cryptography; this only validates the encoding and checksum.
  */
 const RECIPIENT_KINDS = [
@@ -88,7 +88,7 @@ export const parseRecipients = (values: unknown): string[] => {
     if (typeof value !== "string" || !isValidAgeRecipient(value)) {
       throw new EncryptionError(
         "invalid-recipient",
-        `payload-backups: encryption.recipients[${index}] is not a valid age public key. Expected an age public key as printed by age-keygen: age1... (X25519) or age1pq1... (post-quantum, age 1.4 or later). The value is not shown.`,
+        `payload-backups: encryption.recipients[${index}] is not a valid age public key. Expected an age public key as printed by age-keygen: age1... (X25519) or age1pq1... (post-quantum, age 1.3 or later). The value is not shown.`,
       );
     }
   });

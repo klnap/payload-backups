@@ -24,13 +24,13 @@ const suite = suiteWith(missingPrerequisites(["age", "age-keygen"]));
 /** A valid X25519 recipient from the C2SP age specification. Used only for syntax checks. */
 const SPEC_RECIPIENT = "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj";
 
-// Post-quantum keys need age 1.4 or later. Where age-keygen has no -pq option these tests are
+// Post-quantum keys need age 1.3 or later. Where age-keygen has no -pq option these tests are
 // skipped, which is not a pass.
 const postQuantum =
   missingPrerequisites(["age", "age-keygen"]).length === 0 && (await ageSupportsPostQuantum());
 const postQuantumSuite = (name: string, body: () => void) => {
   if (postQuantum) return describe(name, body);
-  console.warn(`payload-backups: skipped "${name}": needs age 1.4 or later (age-keygen -pq).`);
+  console.warn(`payload-backups: skipped "${name}": needs age 1.3 or later (age-keygen -pq).`);
   return describe.skip(name, body);
 };
 

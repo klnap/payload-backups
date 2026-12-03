@@ -7,7 +7,7 @@ const run = promisify(execFile);
 
 export type TestIdentity = { identity: string; recipient: string };
 
-/** True when age-keygen can generate post-quantum keys (age 1.4 or later), where PQ is the default. */
+/** True when age-keygen can generate post-quantum keys (age 1.3 or later); PQ is the default from 1.4. */
 export const ageSupportsPostQuantum = async (): Promise<boolean> => {
   const { stdout, stderr } = await run("age-keygen", ["--help"]).catch(
     (error: { stdout?: string; stderr?: string }) => ({
