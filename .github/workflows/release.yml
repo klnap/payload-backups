@@ -604,7 +604,7 @@ jobs:
           if (object.sha !== process.env.RELEASE_SOURCE_SHA) {
             throw new Error(`${tag} does not point to the verified source commit.`);
           }
-          const release = JSON.parse(execFileSync("gh", ["release", "view", tag, "--json", "tagName,isDraft,isPrerelease"], { encoding: "utf8" }));
+          const release = JSON.parse(execFileSync("gh", ["release", "view", tag, "--repo", repo, "--json", "tagName,isDraft,isPrerelease"], { encoding: "utf8" }));
           if (release.tagName !== tag || release.isDraft || release.isPrerelease) {
             throw new Error(`GitHub Release ${tag} is missing or incomplete.`);
           }
