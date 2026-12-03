@@ -239,7 +239,7 @@ export const createR2BackupStorageForTesting = (
   /**
    * Uploads in parts. The upload is created before any part and is known to the key only: a lost create
    * response leaves an upload that only `abortUploads` can find. Completion is conditional, so a fenced key
-   * (see internal/engineering/coordination.md) refuses it. A definitive failure aborts the upload. An ambiguous completion is
+   * refuses it. A definitive failure aborts the upload. An ambiguous completion is
    * never aborted here: it is decided by reading the object back.
    */
   const putMultipart = async (
@@ -372,7 +372,7 @@ export const createR2BackupStorageForTesting = (
   return {
     name: "cloudflare-r2",
     namespace: options.namespace,
-    // Historical disposable-bucket evidence is recorded in internal/engineering/r2.md.
+    // Coordination safety is exercised by the storage contract and protocol tests.
     coordinationSafe: true,
 
     async put(key, sourceFile, putOptions) {

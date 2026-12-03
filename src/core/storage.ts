@@ -10,10 +10,10 @@
  *   object must never appear, even if the transfer finishes later. An adapter that cannot guarantee
  *   this (for example, a multipart completion that the service keeps processing after the client
  *   disconnects) must document it. Its late publication is then bounded by the protocol's fence: a
- *   reservation's artifact key is fenced before the reservation is resolved as absent (internal/engineering/coordination.md).
+ *   reservation's artifact key is fenced before the reservation is resolved as absent.
  * - An outcome that the client did not receive (timeout, lost response) is ambiguous. The caller
  *   must not conclude that the write failed from a missing object. Publication is decided only by
- *   the authoritative coordination object, read back after the ambiguous write (see internal/engineering/coordination.md).
+ *   the authoritative coordination object, read back after the ambiguous write.
  * - A create (`overwrite: false`) whose request was abandoned must not become visible later. Otherwise
  *   a read-back that concluded "not applied" could be contradicted after the fact. Adapters that cannot
  *   guarantee this must say so in their documentation and must not be used for coordination state.

@@ -97,7 +97,7 @@ describe("cleanup runs under the lease and never removes live or committed data"
         const before = await listSnapshots(ctx);
         expect(before.totalBytes).toBe(100);
         // The artifact has a reservation record and no manifest, so it cannot be verified and must not be
-        // removed: cleanup never deletes an object with a state entry. It stays charged (internal/engineering/coordination.md).
+        // removed: cleanup never deletes an object with a state entry. It stays charged.
         expect((await planCleanup(ctx)).remove).toEqual([]);
 
         const manifest = await createSnapshot(ctx, { connectionString: source });

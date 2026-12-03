@@ -61,7 +61,7 @@ export const runBackupOccurrence = async (args: {
   }
   if (args.storage.coordinationSafe !== true) {
     throw new Error(
-      `payload-backups: storage "${args.storage.name}" does not guarantee coordination safety, so backups are refused. See the recovery guide at https://github.com/klnap/payload-backups/blob/main/docs/recovery.md.`,
+      `payload-backups: storage "${args.storage.name}" does not guarantee coordination safety, so backups are refused. Configure a storage adapter with atomic conditional writes and coordinationSafe: true.`,
     );
   }
   const keys = occurrenceKeys(args.storage.namespace, args.occurrenceKey);

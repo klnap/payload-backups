@@ -92,7 +92,6 @@
   },
   "main": "dist/index.js",
   "directories": {
-    "doc": "docs",
     "example": "example",
     "test": "tests"
   },
