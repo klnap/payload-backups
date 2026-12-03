@@ -391,4 +391,23 @@ console.log(JSON.stringify({state:result.state,recovery:recovered.level,provider
     },
     600_000,
   );
+  test("the CLI and root runtime exports load without Payload installed", async () => {
+    const manifest = JSON.parse(
+      await readFile(join(app, "node_modules/@klnap/payload-backups/package.json"), "utf8"),
+    ) as { peerDependenciesMeta?: Record<string, { optional?: boolean }> };
+    expect(manifest.peerDependenciesMeta?.payload?.optional).toBe(true);
+
+    const bare = join(tmp, "consumer-no-payload");
+    await mkdir(bare);
+    await writeFile(join(bare, "package.json"), '{"name":"bare","private":true,"type":"module"}\n');
+    await exec("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", tarball], bare);
+    await expect(readdir(join(bare, "node_modules/payload"))).rejects.toThrow();
+    await writeFile(
+      join(bare, "entry.mjs"),
+      'const root = await import("@klnap/payload-backups"); if (typeof root.runBackupWithProviders !== "function") throw new Error("missing export");\n',
+    );
+    await exec("node", ["entry.mjs"], bare);
+    const help = await exec("npx", ["--no-install", "payload-backups", "--help"], bare);
+    expect(help.stdout).toContain("Usage: payload-backups <command>");
+  });
 });

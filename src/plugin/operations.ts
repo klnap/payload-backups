@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Forbidden, type Payload, type PayloadRequest } from "payload";
+import type { Payload, PayloadRequest } from "payload";
 import { postgresSourceFromPayloadAdapter, redactedTarget } from "../adapters/database/postgres.js";
 import type { BackupExecutionRequest, BackupExecutionResult } from "../core/executor.js";
 import { BackupExecutorError } from "../core/executor.js";
@@ -103,7 +103,11 @@ export const assertAllowed = async (
       allowed = false;
     }
   }
-  if (!allowed) throw new Forbidden(req.t);
+  if (!allowed) {
+    // Loaded lazily so the CLI and headless API do not require Payload at runtime.
+    const { Forbidden } = await import("payload");
+    throw new Forbidden(req.t);
+  }
 };
 
 export const optionsOf = (payload: Payload): ResolvedBackupsOptions => {
