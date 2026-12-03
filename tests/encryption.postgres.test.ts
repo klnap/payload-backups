@@ -18,13 +18,16 @@ import {
   verifySnapshot,
 } from "../src/core/snapshots.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
-import { generateIdentity, type TestIdentity } from "./support/age-keys.js";
+import { ageSupportsPostQuantum, generateIdentity, type TestIdentity } from "./support/age-keys.js";
 
 const run = promisify(execFile);
 const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
 const suite = suiteWith(
   missingPrerequisites(["age", "age-keygen", "psql"], ["PAYLOAD_BACKUPS_TEST_POSTGRES_URL"]),
 );
+// Post-quantum keys need age 1.4 or later; without it that test is skipped, which is not a pass.
+const postQuantum =
+  missingPrerequisites(["age", "age-keygen"]).length === 0 && (await ageSupportsPostQuantum());
 const CHILD = join(import.meta.dir, "support", "encryption-child.ts");
 const CLI = join(import.meta.dir, "..", "src", "cli", "index.ts");
 const NAMESPACE = "enc/pg";
@@ -243,6 +246,38 @@ suite("encrypted snapshots against a real PostgreSQL database", () => {
       expect(await countItems(target)).toBe(2);
     }
   });
+
+  test.skipIf(!postQuantum)(
+    "a post-quantum recipient backs up and restores real data; X25519 identities cannot restore it",
+    async () => {
+      const pqPrimary = await generateIdentity(scratch, "pq-primary", { postQuantum: true });
+      const pqRecovery = await generateIdentity(scratch, "pq-recovery", { postQuantum: true });
+      const manifest = await snapshotWith([pqPrimary.recipient, pqRecovery.recipient]);
+      expect(manifest.encryption?.recipientCount).toBe(2);
+      await verifySnapshot(ctx, manifest.snapshotId);
+      for (const identity of [pqPrimary, pqRecovery]) {
+        await freshTarget();
+        await restoreSnapshot(
+          ctx,
+          manifest.snapshotId,
+          { connectionString: target },
+          { identity: identity.identity },
+        );
+        expect(await countItems(target)).toBe(2);
+      }
+      await freshTarget();
+      const error = await captureError(
+        restoreSnapshot(
+          ctx,
+          manifest.snapshotId,
+          { connectionString: target },
+          { identity: first.identity },
+        ),
+      );
+      expect((error as SnapshotError).code).toBe("identity-mismatch");
+      expect(await isEmpty(target)).toBe(true);
+    },
+  );
 
   test("rotation: a new recipient applies to new backups; old backups are not re-encrypted", async () => {
     const before = await snapshotWith([first.recipient]);

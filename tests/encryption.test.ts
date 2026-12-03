@@ -5,7 +5,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/pr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { parseManifest } from "../src/core/manifest.js";
 import {
   decryptFile,
@@ -14,7 +14,7 @@ import {
   parseRecipients,
   recipientFingerprint,
 } from "../src/encryption/age.js";
-import { generateIdentity } from "./support/age-keys.js";
+import { ageSupportsPostQuantum, generateIdentity } from "./support/age-keys.js";
 import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 const run = promisify(execFile);
@@ -23,6 +23,16 @@ const suite = suiteWith(missingPrerequisites(["age", "age-keygen"]));
 
 /** A valid X25519 recipient from the C2SP age specification. Used only for syntax checks. */
 const SPEC_RECIPIENT = "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj";
+
+// Post-quantum keys need age 1.4 or later. Where age-keygen has no -pq option these tests are
+// skipped, which is not a pass.
+const postQuantum =
+  missingPrerequisites(["age", "age-keygen"]).length === 0 && (await ageSupportsPostQuantum());
+const postQuantumSuite = (name: string, body: () => void) => {
+  if (postQuantum) return describe(name, body);
+  console.warn(`payload-backups: skipped "${name}": needs age 1.4 or later (age-keygen -pq).`);
+  return describe.skip(name, body);
+};
 
 const sha256 = (buffer: Buffer) => createHash("sha256").update(buffer).digest("hex");
 
@@ -253,4 +263,57 @@ const baseManifest = () => ({
     size: 10,
     sha256: "a".repeat(64),
   },
+});
+
+postQuantumSuite("native post-quantum age keys", () => {
+  test("accepts a post-quantum recipient and rejects damaged ones without echoing them", async () => {
+    const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "payload-backups-pq-test-"));
+    try {
+      const { recipient } = await generateIdentity(dir, "pq", { postQuantum: true });
+      expect(recipient.startsWith("age1pq1")).toBe(true);
+      expect(parseRecipients([recipient])).toEqual([recipient]);
+      const flipped = `${recipient.slice(0, -1)}${recipient.endsWith("q") ? "p" : "q"}`;
+      for (const bad of [flipped, recipient.slice(0, -10), `${recipient}qqqqq`, "age1pq1qqqqqq"]) {
+        let message = "";
+        try {
+          parseRecipients([bad]);
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        expect(message).toContain("encryption.recipients[0]");
+        expect(message).not.toContain(bad);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("encrypts to several post-quantum recipients and refuses to mix kinds", async () => {
+    const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "payload-backups-pq-test-"));
+    try {
+      const first = await generateIdentity(dir, "pq1", { postQuantum: true });
+      const second = await generateIdentity(dir, "pq2", { postQuantum: true });
+      const classic = await generateIdentity(dir, "classic");
+      expect(() => parseRecipients([first.recipient, classic.recipient])).toThrow(
+        "cannot mix post-quantum",
+      );
+      const plain = join(dir, "plain.bin");
+      const data = randomBytes(100_000);
+      await writeFile(plain, data);
+      const out = join(dir, "out.age");
+      await encryptFile(plain, out, parseRecipients([first.recipient, second.recipient]));
+      for (const [name, key] of [
+        ["first", first],
+        ["second", second],
+      ] as const) {
+        const restored = join(dir, `${name}.restored`);
+        await decryptFile(out, restored, key.identity);
+        expect(sha256(await readFile(restored))).toBe(sha256(data));
+      }
+      const error = await decryptFile(out, join(dir, "x"), classic.identity).catch((e) => e);
+      expect((error as EncryptionError).code).toBe("identity-mismatch");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
