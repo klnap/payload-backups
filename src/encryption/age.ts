@@ -78,7 +78,7 @@ export const parseRecipients = (values: unknown): string[] => {
     if (typeof value !== "string" || !isValidAgeRecipient(value)) {
       throw new EncryptionError(
         "invalid-recipient",
-        `payload-backups: encryption.recipients[${index}] is not a valid age public key. Expected 62 characters starting with age1, as printed by age-keygen. The value is not shown.`,
+        `payload-backups: encryption.recipients[${index}] is not a valid age public key. Expected a 62-character X25519 key starting with age1. With age 1.4 or later, generate it with age-keygen -pq=false; post-quantum age1pq1 keys are not supported. The value is not shown.`,
       );
     }
   });

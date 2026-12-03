@@ -40,6 +40,31 @@ let tmp: string;
 let app: string;
 let tarball: string;
 
+const TSC = join(REPO, "node_modules/.bin/tsc");
+const writeTsconfig = (dir: string) =>
+  writeFile(
+    join(dir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        skipLibCheck: false,
+        module: "nodenext",
+        moduleResolution: "nodenext",
+        target: "es2022",
+        noEmit: true,
+        types: ["node"],
+        typeRoots: [join(REPO, "node_modules/@types")],
+      },
+      include: ["*.ts"],
+    }),
+  );
+/** tsc diagnostics for a consumer project, or an empty string when it passes. */
+const typecheck = (dir: string) =>
+  run(TSC, ["-p", "."], { cwd: dir, env: ENV, maxBuffer: 16 * 1024 * 1024 }).then(
+    () => "",
+    (error: { stdout?: string }) => error.stdout ?? "failed",
+  );
+
 const exec = (file: string, args: string[], cwd: string) =>
   run(file, args, { cwd, env: ENV, timeout: 600_000, maxBuffer: 16 * 1024 * 1024 });
 
@@ -407,7 +432,40 @@ console.log(JSON.stringify({state:result.state,recovery:recovered.level,provider
       'const root = await import("@klnap/payload-backups"); if (typeof root.runBackupWithProviders !== "function") throw new Error("missing export");\n',
     );
     await exec("node", ["entry.mjs"], bare);
+    await writeFile(
+      join(bare, "headless.mjs"),
+      'const h = await import("@klnap/payload-backups/headless"); if (typeof h.runBackupWithProviders !== "function" || "backups" in h) throw new Error("unexpected headless exports");\n',
+    );
+    await exec("node", ["headless.mjs"], bare);
+
+    // Strict declarations: the headless entry type-checks without Payload; the root names Payload.
+    await writeTsconfig(bare);
+    await writeFile(
+      join(bare, "headless.ts"),
+      'import { cloudflareR2BackupStorage, defineBackupConfiguration, runBackupWithProviders, verifySnapshotRestore, type BackupStorageAdapter } from "@klnap/payload-backups/headless";\nexport const used: [unknown, unknown, unknown, unknown, BackupStorageAdapter?] = [cloudflareR2BackupStorage, defineBackupConfiguration, runBackupWithProviders, verifySnapshotRestore];\n',
+    );
+    expect(await typecheck(bare)).toBe("");
+    await writeFile(
+      join(bare, "root.ts"),
+      'import { backups } from "@klnap/payload-backups";\nexport { backups };\n',
+    );
+    const rootErrors = await typecheck(bare);
+    expect(rootErrors).toContain("Cannot find module 'payload'");
+    expect(rootErrors).not.toContain("headless.ts");
     const help = await exec("npx", ["--no-install", "payload-backups", "--help"], bare);
     expect(help.stdout).toContain("Usage: payload-backups <command>");
   });
+
+  test("the root entry type-checks with Payload installed, with no diagnostics from this package", async () => {
+    await writeTsconfig(app);
+    await writeFile(
+      join(app, "plugin.ts"),
+      'import { backups, cloudflareR2BackupStorage, type BackupsPluginOptions } from "@klnap/payload-backups";\nconst options: BackupsPluginOptions = { storage: cloudflareR2BackupStorage({ accountId: "a", bucket: "b", accessKeyId: "c", secretAccessKey: "d", namespace: "acme/production" }) };\nexport const plugin = backups(options);\n',
+    );
+    // Payload's own declarations are not strict-clean, so only this package's diagnostics are asserted.
+    const diagnostics = (await typecheck(app))
+      .split("\n")
+      .filter((line) => line.includes("@klnap/payload-backups") || line.startsWith("plugin.ts"));
+    expect(diagnostics).toEqual([]);
+  }, 600_000);
 });
