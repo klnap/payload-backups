@@ -69,13 +69,16 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 24.22.3
           package-manager-cache: false
 
-      - name: Use the pinned npm CLI
+      - name: Record Node and external npm toolchain versions
         run: |
-          echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
-          test "$(./node_modules/.bin/npm --version)" = "12.2.3"
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
 
       - name: Verify existing npm publication and source commit without mutation
         env:
@@ -158,6 +161,19 @@ jobs:
           echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
           test "$(/usr/lib/postgresql/18/bin/pg_dump --version | sed -E 's/.* ([0-9]+)\..*/\1/')" = "18"
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+
+      - name: Record Node and external npm toolchain versions
+        run: |
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
+
       - uses: changesets/action/version@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
           github-token: ${{ github.token }}
@@ -219,13 +235,16 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 24.22.3
           package-manager-cache: false
 
-      - name: Use the pinned npm CLI
+      - name: Record Node and external npm toolchain versions
         run: |
-          echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
-          test "$(./node_modules/.bin/npm --version)" = "12.2.3"
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
 
       - name: Check release identity before packing
         env:
@@ -363,13 +382,16 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 24.22.3
           package-manager-cache: false
 
-      - name: Use the pinned npm CLI
+      - name: Record Node and external npm toolchain versions
         run: |
-          echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
-          test "$(./node_modules/.bin/npm --version)" = "12.2.3"
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -495,13 +517,16 @@ jobs:
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 24.22.3
           package-manager-cache: false
 
-      - name: Use the pinned npm CLI
+      - name: Record Node and external npm toolchain versions
         run: |
-          echo "$GITHUB_WORKSPACE/node_modules/.bin" >> "$GITHUB_PATH"
-          test "$(./node_modules/.bin/npm --version)" = "12.2.3"
+          node --version
+          npm --version
+          NPM_CLI="$(readlink -f "$(command -v npm)")"
+          NPM_ROOT="$(dirname "$(dirname "$NPM_CLI")")"
+          NPM_ROOT="$NPM_ROOT" node -e 'const path = require("node:path"); const root = process.env.NPM_ROOT; const npm = require(path.join(root, "package.json")); const tar = require(path.join(root, "node_modules/tar/package.json")); console.log("External npm " + npm.version + "; bundled tar " + tar.version);'
 
       # Publication can be accepted before npm serves the new packument and provenance.
       # This bounded wait never republishes; if it expires, use its read-only check then repair metadata manually.
