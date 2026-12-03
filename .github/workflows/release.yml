@@ -333,7 +333,7 @@ jobs:
           }
           if (files.some((file) => /package\/dist\/adapters\/database\/(d1|mongodb|sqlite)\./.test(file))) throw new Error("Deferred database adapter found in tarball.");
           const pkg = JSON.parse(execFileSync("tar", ["-xOf", tarball, "package/package.json"], { encoding: "utf8" }));
-          if (Object.keys(pkg.exports ?? {}).sort().join() !== ".") throw new Error("Unexpected public exports.");
+          if (Object.keys(pkg.exports ?? {}).sort().join() !== ".,./headless") throw new Error("Unexpected public exports.");
           if (files.some((file) => /package\/dist\/(admin\/|cloudflare\/worker|scheduler\/dispatch)/.test(file))) throw new Error("Archived Admin or Worker scheduler code found in tarball.");
           if (pkg.name !== release.name || pkg.version !== release.version) throw new Error("Tarball identity does not match the Changesets release plan.");
           if (pkg.repository?.url !== `git+${process.env.EXPECTED_REPOSITORY}`) throw new Error("Tarball repository does not match the source repository.");
