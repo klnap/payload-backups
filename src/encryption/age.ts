@@ -5,9 +5,9 @@ import { rm } from "node:fs/promises";
 /**
  * Artifact encryption with the reference `age` CLI (https://age-encryption.org/v1, C2SP age.md).
  * The CLI streams in 64 KiB chunks, so memory does not grow with the artifact. Tested with age
- * v1.3.2; any v1.x release reads the same format. Install age on the host and keep it on PATH.
+ * v1.3.2 and v1.4.0; X25519 recipients work with any v1.x release, post-quantum recipients need v1.3.0 or later. Install age on the host and keep it on PATH.
  */
-const AGE_TESTED_VERSION = "v1.3.2";
+const AGE_TESTED_VERSION = "v1.4.0";
 
 export class EncryptionError extends Error {
   readonly code:
@@ -26,8 +26,17 @@ export class EncryptionError extends Error {
 
 const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BECH32_GENERATORS = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
-/** A 32-byte X25519 public key: 52 five-bit groups followed by a 6-group checksum. */
-const RECIPIENT_PATTERN = /^age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}$/;
+/**
+ * Recipient syntax, checked before age runs so a mistyped secret fails with an index only. age
+ * encodes public keys as Bech32: `age1...` is a 32-byte X25519 key; `age1pq1...` is the native
+ * post-quantum hybrid ML-KEM-768 + X25519 key (1,216 bytes, age 1.3.0 or later). The age CLI does the
+ * cryptography; this only validates the encoding and checksum.
+ */
+const RECIPIENT_KINDS = [
+  { hrp: "age", bytes: 32 },
+  { hrp: "age1pq", bytes: 1216 },
+] as const;
+const RECIPIENT_PATTERN = /^(age|age1pq)1([qpzry9x8gf2tvdw0s3jn54khce6mua7l]+)$/;
 
 const bech32Polymod = (values: number[]): number => {
   let checksum = 1;
@@ -41,26 +50,27 @@ const bech32Polymod = (values: number[]): number => {
   return checksum;
 };
 
-/** BIP173 expansion of the HRP `age`. */
-const HRP_EXPANDED = [3, 3, 3, 0, 1, 7, 5];
+/** BIP173 expansion of a lowercase human-readable part. */
+const expandHrp = (hrp: string): number[] => [
+  ...[...hrp].map((char) => char.charCodeAt(0) >> 5),
+  0,
+  ...[...hrp].map((char) => char.charCodeAt(0) & 31),
+];
 
-/** BIP173 checksum over the HRP `age`, then 32 decoded key bytes with zero padding. */
+/** BIP173 checksum (no 90-character limit, as age uses) and the decoded length with zero padding. */
 const isValidAgeRecipient = (value: string): boolean => {
-  if (!RECIPIENT_PATTERN.test(value)) return false;
-  const data = [...value.slice(4)].map((char) => BECH32_CHARSET.indexOf(char));
-  if (bech32Polymod([...HRP_EXPANDED, ...data]) !== 1) return false;
-  let accumulator = 0;
-  let bits = 0;
-  let bytes = 0;
-  for (const group of data.slice(0, -6)) {
-    accumulator = ((accumulator << 5) | group) & 0xfff;
-    bits += 5;
-    if (bits >= 8) {
-      bits -= 8;
-      bytes += 1;
-    }
-  }
-  return bytes === 32 && bits < 5 && (accumulator & ((1 << bits) - 1)) === 0;
+  const match = RECIPIENT_PATTERN.exec(value);
+  if (!match) return false;
+  const kind = RECIPIENT_KINDS.find((candidate) => candidate.hrp === match[1]);
+  const data = [...(match[2] ?? "")].map((char) => BECH32_CHARSET.indexOf(char));
+  if (!kind || data.length <= 6) return false;
+  if (bech32Polymod([...expandHrp(kind.hrp), ...data]) !== 1) return false;
+  const groups = data.slice(0, -6);
+  const bits = groups.length * 5;
+  const padding = bits - kind.bytes * 8;
+  if (padding < 0 || padding >= 5) return false;
+  const last = groups[groups.length - 1] ?? 0;
+  return (last & ((1 << padding) - 1)) === 0;
 };
 
 /**
@@ -78,10 +88,18 @@ export const parseRecipients = (values: unknown): string[] => {
     if (typeof value !== "string" || !isValidAgeRecipient(value)) {
       throw new EncryptionError(
         "invalid-recipient",
-        `payload-backups: encryption.recipients[${index}] is not a valid age public key. Expected 62 characters starting with age1, as printed by age-keygen. The value is not shown.`,
+        `payload-backups: encryption.recipients[${index}] is not a valid age public key. Expected an age public key as printed by age-keygen: age1... (X25519) or age1pq1... (post-quantum, age 1.3 or later). The value is not shown.`,
       );
     }
   });
+  // age refuses to mix them, so a downgrade of a post-quantum file cannot happen. Fail before dumping.
+  const postQuantum = (values as string[]).filter((value) => value.startsWith("age1pq1")).length;
+  if (postQuantum > 0 && postQuantum < values.length) {
+    throw new EncryptionError(
+      "invalid-recipient",
+      "payload-backups: encryption.recipients cannot mix post-quantum (age1pq1...) and X25519 (age1...) keys; age refuses to encrypt to both. Use one kind for every recipient.",
+    );
+  }
   return values as string[];
 };
 

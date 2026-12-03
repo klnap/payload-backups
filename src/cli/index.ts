@@ -759,9 +759,19 @@ const main = async (): Promise<number> => {
     }
     case "verify": {
       const manifest = await verifySnapshot(contextFromOptions(), positional(1, "id"));
+      // An encrypted artifact is checked by its ciphertext hash only; verify never decrypts.
+      const archiveChecked = !manifest.encryption;
       emit(
-        { id: manifest.snapshotId, verified: true, verificationLevel: "integrity-verified" },
-        `Snapshot ${manifest.snapshotId} integrity verified.`,
+        {
+          id: manifest.snapshotId,
+          verified: true,
+          verificationLevel: "integrity-verified",
+          encrypted: !archiveChecked,
+          archiveChecked,
+        },
+        archiveChecked
+          ? `Snapshot ${manifest.snapshotId} integrity verified; archive readable.`
+          : `Snapshot ${manifest.snapshotId} integrity verified (encrypted: ciphertext hash only; not decrypted, archive not read, restore not proven).`,
       );
       return 0;
     }

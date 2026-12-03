@@ -240,6 +240,13 @@ describe("access matrix", () => {
     await expect(assertAllowed(req, undefined)).rejects.toThrow();
   });
 
+  test("denial is Payload's Forbidden (403) error, preserved by the lazy import", async () => {
+    const { Forbidden } = await import("payload");
+    const error = await assertAllowed(req, () => false).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Forbidden);
+    expect((error as { status: number }).status).toBe(403);
+  });
+
   test("grants only a strict true", async () => {
     await expect(assertAllowed(req, () => true)).resolves.toBeUndefined();
     for (const value of [false, undefined, null, 1, "true", {}] as unknown[]) {

@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./headless": {
+      "types": "./dist/headless.d.ts",
+      "import": "./dist/headless.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -18,9 +22,7 @@
   "files": [
     "dist",
     "README.md",
-    "AGENTS.md",
     "CHANGELOG.md",
-    "PERFORMANCE.md",
     "SECURITY.md",
     "LICENSE"
   ],
@@ -85,7 +87,11 @@
   "peerDependencies": {
     "payload": "~3.94.2"
   },
-  "peerDependenciesMeta": {},
+  "peerDependenciesMeta": {
+    "payload": {
+      "optional": true
+    }
+  },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1177.0"
   },
@@ -93,6 +99,5 @@
   "directories": {
     "example": "example",
     "test": "tests"
-  },
-  "author": ""
+  }
 }

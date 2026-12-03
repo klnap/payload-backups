@@ -44,7 +44,7 @@ export type BackupsPluginOptions = {
   /**
    * Encrypts each artifact with age before upload. Public keys only: the backup runner never needs a
    * private key. Include a recovery recipient whose identity is kept outside the application.
-   * Omitted means unencrypted artifacts. See the recovery guide for key handling.
+   * Omitted means unencrypted artifacts. See the README for key handling and recovery.
    */
   encryption?: { recipients: string[] };
   /** Authenticate manifests independently of the storage account. */
