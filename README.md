@@ -4,21 +4,21 @@ Headless PostgreSQL backups for Payload CMS, with independent execution, configu
 
 > This package is currently in active development. Its API may change before 1.0.0. Pin an exact version and review the changelog before upgrading.
 
-Version `0.3.0` moves namespace configuration into the storage provider, adds configurable retention, and removes the former Admin backup dashboard and Cloudflare Worker scheduler. See the changelog for the complete release history and breaking changes.
+See the [changelog](CHANGELOG.md) for the release history and breaking changes.
 
 ## Install
 
-Install version `0.3.0`:
+Install an exact version:
 
 ```sh
-bun add --exact @klnap/payload-backups@0.3.0
+bun add --exact @klnap/payload-backups
 # or
-npm install --save-exact @klnap/payload-backups@0.3.0
+npm install --save-exact @klnap/payload-backups
 ```
 
-The package requires Node.js `^22.23.5`, `^24.22.3`, or `>=26.13.1`. Payload integration requires Payload `~3.94.2`, which is an optional peer dependency: install it in the Payload application. The standalone CLI and the headless API do not need Payload.
+The package requires Node.js `^22.23.5`, `^24.22.3`, or `>=26.13.1`. Payload integration requires Payload `~3.94.2`, an optional peer dependency that you install in the Payload application. The standalone CLI and the `/headless` entry point do not need it; see [entry points](#public-api-and-compatibility).
 
-PostgreSQL client tools (`pg_dump`, `pg_restore`, and `psql`) must be available anywhere backup creation, verification, or restore runs. Install `age` 1.x only when using age encryption or restoring an encrypted snapshot.
+PostgreSQL client tools (`pg_dump`, `pg_restore`, and `psql`) must be available anywhere backup creation, verification, or restore runs. Install `age` 1.x only when using age encryption or restoring an encrypted snapshot. Recipients and identities must be classic X25519 keys: `age-keygen` before 1.4, or `age-keygen -pq=false` from 1.4 on. Post-quantum `age1pq1` keys are not supported.
 
 ## Payload Jobs quick start
 
@@ -134,12 +134,12 @@ Occurrence IDs make retried delivery idempotent: a completed occurrence is skipp
 The standalone CLI reads the database and storage directly and does not initialize Payload, Next.js, or the application. The binary is named `payload-backups`; the npm package is `@klnap/payload-backups`. There is no unscoped `payload-backups` package, so a runner without a local installation must name the scoped package:
 
 ```sh
-bunx @klnap/payload-backups@0.3.0 <command>
+bunx @klnap/payload-backups <command>
 # or
-npx @klnap/payload-backups@0.3.0 <command>
+npx @klnap/payload-backups <command>
 ```
 
-Pin the version on recovery runners. Inside a project that has the package installed, `bunx payload-backups <command>` and `npx payload-backups <command>` run the local binary. The examples below use the scoped form, which works in both cases.
+On recovery runners, pin the version you have tested: `bunx @klnap/payload-backups@<version> <command>`. Inside a project that has the package installed, `bunx payload-backups <command>` and `npx payload-backups <command>` run the local binary. The examples below use the scoped form, which works in both cases.
 
 ### CLI configuration
 
@@ -167,9 +167,9 @@ export PAYLOAD_BACKUPS_R2_SECRET_ACCESS_KEY=...
 export PAYLOAD_BACKUPS_NAMESPACE=acme/production
 export PAYLOAD_BACKUPS_DATABASE_URL='postgresql://backup_user@db.example/app'
 
-bunx @klnap/payload-backups@0.3.0 create          # or wait for a scheduled run
-bunx @klnap/payload-backups@0.3.0 list            # "<snapshot-id>  <createdAt>  <bytes>"
-bunx @klnap/payload-backups@0.3.0 verify <snapshot-id>
+bunx @klnap/payload-backups create          # or wait for a scheduled run
+bunx @klnap/payload-backups list            # "<snapshot-id>  <createdAt>  <bytes>"
+bunx @klnap/payload-backups verify <snapshot-id>
 ```
 
 Other useful commands include `download`, `pin`, `unpin`, `prune --dry-run`, `cleanup --dry-run`, `reconcile --dry-run`, and `doctor`. Run `payload-backups --help` for flags and exit behavior. Add `--json` for machine-readable output.
@@ -178,7 +178,7 @@ Restore is a separate, destructive operation against a fresh empty target. Disco
 
 ```sh
 PAYLOAD_BACKUPS_TARGET_URL='postgresql://restore_user@recovery-db.example/app_recovery' \
-  bunx @klnap/payload-backups@0.3.0 restore <snapshot-id> --yes --confirm-target app_recovery
+  bunx @klnap/payload-backups restore <snapshot-id> --yes --confirm-target app_recovery
 ```
 
 For an encrypted snapshot, also provide `--identity <file>` or `--identity-env <variable>`. The private age identity must be available only to the recovery runner. Restore does not require Payload to be running. Do not restore an untrusted archive: PostgreSQL archives may contain executable functions, triggers, and SQL. See [Security](SECURITY.md).
@@ -206,13 +206,17 @@ Payload Job notifications can use Payload's configured email adapter. Delivery i
 
 ## Public API and compatibility
 
+The package has two ESM entry points. `@klnap/payload-backups/headless` provides the provider contracts, `defineBackupConfiguration()`, `runBackupWithProviders()`, `verifySnapshotRestore()`, the R2 storage adapter, the GitHub executor and trigger helpers, the local cron trigger, and retention types and helpers. It type-checks and runs without Payload. The root `@klnap/payload-backups` re-exports all of that and adds the Payload plugin (`backups`, `queueBackup`, `listBackups`, `BACKUP_JOB_QUEUE`); its declarations reference Payload types, so import it only in a project where Payload is installed. The `payload-backups` binary needs no Payload.
+
 The root ESM export provides `backups`, `queueBackup`, `listBackups`, the R2 storage adapter, GitHub executor and trigger helpers, local cron trigger, provider contracts, retention types/helpers, and `verifySnapshotRestore`. `queueBackup()` and `listBackups()` are server-side Payload helpers; configure application-owned `access.manage` and `access.download` callbacks. Missing callbacks deny access. The package does not expose a backup dashboard or HTTP backup endpoints.
 
 Server-side application code can start a manual run with `queueBackup(payload, { req })`. With local execution this queues the Payload Job; with the GitHub executor it dispatches the workflow and reports the execution state separately from backup completion. The caller must authenticate and authorize the request through the configured access callback.
 
-The CLI requires Node.js and the PostgreSQL client tools; Bun is needed only for the examples and repository development. PostgreSQL is the first-party database adapter and Neon is supported through its PostgreSQL connection. The package declares no numeric minimum PostgreSQL server version; compatibility evidence covers PostgreSQL 18.7 with client tools 18.6. `age` 1.x is optional for encrypted artifacts.
+The CLI requires Node.js and the PostgreSQL client tools; Bun is needed only for the examples and repository development. PostgreSQL is the first-party database adapter and Neon is supported through its PostgreSQL connection. The package declares no numeric minimum PostgreSQL server version; compatibility evidence covers PostgreSQL 18.7 with client tools 18.6. `age` 1.x is optional for encrypted artifacts; encryption is tested with age 1.3.2 and 1.4.0.
 
-See [the changelog](CHANGELOG.md), [performance measurements](PERFORMANCE.md), and [security policy](SECURITY.md). The repository's `example/` directory contains a Payload playground.
+A backup writes the `pg_dump` archive to a temporary file before upload, so the runner needs at least the archive size in free disk (more when encrypting, which writes a second file). In the measurements, a 211 MB database produced an 87 MB archive in about 10 seconds with roughly 115 MiB of process memory. These are directional results from one host; see the [performance measurements](PERFORMANCE.md) in the repository.
+
+See [the changelog](CHANGELOG.md) and [security policy](SECURITY.md). The repository's `example/` directory contains a Payload playground.
 
 ## License
 
