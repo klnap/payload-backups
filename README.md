@@ -4,19 +4,19 @@ Headless PostgreSQL backups for Payload CMS, with independent execution, configu
 
 > This package is currently in active development. Its API may change before 1.0.0. Pin an exact version and review the changelog before upgrading.
 
-The registry's published version is `0.2.0`. It predates the current repository candidate: in particular, `0.2.0` has the earlier namespace configuration and includes the former Admin integration. The examples below describe the **unreleased repository candidate**, whose package metadata still says `0.2.0`. Do not use these examples with the published `0.2.0` package. The pending release plan proposes `0.3.0`; it has not been published.
+Version `0.3.0` moves namespace configuration into the storage provider, adds configurable retention, and removes the former Admin backup dashboard and Cloudflare Worker scheduler. See the changelog for the complete release history and breaking changes.
 
 ## Install
 
-These commands install the currently published package, version `0.2.0`:
+Install version `0.3.0`:
 
 ```sh
-bun add --exact @klnap/payload-backups@0.2.0
+bun add --exact @klnap/payload-backups@0.3.0
 # or
-npm install --save-exact @klnap/payload-backups@0.2.0
+npm install --save-exact @klnap/payload-backups@0.3.0
 ```
 
-The repository candidate requires Node.js `^22.23.5`, `^24.22.3`, or `>=26.13.1`. Payload integration requires Payload `~3.94.2`. The release plan for the candidate is not yet available from npm.
+The package requires Node.js `^22.23.5`, `^24.22.3`, or `>=26.13.1`. Payload integration requires Payload `~3.94.2`.
 
 PostgreSQL client tools (`pg_dump`, `pg_restore`, and `psql`) must be available anywhere backup creation, verification, or restore runs. Install `age` 1.x only when using age encryption or restoring an encrypted snapshot.
 
