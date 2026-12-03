@@ -86,6 +86,7 @@ async function ensureEnv(requireEncryptionTools = true) {
   values.BACKUPS_PAYLOAD_PORT =
     process.env.BACKUPS_PAYLOAD_PORT ?? values.BACKUPS_PAYLOAD_PORT ?? "3400";
   values.BACKUPS_DB_PORT = process.env.BACKUPS_DB_PORT ?? values.BACKUPS_DB_PORT ?? "55432";
+  values.TZ = "UTC";
   values.DATABASE_URL = `postgres://backups_dev:backups_dev_only@127.0.0.1:${values.BACKUPS_DB_PORT}/payload_backups_dev`;
   values.RECOVERY_DATABASE_URL = `postgres://backups_dev:backups_dev_only@127.0.0.1:${values.BACKUPS_DB_PORT}/payload_backups_recovery`;
   values.PAYLOAD_SECRET =

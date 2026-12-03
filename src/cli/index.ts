@@ -8,12 +8,6 @@ import {
   type PostgresSource,
   redactedTarget,
 } from "../adapters/database/postgres.js";
-import { CloudflareError } from "../cloudflare/errors.js";
-import {
-  DEFAULT_DIRECTORY,
-  DEFAULT_WORKER_NAME,
-  generateCloudflareProject,
-} from "../cloudflare/generator.js";
 import {
   adoptRetentionPolicy,
   clearRestoreHold,
@@ -79,9 +73,6 @@ Commands:
   release-restore-hold <id> <token> --yes
                               Release a hold after confirming that its restore process has stopped
   doctor                      Read-only health checks
-  init cloudflare [--name <name>] [--dir <dir>] [--overwrite]
-                              Generate the Cloudflare scheduler Worker project (default name
-                              payload-backups, default dir workers/payload-backups)
   init github-actions [--root <repo>] [--dir <app-path>] [--name <file>] [--path <workflow-path>] [--cron <expression>] [--runner ubuntu-24.04|ubuntu-latest]
                               Generate a non-destructive GitHub Actions workflow
   init local --cron <expression> --namespace <name>
@@ -133,13 +124,11 @@ const parsed = (() => {
         force: { type: "boolean", default: false },
         out: { type: "string" },
         dir: { type: "string" },
-        "target-dir": { type: "string" },
         root: { type: "string" },
         path: { type: "string" },
         cron: { type: "string" },
         runner: { type: "string" },
         name: { type: "string" },
-        overwrite: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -654,7 +643,7 @@ const commandInit = async (): Promise<number> => {
     try {
       result = await generateGitHubActionsWorkflow({
         repositoryRoot: values.root,
-        applicationDirectory: values.dir ?? values["target-dir"],
+        applicationDirectory: values.dir,
         workflowName: values.name,
         workflowPath: values.path,
         scheduleCron: values.cron,
@@ -673,39 +662,7 @@ const commandInit = async (): Promise<number> => {
     );
     return 0;
   }
-  if (kind !== "cloudflare") throw new UsageError(`Unknown generator "${kind}".`);
-  const directory = values.dir ?? values["target-dir"] ?? DEFAULT_DIRECTORY;
-  if (values.overwrite) {
-    await confirmAction({
-      yes: values.yes,
-      question: `Update unchanged generated files in ${resolve(directory)}? Customized files are never changed. Type y to confirm [y/N]: `,
-    });
-  }
-  try {
-    const result = await generateCloudflareProject({
-      name: values.name ?? DEFAULT_WORKER_NAME,
-      directory,
-      overwrite: values.overwrite,
-    });
-    const { written, customized, unchanged } = result;
-    const notes =
-      customized.length > 0 ? `\nLeft customized files alone:\n${customized.join("\n")}` : "";
-    emit(
-      result,
-      unchanged
-        ? `Already initialized and unchanged: ${result.directory}`
-        : `Wrote ${written.length} file(s):\n${written.join("\n")}${notes}`,
-    );
-    return 0;
-  } catch (error) {
-    if (!(error instanceof CloudflareError)) throw error;
-    if (json) {
-      process.stderr.write(`${JSON.stringify({ error: error.message, code: error.code })}\n`);
-    } else {
-      process.stderr.write(`payload-backups: [${error.code}] ${error.message}\n`);
-    }
-    return error.exitStatus;
-  }
+  throw new UsageError(`Unknown generator "${kind}". Supported generators: local, github-actions.`);
 };
 
 const main = async (): Promise<number> => {

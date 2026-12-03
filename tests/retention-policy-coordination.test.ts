@@ -80,6 +80,22 @@ const rewriteAsPublished020State = async (
   });
 };
 
+test("first policy adoption on a new namespace writes valid coordination state", async () => {
+  const namespace = "policy/new-adoption";
+  const { storage } = await makeStorage(namespace);
+  const selected = { daily: 0, weekly: 0, monthly: 0 };
+
+  await expect(
+    adoptRetentionPolicy({ storage, namespace }, "operator", 60_000, selected),
+  ).resolves.toEqual({ policy: selected, revision: 1 });
+  await expect(getRetentionPolicy({ storage, namespace })).resolves.toMatchObject({
+    policy: selected,
+    revision: 1,
+    protocolVersion: 2,
+  });
+  await expect(pruneSnapshots({ storage, retention: selected })).resolves.toBeDefined();
+});
+
 test("legacy 0.2.0 state requires deliberate adoption; adoption fences old readers and preserves snapshots", async () => {
   const namespace = "policy/migrate";
   const { root, storage } = await makeStorage(namespace);

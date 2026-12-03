@@ -240,12 +240,11 @@ jobs:
           if (pkg.publishConfig?.access !== "public" || pkg.publishConfig?.registry !== "https://registry.npmjs.org/") throw new Error("Publishing must target the public npm registry.");
           if (pkg.name === "@klnap/payload-backups" && pkg.version !== "0.2.0") {
             const readme = readFileSync("README.md", "utf8");
-            const migration = readFileSync("MIGRATING.md", "utf8");
             if (/^> \*\*Pre-release:\*\*/m.test(readme) || /Wait for the next release before using it from npm\./.test(readme)) {
               throw new Error("Remove the temporary candidate warning from README.md before publishing a version after 0.2.0.");
             }
-            if (/unreleased repository candidate|candidate still declares `0\.2\.0` locally|must not be published under that version/i.test(migration)) {
-              throw new Error("Replace the temporary candidate migration wording in MIGRATING.md before publishing a version after 0.2.0.");
+            if (/The registry's published version is `0\.2\.0`|repository candidate|pending release plan proposes `0\.3\.0`|package metadata still says `0\.2\.0`/i.test(readme)) {
+              throw new Error("Update README.md to describe the published package before preparing a release after 0.2.0.");
             }
           }
           NODE
@@ -308,14 +307,15 @@ jobs:
             `### Immutable release artifact\n\n- Package: \`${release.name}@${release.version}\`\n- Source commit: \`${process.env.GITHUB_SHA}\`\n- Tarball SHA-512: \`${tarballSha512}\`\n\nUse these exact values with the Release workflow's read-only \`verify_only\` dispatch if npm publication succeeded but registry verification timed out.\n`,
           );
           const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).trim().split("\n");
-          const allowed = new Set(["package/package.json", "package/README.md", "package/CHANGELOG.md", "package/MIGRATING.md", "package/SECURITY.md", "package/docs/deployment.md", "package/docs/recovery.md", "package/docs/performance.md", "package/LICENSE"]);
+          const allowed = new Set(["package/package.json", "package/README.md", "package/AGENTS.md", "package/CHANGELOG.md", "package/PERFORMANCE.md", "package/SECURITY.md", "package/LICENSE"]);
           if (files.some((file) => !allowed.has(file) && !file.startsWith("package/dist/"))) throw new Error(`Unexpected tarball file: ${files.find((file) => !allowed.has(file) && !file.startsWith("package/dist/"))}`);
-          for (const file of ["package/dist/index.js", "package/dist/index.d.ts", "package/dist/cloudflare/worker.js", "package/dist/admin/view.js", "package/dist/cli/index.js"]) {
+          for (const file of ["package/dist/index.js", "package/dist/index.d.ts", "package/dist/cli/index.js"]) {
             if (!files.includes(file)) throw new Error(`Missing tarball file: ${file}`);
           }
           if (files.some((file) => /package\/dist\/adapters\/database\/(d1|mongodb|sqlite)\./.test(file))) throw new Error("Deferred database adapter found in tarball.");
           const pkg = JSON.parse(execFileSync("tar", ["-xOf", tarball, "package/package.json"], { encoding: "utf8" }));
-          if (Object.keys(pkg.exports ?? {}).sort().join() !== [".", "./admin", "./cloudflare-worker"].sort().join()) throw new Error("Unexpected public exports.");
+          if (Object.keys(pkg.exports ?? {}).sort().join() !== ".") throw new Error("Unexpected public exports.");
+          if (files.some((file) => /package\/dist\/(admin\/|cloudflare\/worker|scheduler\/dispatch)/.test(file))) throw new Error("Archived Admin or Worker scheduler code found in tarball.");
           if (pkg.name !== release.name || pkg.version !== release.version) throw new Error("Tarball identity does not match the Changesets release plan.");
           if (pkg.repository?.url !== `git+${process.env.EXPECTED_REPOSITORY}`) throw new Error("Tarball repository does not match the source repository.");
           if (pkg.private === true || pkg.publishConfig?.access !== "public" || pkg.publishConfig?.registry !== "https://registry.npmjs.org/") throw new Error("Tarball publishing metadata is unsafe.");

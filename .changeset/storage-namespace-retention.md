@@ -2,4 +2,4 @@
 "@klnap/payload-backups": minor
 ---
 
-Move namespace configuration from root backup options into storage adapters, add configurable calendar retention, and expose native Local and GitHub Actions trigger providers. Persist one normalized retention policy and revision per namespace, with explicit adoption for existing namespaces and fail-closed behavior for mismatched runners. Version coordination writes so published 0.2.0 runners cannot mutate an adopted namespace. Preserve snapshot keys, manifests, pins, and restore safeguards.
+Move namespace configuration into storage adapters, add configurable calendar retention with namespace policy adoption, and remove the Payload Admin backup dashboard, REST controls, and Cloudflare Worker scheduler integration. Configure notification recipients and events in server-side plugin options. GitHub Actions is the only supported hosted scheduling and execution integration. Preserve existing snapshot keys, manifests, pins, and restore safeguards.

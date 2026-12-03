@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -23,7 +23,6 @@ const ROOT_EXPORTS = [
   "GitHubActionsExecutorError",
   "PROTECTED_RECENT_SNAPSHOTS",
   "backups",
-  "cloudflareBackupScheduler",
   "cloudflareR2BackupStorage",
   "defineBackupTriggerProvider",
   "defineBackupConfiguration",
@@ -75,19 +74,55 @@ afterAll(async () => {
 });
 
 describe("packed consumer", () => {
-  test("root and cloudflare-worker entries export exactly the documented runtime names", async () => {
+  test("the published artifact has no Admin entrypoint or frontend peer dependencies", async () => {
+    const manifest = JSON.parse(
+      await readFile(join(app, "node_modules/@klnap/payload-backups/package.json"), "utf8"),
+    ) as {
+      exports: Record<string, unknown>;
+      peerDependencies: Record<string, string>;
+      dependencies: Record<string, string>;
+    };
+    expect(manifest.exports).not.toHaveProperty("./admin");
+    expect(manifest.peerDependencies).toEqual({ payload: "~3.94.2" });
+    expect(manifest.dependencies).not.toHaveProperty("react");
+    expect(manifest.dependencies).not.toHaveProperty("@payloadcms/ui");
+
+    await writeFile(join(app, "admin-entry.mjs"), 'import "@klnap/payload-backups/admin";\n');
+    const result = await run("node", ["admin-entry.mjs"], {
+      cwd: app,
+      env: ENV,
+      timeout: 600_000,
+      maxBuffer: 16 * 1024 * 1024,
+    }).then(
+      () => undefined,
+      (error: { stderr?: string }) => error.stderr,
+    );
+    expect(result).toContain("ERR_PACKAGE_PATH_NOT_EXPORTED");
+  });
+
+  test("the root entry exports the documented runtime names and no Worker subpath exists", async () => {
     await writeFile(
       join(app, "exports.mjs"),
       [
         'import * as root from "@klnap/payload-backups";',
-        'import * as worker from "@klnap/payload-backups/cloudflare-worker";',
-        "console.log(JSON.stringify({ root: Object.keys(root).sort(), worker: Object.keys(worker).sort() }));",
+        "console.log(JSON.stringify(Object.keys(root).sort()));",
       ].join("\n"),
     );
     const { stdout } = await exec("node", ["exports.mjs"], app);
-    const parsed = JSON.parse(stdout) as { root: string[]; worker: string[] };
-    expect(parsed.root).toEqual([...ROOT_EXPORTS].sort());
-    expect(parsed.worker).toEqual(["BackupScheduler", "default"]);
+    expect(JSON.parse(stdout)).toEqual([...ROOT_EXPORTS].sort());
+    const manifest = JSON.parse(
+      await readFile(join(app, "node_modules/@klnap/payload-backups/package.json"), "utf8"),
+    ) as { exports: Record<string, unknown> };
+    expect(manifest.exports).not.toHaveProperty("./cloudflare-worker");
+    await writeFile(
+      join(app, "worker-entry.mjs"),
+      'import "@klnap/payload-backups/cloudflare-worker";\n',
+    );
+    const workerResult = await run("node", ["worker-entry.mjs"], { cwd: app, env: ENV }).then(
+      () => undefined,
+      (error: { stderr?: string }) => error.stderr,
+    );
+    expect(workerResult).toContain("ERR_PACKAGE_PATH_NOT_EXPORTED");
   }, 600_000);
 
   test("the installed declarations reject removed internals and test-only R2 options", async () => {
@@ -111,6 +146,11 @@ describe("packed consumer", () => {
       `import type { CloudflareR2Options } from "@klnap/payload-backups";
 import type { BackupTriggerProvider, BackupExecutorAdapter, BackupStorageAdapter, BackupConfiguration } from "@klnap/payload-backups";
 import { backups, defineBackupConfiguration, defineBackupTriggerProvider, runBackupWithProviders } from "@klnap/payload-backups";
+import type { BackupsPluginOptions } from "@klnap/payload-backups";
+// @ts-expect-error Cloudflare Worker scheduling is archived, not an active provider export
+import { cloudflareBackupScheduler } from "@klnap/payload-backups";
+// @ts-expect-error the removed Worker scheduler source is not a plugin option
+const workerSchedule: BackupsPluginOptions = { storage: {} as BackupStorageAdapter, scheduleSource: "cloudflare-worker" };
 // @ts-expect-error manifest internals are not a root extension contract
 import type { ManifestEncryption } from "@klnap/payload-backups";
 // @ts-expect-error the plugin owns its scheduler integration
@@ -126,8 +166,6 @@ import type { DeleteOptions } from "@klnap/payload-backups";
 // @ts-expect-error deletion previews use the CLI and Payload operations
 import { checkDeletion } from "@klnap/payload-backups";
 // @ts-expect-error scaffolding uses the CLI
-import { generateCloudflareProject } from "@klnap/payload-backups";
-// @ts-expect-error scaffolding uses the CLI
 import { generateGitHubActionsWorkflow } from "@klnap/payload-backups";
 // @ts-expect-error the plugin validates executor adapters
 import { defineBackupExecutor } from "@klnap/payload-backups";
@@ -135,9 +173,9 @@ import { defineBackupExecutor } from "@klnap/payload-backups";
 import { defineBackupScheduler } from "@klnap/payload-backups";
 // @ts-expect-error cron parsing is an implementation utility; plugin configuration validates it
 import { parseCron } from "@klnap/payload-backups";
-// @ts-expect-error the plugin owns its signed dispatch endpoint
+// @ts-expect-error signed Worker dispatch is not an active package API
 import { handleBackupDispatch } from "@klnap/payload-backups";
-// @ts-expect-error the dispatch route is an implementation detail
+// @ts-expect-error the Worker dispatch route is removed
 import { DISPATCH_PATH } from "@klnap/payload-backups";
 // @ts-expect-error local execution is the plugin default
 import { localBackupExecutor } from "@klnap/payload-backups";
@@ -188,9 +226,9 @@ const invalidConfiguration: BackupConfiguration = { trigger, executor, storage, 
 backups({ storage, namespace: "wrong/place" });
 void runBackupWithProviders(configuration, { connectionString: "postgresql://localhost/db" }, { requestId: "consumer-test", trigger: "manual" });
 void [trigger, executor, storage, invalidConfiguration];
-void [deleteSnapshot, checkDeletion, generateCloudflareProject,
+void [deleteSnapshot, checkDeletion,
   generateGitHubActionsWorkflow, defineBackupExecutor, defineBackupScheduler, localBackupExecutor,
-  parseCron, handleBackupDispatch, DISPATCH_PATH, options, optionsWithLimits];
+  parseCron, handleBackupDispatch, DISPATCH_PATH, cloudflareBackupScheduler, workerSchedule, options, optionsWithLimits];
 `,
     );
     await exec(join(REPO, "node_modules/.bin/tsc"), ["--project", "tsconfig.json"], app);

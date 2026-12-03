@@ -33,6 +33,26 @@ describe("backups() plugin config", () => {
     expect(config.jobs?.tasks?.map((t) => t.slug)).toEqual(["host-task", BACKUP_TASK_SLUG]);
   });
 
+  test("registers no backup Admin UI, routes, or globals", () => {
+    const admin = {
+      components: {
+        afterNavLinks: ["host/navigation"],
+        views: { dashboard: { Component: "host/dashboard" } },
+      },
+    };
+    const global = { slug: "host-global", fields: [] };
+    const input = {
+      ...baseConfig,
+      admin,
+      endpoints: [{ path: "/host", method: "get", handler: () => new Response() }],
+      globals: [global],
+    } as unknown as Config;
+    const result = backups(options)(input) as Config;
+    expect(result.admin).toBe(admin);
+    expect(result.endpoints?.map((endpoint) => endpoint.path)).toEqual(["/host"]);
+    expect(result.globals).toEqual([global]);
+  });
+
   test("returns the config unchanged when disabled", () => {
     const input = { ...baseConfig } as Config;
     expect(backups({ enabled: false })(input)).toBe(input);
@@ -132,6 +152,15 @@ describe("backups() plugin config", () => {
         }),
       })(baseConfig),
     ).toThrow(/does not support the customdb database adapter/);
+  });
+
+  test("rejects the removed Cloudflare Worker schedule source at runtime", () => {
+    expect(() =>
+      resolveBackupsOptions(
+        { ...options, scheduleSource: "cloudflare-worker" as never },
+        baseConfig,
+      ),
+    ).toThrow(/scheduleSource must be/);
   });
 
   test("rejects a schedule without a scheduler and a non five-field cron", () => {

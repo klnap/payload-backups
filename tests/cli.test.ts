@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -96,13 +96,22 @@ describe("CLI exit codes and usage", () => {
   test("help exits 0 and prints the command surface", async () => {
     const result = await cli(["--help"]);
     expect(result.code).toBe(0);
-    for (const command of ["download", "doctor", "init cloudflare", "restore", "prune"]) {
+    for (const command of [
+      "download",
+      "doctor",
+      "init github-actions",
+      "init local",
+      "restore",
+      "prune",
+    ]) {
       expect(result.stdout).toContain(command);
     }
+    expect(result.stdout).not.toContain("init cloudflare");
   });
 
   test("unknown command and unknown option exit 2", async () => {
     expect((await cli(["explode", "--storage-dir", dir, "--namespace", "a/b"])).code).toBe(2);
+    expect((await cli(["init", "cloudflare"])).code).toBe(2);
     expect((await cli(["list", "--no-such-option"])).code).toBe(2);
   });
 
@@ -173,45 +182,5 @@ describe("CLI exit codes and usage", () => {
     const result = await cli(["prune", "--json", "--storage-dir", dir, "--namespace", "a/b"]);
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ deleted: [] });
-  });
-
-  test("init cloudflare needs an application root and is idempotent for an unchanged project", async () => {
-    // The generator detects the Payload application root from payload.config.*, so run from a fixture root.
-    const appRoot = join(dir, "app");
-    await mkdir(appRoot, { recursive: true });
-    await writeFile(join(appRoot, "payload.config.ts"), "export default {};\n");
-    const cwdCli = (args: string[]) =>
-      run(process.execPath, [CLI, ...args], {
-        cwd: appRoot,
-        env: { ...process.env, PAYLOAD_BACKUPS_STORAGE_DIR: "", PAYLOAD_BACKUPS_NAMESPACE: "" },
-      }).then(
-        (r) => ({ code: 0, stdout: r.stdout, stderr: r.stderr }),
-        (e: { code: number; stdout: string; stderr: string }) => ({
-          code: e.code,
-          stdout: e.stdout,
-          stderr: e.stderr,
-        }),
-      );
-    const target = join("workers", "worker");
-    const first = await cwdCli(["init", "cloudflare", "--dir", target, "--json"]);
-    expect(first.code).toBe(0);
-    expect(JSON.parse(first.stdout).written).toHaveLength(7);
-    expect(await readFile(join(appRoot, target, "wrangler.jsonc"), "utf8")).toContain(
-      "BackupScheduler",
-    );
-
-    const again = await cwdCli(["init", "cloudflare", "--dir", target, "--json"]);
-    expect(again.code).toBe(0);
-    expect(JSON.parse(again.stdout).unchanged).toBeDefined();
-
-    const overwriteWithoutTerminal = await cwdCli([
-      "init",
-      "cloudflare",
-      "--dir",
-      target,
-      "--overwrite",
-    ]);
-    expect(overwriteWithoutTerminal.code).toBe(2);
-    expect(overwriteWithoutTerminal.stderr).toContain("no terminal is attached");
   });
 });

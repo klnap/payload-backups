@@ -1,8 +1,3 @@
-export {
-  type CloudflareBackupSchedulerOptions,
-  type CloudflareSchedulerHealth,
-  cloudflareBackupScheduler,
-} from "./cloudflare/client.js";
 export type {
   BackupDatabaseAdapter,
   DatabaseConsistency,
@@ -27,6 +22,7 @@ export {
   defineBackupTriggerProvider,
 } from "./core/scheduler.js";
 export type { ManifestSigningOptions } from "./core/manifest.js";
+export type { BackupNotificationsOptions, NotificationEvent } from "./notifications/settings.js";
 export {
   DEFAULT_RETENTION_POLICY,
   PROTECTED_RECENT_SNAPSHOTS,

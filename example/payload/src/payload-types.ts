@@ -96,10 +96,8 @@ export interface Config {
   };
   fallbackLocale: null;
   globals: {
-    'backup-settings': BackupSetting;
   };
   globalsSelect: {
-    'backup-settings': BackupSettingsSelect<false> | BackupSettingsSelect<true>;
   };
   locale: null;
   widgets: {
@@ -590,72 +588,6 @@ export interface PayloadMigrationsSelect<T extends boolean = true> {
   batch?: T;
   updatedAt?: T;
   createdAt?: T;
-}
-/**
- * This interface was referenced by `Config`'s JSON-Schema
- * via the `definition` "backup-settings".
- */
-export interface BackupSetting {
-  id: number;
-  recipients?:
-    | {
-        email: string;
-        id?: string | null;
-      }[]
-    | null;
-  events?: {
-    backupFailed?: boolean | null;
-    verificationFailed?: boolean | null;
-    capacityExceeded?: boolean | null;
-    capacityWarning?: boolean | null;
-    overdueBackup?: boolean | null;
-    cleanupFailed?: boolean | null;
-    retentionDegraded?: boolean | null;
-    schedulerDegraded?: boolean | null;
-    serviceRecovered?: boolean | null;
-    backupCompleted?: boolean | null;
-  };
-  dedup?:
-    | {
-        [k: string]: unknown;
-      }
-    | unknown[]
-    | string
-    | number
-    | boolean
-    | null;
-  updatedAt?: string | null;
-  createdAt?: string | null;
-}
-/**
- * This interface was referenced by `Config`'s JSON-Schema
- * via the `definition` "backup-settings_select".
- */
-export interface BackupSettingsSelect<T extends boolean = true> {
-  recipients?:
-    | T
-    | {
-        email?: T;
-        id?: T;
-      };
-  events?:
-    | T
-    | {
-        backupFailed?: T;
-        verificationFailed?: T;
-        capacityExceeded?: T;
-        capacityWarning?: T;
-        overdueBackup?: T;
-        cleanupFailed?: T;
-        retentionDegraded?: T;
-        schedulerDegraded?: T;
-        serviceRecovered?: T;
-        backupCompleted?: T;
-      };
-  dedup?: T;
-  updatedAt?: T;
-  createdAt?: T;
-  globalType?: T;
 }
 /**
  * This interface was referenced by `Config`'s JSON-Schema

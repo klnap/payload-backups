@@ -224,18 +224,6 @@ describe("executor contract and occurrence idempotency", () => {
           {} as never,
         ),
       ).toThrow(/requires a remote executor/);
-      expect(() =>
-        resolveBackupsOptions(
-          {
-            storage: { ...storage, namespace: "test/prod" },
-
-            executor: executor(),
-            scheduleSource: "github-actions",
-            scheduler: { secret: "x".repeat(32) },
-          },
-          {} as never,
-        ),
-      ).toThrow(/Remove schedule and scheduler/);
       expect(
         resolveBackupsOptions(
           {

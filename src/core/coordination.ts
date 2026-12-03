@@ -722,9 +722,14 @@ export const acquireLease = async (
         lease: { owner, token, acquiredAt: now, expiresAt: now + ttlMs, released: false },
       };
       if (isUninitialized) {
-        next.protocolVersion = 2;
-        next.retentionPolicy = requestedPolicy ?? normalizeRetentionPolicy();
-        next.retentionRevision = 1;
+        // Explicit adoption must first acquire a valid legacy-shaped lease, then commit the
+        // operator's selected policy in the following fenced write. Seeding defaults here would
+        // either conflict with the selected policy or create a v1 state carrying v2-only fields.
+        if (!options.allowLegacyMigration) {
+          next.protocolVersion = 2;
+          next.retentionPolicy = requestedPolicy ?? normalizeRetentionPolicy();
+          next.retentionRevision = 1;
+        }
       } else if (
         state.retentionPolicy &&
         requestedPolicy &&

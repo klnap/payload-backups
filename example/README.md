@@ -1,15 +1,10 @@
 # Payload playground
 
-This Payload 3.94.2 and Next.js example uses the local package, real PostgreSQL dumps/restores, filesystem storage, and age encryption. PostgreSQL runs in Docker; the app, package watcher, and CLI run on the host. It uses no production service credentials.
+This example runs Payload with PostgreSQL Jobs, filesystem snapshots, optional age encryption, and standalone CLI recovery. Payload's Admin manages ordinary synthetic application content only.
 
-## Requirements
+## Requirements and start
 
-- Bun 1.4.5 or later and a supported Node.js version.
-- Docker Engine with Compose.
-- PostgreSQL client tools (`pg_dump`, `pg_restore`, `psql`, and `createdb`) on the host.
-- age CLI 1.3.2 and `age-keygen` on `PATH`.
-
-## Start
+Install Bun 1.4.5 or later, a supported Node.js version, Docker Compose, PostgreSQL client tools, and age 1.3.2 if testing encrypted recovery.
 
 From the package root:
 
@@ -19,7 +14,7 @@ bun install --cwd example/payload --frozen-lockfile
 bun run dev
 ```
 
-Open <http://localhost:3400/admin>. The development launcher creates an ignored local `.env`, generates development-only credentials and an age keypair, starts the dedicated PostgreSQL service, builds the package, and runs Payload. Never reuse the generated password or private key outside this disposable playground.
+The launcher creates an ignored local environment file and development-only credentials, generates an age keypair, starts the dedicated PostgreSQL service, builds the package, and starts Payload in UTC. Never reuse the generated password or private key outside this disposable playground.
 
 Seed linked synthetic Payload records:
 
@@ -27,29 +22,32 @@ Seed linked synthetic Payload records:
 bun run seed
 ```
 
-In Admin, open **Backups** and choose **Create backup**. The local Payload job runs a real backup. The example uses its own filesystem adapter and stores data under `example/payload/data/backups`.
+The plugin schedules a Payload Job every five minutes. Check the job result or process logs. Snapshots are written to `example/payload/data/backups`; `BACKUP_NOTIFICATION_RECIPIENTS` optionally configures local email notifications.
 
-## Recovery round trip
+## Independent CLI
 
-Prepare an empty, separately named recovery database. The helper creates it only if absent and never resets an existing database:
+The CLI does not start Payload or Next.js:
+
+```sh
+bun run --cwd example/payload backups list
+bun run --cwd example/payload backups verify <snapshot-id>
+```
+
+For a recovery drill, prepare a separate empty database and restore without changing the source database:
 
 ```sh
 bun run db:prepare-recovery
-bun run --cwd example/payload backups list
-bun run --cwd example/payload backups verify <snapshot-id>
 bun run --cwd example/payload backups restore <snapshot-id> --yes --confirm-target payload_backups_recovery --identity data/local/age-identity.txt
 ```
 
-Inspect recovered records without switching the active Payload database:
+Inspect recovered records:
 
 ```sh
 docker compose --project-name payload-backups-playground -f example/payload/compose.yaml exec postgres psql -U backups_dev -d payload_backups_recovery -c 'select slug from projects order by slug;'
 ```
 
-The helper never drops data. After restoring, the target is no longer empty; create a new explicitly named local recovery database for another drill. The local private key is stored alongside local data for convenience and is not suitable as a production recovery key.
+The helper creates the recovery database only when it is absent; it never resets or drops an existing database. Create a new, explicitly named recovery database for another drill. The local private key is stored beside playground data for convenience and is not suitable for production.
 
 ## Shutdown and local state
 
-Press Ctrl+C to stop Payload and the package watcher. PostgreSQL remains running with its named volume; stop it with `bun run db:down`. The ignored `example/payload/.env` and `example/payload/data/local/` contain generated local credentials and keys. Do not copy their values into issues, docs, or source control.
-
-Cloudflare R2 and GitHub Actions are not used by this playground. See [deployment](../docs/deployment.md) for those integrations and [recovery](../docs/recovery.md) for key handling and restore safeguards.
+Press Ctrl+C to stop Payload and the package watcher. PostgreSQL remains running with its named volume; stop it with `bun run db:down`. The ignored `example/payload/.env` and `example/payload/data/local/` contain generated credentials and keys. Do not copy their values into issues, documentation, or source control.

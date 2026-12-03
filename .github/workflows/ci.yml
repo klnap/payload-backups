@@ -97,14 +97,15 @@ jobs:
           import { execFileSync } from "node:child_process";
           const tarball = process.argv[2];
           const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).trim().split("\n");
-          const allowed = new Set(["package/package.json", "package/README.md", "package/CHANGELOG.md", "package/MIGRATING.md", "package/SECURITY.md", "package/docs/deployment.md", "package/docs/recovery.md", "package/docs/performance.md", "package/LICENSE"]);
+          const allowed = new Set(["package/package.json", "package/README.md", "package/AGENTS.md", "package/CHANGELOG.md", "package/PERFORMANCE.md", "package/SECURITY.md", "package/LICENSE"]);
           if (files.some((file) => !allowed.has(file) && !file.startsWith("package/dist/"))) throw new Error(`Unexpected tarball file: ${files.find((file) => !allowed.has(file) && !file.startsWith("package/dist/"))}`);
-          for (const file of ["package/dist/index.js", "package/dist/index.d.ts", "package/dist/cloudflare/worker.js", "package/dist/admin/view.js", "package/dist/cli/index.js"]) {
+          for (const file of ["package/dist/index.js", "package/dist/index.d.ts", "package/dist/cli/index.js"]) {
             if (!files.includes(file)) throw new Error(`Missing tarball file: ${file}`);
           }
           if (files.some((file) => /package\/dist\/adapters\/database\/(d1|mongodb|sqlite)\./.test(file))) throw new Error("Deferred database adapter found in tarball.");
           const manifest = JSON.parse(execFileSync("tar", ["-xOf", tarball, "package/package.json"], { encoding: "utf8" }));
-          if (Object.keys(manifest.exports ?? {}).sort().join() !== [".", "./admin", "./cloudflare-worker"].sort().join()) throw new Error("Unexpected public exports.");
+          if (Object.keys(manifest.exports ?? {}).sort().join() !== ".") throw new Error("Unexpected public exports.");
+          if (files.some((file) => /package\/dist\/(admin\/|cloudflare\/worker|scheduler\/dispatch)/.test(file))) throw new Error("Archived Admin or Worker scheduler code found in tarball.");
           console.log(files.join("\n"));
           NODE
 
