@@ -102,7 +102,7 @@ backups({
 });
 ```
 
-When GitHub owns recurrence, omit the Payload `schedule`. The server-side dispatch token needs repository-scoped Actions write permission. The hosted runner separately needs database and storage credentials plus network access to PostgreSQL and R2; remote execution does not make an unavailable database reachable. A dispatch accepted by GitHub is not a completed backup. Check the workflow result and committed snapshot. Scheduled events can be delayed or dropped, and native scheduled delivery has not been verified for this candidate.
+When GitHub owns recurrence, omit the Payload `schedule`. The server-side dispatch token needs repository-scoped Actions write permission. The hosted runner separately needs database and storage credentials plus network access to PostgreSQL and R2; remote execution does not make an unavailable database reachable. A dispatch accepted by GitHub is not a completed backup. Check the workflow result and committed snapshot. Scheduled events can be delayed or dropped, and this repository has no hosted end-to-end evidence for native scheduled delivery.
 
 Generate a native GitHub workflow without overwriting an existing file:
 
