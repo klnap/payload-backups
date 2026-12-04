@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+### Patch Changes
+
+- 8a6f281: Add the `author` field to package metadata and remove the stale "candidate" wording from the README scheduling note.
+
 ## 0.4.0
 
 ### Minor Changes
