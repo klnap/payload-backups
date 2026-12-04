@@ -89,7 +89,7 @@ test("stops at the overall deadline and reports that publication must not be rep
         throw new NotReadyError("not served yet");
       },
     }),
-  ).rejects.toThrow("First run: gh workflow run release.yml");
+  ).rejects.toThrow("dispatch release.yml on main with finalize_version=");
 
   expect(attempts).toBe(3);
   expect(now).toBe(25);
