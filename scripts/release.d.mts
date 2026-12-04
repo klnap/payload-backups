@@ -26,3 +26,4 @@ export function auditSignatures(
   execAudit: () => Promise<{ ok: boolean; output: string }>,
   options?: { attempts?: number; sleep?: (ms: number) => Promise<void> },
 ): Promise<number>;
+export function ownPackageVerified(output: string): boolean;

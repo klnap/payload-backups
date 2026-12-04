@@ -119,6 +119,55 @@ export async function auditSignatures(
   }
 }
 
+/** `npm audit signatures` on a tree holding only our package must report one verified signature and one verified attestation. */
+export const ownPackageVerified = (output) =>
+  /\b1 package has a verified registry signature/.test(output) &&
+  /\b1 package has a verified attestation/.test(output);
+
+/**
+ * Cryptographic check of our own package: npm verifies the registry signature and the Sigstore
+ * provenance bundle. Dependencies are pruned from the tree so a third-party registry error
+ * cannot affect this result. Only transient failures are retried.
+ */
+async function verifyOwnSignatures(spec) {
+  const fs = await import("node:fs/promises");
+  const dir = await fs.mkdtemp(`${process.env.RUNNER_TEMP ?? "/tmp"}/own-audit-`);
+  await run("npm", ["init", "-y"], { cwd: dir });
+  await run(
+    "npm",
+    ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", spec],
+    { cwd: dir },
+  );
+  const nodeModules = `${dir}/node_modules`;
+  const own = spec.slice(0, spec.lastIndexOf("@"));
+  const keep = new Set([own.split("/")[0], ".package-lock.json"]);
+  for (const entry of await fs.readdir(nodeModules)) {
+    if (!keep.has(entry)) await fs.rm(`${nodeModules}/${entry}`, { recursive: true, force: true });
+  }
+  if (own.startsWith("@")) {
+    for (const entry of await fs.readdir(`${nodeModules}/${own.split("/")[0]}`)) {
+      if (entry !== own.split("/")[1])
+        await fs.rm(`${nodeModules}/${own.split("/")[0]}/${entry}`, {
+          recursive: true,
+          force: true,
+        });
+    }
+  }
+  await fs.rm(`${dir}/package-lock.json`, { force: true });
+  let output = "";
+  await auditSignatures(async () => {
+    try {
+      const { stdout, stderr } = await run("npm", ["audit", "signatures"], { cwd: dir });
+      output = stdout + stderr;
+      return { ok: true, output };
+    } catch (error) {
+      return { ok: false, output: `${error.stdout ?? ""}${error.stderr ?? ""}` };
+    }
+  });
+  if (!ownPackageVerified(output))
+    throw new Error(`Own package ${spec} lacks a verified signature or attestation:\n${output}`);
+}
+
 const ghCli = (repo) => ({
   async get(path) {
     try {
@@ -163,8 +212,9 @@ async function main() {
       sourceSha,
       repository: `https://github.com/${repo}`,
     });
+    await verifyOwnSignatures(`${pkg.name}@${version}`);
     console.log(
-      `Verified ${pkg.name}@${version}: integrity, latest tag, provenance subject and source commit.`,
+      `Verified ${pkg.name}@${version}: integrity, latest tag, provenance subject and source commit, registry signature and Sigstore attestation.`,
     );
     if (command === "finalize") {
       console.log(await finalizeRelease({ tag: `v${version}`, sourceSha }, ghCli(repo)));

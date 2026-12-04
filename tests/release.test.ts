@@ -3,6 +3,7 @@ import {
   auditSignatures,
   finalizeRelease,
   isTransientAuditFailure,
+  ownPackageVerified,
   verifyPublished,
 } from "../scripts/release.mjs";
 
@@ -162,5 +163,21 @@ describe("auditSignatures", () => {
       ),
     ).rejects.toThrow(/attempt 3/);
     expect(calls).toBe(3);
+  });
+});
+
+describe("ownPackageVerified", () => {
+  test("accepts one verified signature and attestation", () => {
+    expect(
+      ownPackageVerified(
+        "audited 1 package\n\n1 package has a verified registry signature\n\n1 package has a verified attestation",
+      ),
+    ).toBe(true);
+  });
+  test("rejects a missing attestation", () => {
+    expect(ownPackageVerified("1 package has a verified registry signature")).toBe(false);
+  });
+  test("rejects invalid signatures", () => {
+    expect(ownPackageVerified("1 package has an invalid registry signature")).toBe(false);
   });
 });
