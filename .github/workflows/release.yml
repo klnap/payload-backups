@@ -411,4 +411,6 @@ jobs:
           node-version: 24.22.3
           package-manager-cache: false
 
+      - run: node scripts/await-registry.mjs
+
       - run: node scripts/release.mjs audit
