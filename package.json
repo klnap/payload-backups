@@ -38,6 +38,7 @@
   "bugs": {
     "url": "https://github.com/klnap/payload-backups/issues"
   },
+  "author": "klnap",
   "license": "MIT",
   "keywords": [
     "payload",

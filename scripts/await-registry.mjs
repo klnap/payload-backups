@@ -143,15 +143,10 @@ export async function awaitRegistry({
   throw new Error(
     `npm did not serve ${spec} and its attestations within ${Math.round(deadlineMs / 1000)}s ` +
       `after ${attempt} attempt(s). Last state: ${lastState}. ` +
-      `This run already published; do not publish again. First run: gh workflow run release.yml --ref main ` +
-      `-f verify_only=true -f verify_version=${version} -f verify_source_sha=${process.env.RELEASE_SOURCE_SHA ?? "<source-sha>"} ` +
-      `-f verify_tarball_sha512=${process.env.RELEASE_TARBALL_SHA512 ?? "<tarball-sha512>"}. ` +
-      "After that read-only check passes, inspect `v" +
-      version +
-      "` on origin. If absent, create and push an annotated tag at " +
-      `${process.env.RELEASE_SOURCE_SHA ?? "<source-sha>"} with \`git tag -a v${version} <source-sha> -m 'Release v${version}'\` and \`git push origin refs/tags/v${version}\`; ` +
-      `then create the GitHub Release only if absent with \`gh release create v${version} --verify-tag --generate-notes\`. ` +
-      "If either object already exists, verify its exact target/state; never force-update it or republish.",
+      `This run already published; do not publish again. Re-run the failed Release workflow job, or dispatch ` +
+      `release.yml on main with finalize_version=${version}, finalize_source_sha=${process.env.RELEASE_SOURCE_SHA ?? "<source-sha>"} ` +
+      `and finalize_tarball_sha512=${process.env.RELEASE_TARBALL_SHA512 ?? "<tarball-sha512>"}. ` +
+      "Finalization re-verifies the artifact and creates only a missing tag or Release.",
   );
 }
 
