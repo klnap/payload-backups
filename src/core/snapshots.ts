@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   postgresBackupDatabase,
@@ -55,6 +54,7 @@ import {
   selectRetention,
 } from "./retention.js";
 import { assertNamespace, type BackupStorageAdapter, BackupStorageError } from "./storage.js";
+import { withWorkDir } from "./workspace.js";
 
 const INCOMPLETE_GRACE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_LEASE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -183,40 +183,6 @@ const newSnapshotId = (now: Date): string => {
 const idCreatedAt = (id: string): number => {
   const [date, time] = id.slice(0, 20).split("T") as [string, string];
   return Date.parse(`${date}T${time.slice(0, 2)}:${time.slice(3, 5)}:${time.slice(6, 8)}Z`);
-};
-
-const WORK_DIR_PREFIX = "payload-backups-work-";
-/** A holder loses its lease after the lease TTL, so a work directory older than that has no live owner. */
-const STALE_WORK_MS = DEFAULT_LEASE_TTL_MS;
-
-/**
- * Removes work directories left by a killed process (SIGKILL skips `finally`), which can hold
- * plaintext dumps. Only this package's prefix, owned by the current uid, and older than STALE_WORK_MS.
- */
-const sweepStaleWorkDirs = async (): Promise<void> => {
-  const uid = process.getuid?.();
-  if (uid === undefined) return;
-  const root = tmpdir();
-  for (const entry of await readdir(root).catch(() => [] as string[])) {
-    if (!entry.startsWith(WORK_DIR_PREFIX)) continue;
-    const path = join(root, entry);
-    const info = await lstat(path).catch(() => undefined);
-    if (!info?.isDirectory() || info.uid !== uid || Date.now() - info.mtimeMs < STALE_WORK_MS) {
-      continue;
-    }
-    await rm(path, { recursive: true, force: true }).catch(() => undefined);
-  }
-};
-
-const withWorkDir = async <T>(fn: (dir: string) => Promise<T>): Promise<T> => {
-  await sweepStaleWorkDirs();
-  // mkdtemp creates the directory with mode 0700, so the files inside are private to this uid.
-  const dir = await mkdtemp(join(tmpdir(), WORK_DIR_PREFIX));
-  try {
-    return await fn(dir);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
 };
 
 /** A concurrent delete removes objects under a reader. That read reports not-found, never a raw storage error. */
