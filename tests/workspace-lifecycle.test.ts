@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BackupDatabaseAdapter } from "../src/core/database.js";
-import { restoreSnapshot, verifySnapshot } from "../src/core/snapshots.js";
-import { sweepAbandonedWorkDirs, withWorkDir } from "../src/core/workspace.js";
+import { createSnapshot, restoreSnapshot, verifySnapshot } from "../src/core/snapshots.js";
+import { pidNamespace, sweepAbandonedWorkDirs, withWorkDir } from "../src/core/workspace.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
+import { generateIdentity } from "./support/age-keys.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 import { snapshotIdAt, writeSyntheticSnapshot } from "./support/synthetic.js";
 
 const PREFIX = "payload-backups-work-";
@@ -35,6 +37,10 @@ const backdate = async () => {
     await utimes(join(process.env.TMPDIR as string, name), LONG_AGO, LONG_AGO);
   }
 };
+
+/** A work directory name as the package would give it, for an owner in `namespace`. */
+const workName = async (pid: number, tag: string, namespace?: string) =>
+  `${PREFIX}${namespace ?? (await pidNamespace())}-${pid}-${tag}`;
 
 /** A pid that belonged to a process that has exited. */
 const deadPid = () => {
@@ -105,7 +111,7 @@ test("an old-looking workspace of an active restore survives another operation's
 
 test("a workspace owned by a dead process is reclaimed", async () => {
   const { storage, id } = await seed("workspace/abandoned");
-  const dead = join(process.env.TMPDIR as string, `${PREFIX}${deadPid()}-abc123`);
+  const dead = join(process.env.TMPDIR as string, await workName(deadPid(), "abc123"));
   await mkdir(dead, { mode: 0o700 });
   await writeFile(join(dead, "database.dump"), "plaintext");
   await utimes(dead, LONG_AGO, LONG_AGO);
@@ -118,14 +124,122 @@ test("a workspace owned by a dead process is reclaimed", async () => {
 test("a recent dead-owner workspace and an unattributed workspace are kept", async () => {
   const { storage, id } = await seed("workspace/uncertain");
   const tmp = process.env.TMPDIR as string;
-  const recent = `${PREFIX}${deadPid()}-recent1`;
+  const recent = await workName(deadPid(), "recent1");
   const unattributed = `${PREFIX}legacy`;
-  for (const name of [recent, unattributed]) await mkdir(join(tmp, name), { mode: 0o700 });
-  await utimes(join(tmp, unattributed), LONG_AGO, LONG_AGO);
+  const oldNamePid = `${PREFIX}${deadPid()}-pidonly`;
+  // Old, dead pid, but recorded in another PID namespace: the pid check proves nothing there.
+  const foreign = await workName(deadPid(), "foreign", "1");
+  // Old, but pid 1 exists (EPERM or success, never ESRCH): inspection cannot prove it gone.
+  const uninspectable = await workName(1, "pidone");
+  const old = [unattributed, oldNamePid, foreign, uninspectable];
+  for (const name of [recent, ...old]) await mkdir(join(tmp, name), { mode: 0o700 });
+  for (const name of old) await utimes(join(tmp, name), LONG_AGO, LONG_AGO);
 
   await verifySnapshot({ storage, databaseAdapter: noopAdapter }, id);
 
-  expect((await workDirs()).sort()).toEqual([unattributed, recent].sort());
+  expect((await workDirs()).sort()).toEqual([recent, ...old].sort());
+});
+
+test("independent live processes keep their workspaces; a killed one's is reclaimed", async () => {
+  const { storage, id } = await seed("workspace/processes");
+  const spawnOwner = async () => {
+    const child = Bun.spawn(
+      [process.execPath, join(import.meta.dir, "support/workspace-child.ts")],
+      {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "inherit",
+        env: process.env,
+      },
+    );
+    const reader = child.stdout.getReader();
+    const { value } = await reader.read();
+    return { child, dir: new TextDecoder().decode(value).trim() };
+  };
+  const live = await spawnOwner();
+  const doomed = await spawnOwner();
+  try {
+    expect(live.dir).not.toBe(doomed.dir);
+    doomed.child.kill("SIGKILL");
+    await doomed.child.exited;
+    await backdate();
+
+    await verifySnapshot({ storage, databaseAdapter: noopAdapter }, id);
+
+    expect((await stat(join(live.dir, "database.dump"))).size).toBe(9);
+    await expect(stat(doomed.dir)).rejects.toMatchObject({ code: "ENOENT" });
+
+    live.child.stdin.write("done\n");
+    await live.child.stdin.end();
+    expect(await live.child.exited).toBe(0);
+    expect(await workDirs()).toEqual([]);
+  } finally {
+    live.child.kill("SIGKILL");
+    doomed.child.kill("SIGKILL");
+  }
+});
+
+test("a failed or successful backup removes its workspace", async () => {
+  const storage = createFilesystemStorage(join(root, "storage"), "workspace/create");
+  const dumped: string[] = [];
+  let fail = true;
+  const databaseAdapter: BackupDatabaseAdapter = {
+    ...noopAdapter,
+    async dump(_source, file) {
+      dumped.push(file);
+      await writeFile(file, "plaintext dump");
+      if (fail) throw new Error("dump failed");
+      return {
+        engine: "postgres",
+        format: "pg-custom",
+        consistency: "transaction-snapshot",
+        toolVersion: "synthetic",
+        serverVersion: "synthetic",
+      };
+    },
+  };
+  const ctx = { storage, databaseAdapter };
+
+  await expect(createSnapshot(ctx, { connectionString: "unused" })).rejects.toThrow("dump failed");
+  expect(await workDirs()).toEqual([]);
+  fail = false;
+  await createSnapshot(ctx, { connectionString: "unused" });
+
+  expect(dumped).toHaveLength(2);
+  expect(await workDirs()).toEqual([]);
+});
+
+const encrypted = suiteWith(missingPrerequisites(["age", "age-keygen"]));
+encrypted("encrypted backup workflow", () => {
+  test("a backup and restore leave no plaintext workspace behind", async () => {
+    const { identity, recipient } = await generateIdentity(root, "workspace");
+    const storage = createFilesystemStorage(join(root, "storage"), "workspace/encrypted");
+    let restored = "";
+    const databaseAdapter: BackupDatabaseAdapter = {
+      ...noopAdapter,
+      async dump(_source, file) {
+        await writeFile(file, "plaintext dump");
+        return {
+          engine: "postgres",
+          format: "pg-custom",
+          consistency: "transaction-snapshot",
+          toolVersion: "synthetic",
+          serverVersion: "synthetic",
+        };
+      },
+      async restore(_target, file) {
+        restored = await readFile(file, "utf8");
+      },
+    };
+    const ctx = { storage, databaseAdapter, encryption: { recipients: [recipient] } };
+
+    const { snapshotId } = await createSnapshot(ctx, { connectionString: "unused" });
+    expect(await workDirs()).toEqual([]);
+    await restoreSnapshot(ctx, snapshotId, { connectionString: "unused" }, { identity });
+
+    expect(restored).toBe("plaintext dump");
+    expect(await workDirs()).toEqual([]);
+  });
 });
 
 test("workspaces are private, concurrent, and removed after success and failure", async () => {
