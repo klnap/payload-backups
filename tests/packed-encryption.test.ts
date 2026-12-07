@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { SETUP_BUDGET_MS, setupExec } from "./support/setup-exec.js";
 import { generateIdentity, type TestIdentity } from "./support/age-keys.js";
 import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
@@ -342,18 +343,18 @@ suite("packed package: encryption through the public API and installed CLI", () 
   };
 
   beforeAll(async () => {
+    const budget = AbortSignal.timeout(SETUP_BUDGET_MS);
     tmp = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "pb-packed-enc-"));
     let tarball: string;
     if (process.env.PAYLOAD_BACKUPS_TEST_TARBALL) {
       tarball = resolve(process.env.PAYLOAD_BACKUPS_TEST_TARBALL);
     } else {
-      await run("bun", ["run", "build"], { cwd: REPO, env: ENV, timeout: 600_000 });
+      await setupExec(budget, "bun", ["run", "build"], { cwd: REPO, env: ENV });
       const pack = join(tmp, "pack");
       await mkdir(pack);
-      await run("bun", ["pm", "pack", "--destination", pack], {
+      await setupExec(budget, "bun", ["pm", "pack", "--destination", pack], {
         cwd: REPO,
         env: ENV,
-        timeout: 600_000,
       });
       tarball = join(pack, (await readdir(pack)).find((name) => name.endsWith(".tgz")) ?? "");
     }
@@ -364,10 +365,11 @@ suite("packed package: encryption through the public API and installed CLI", () 
       join(consumer, "package.json"),
       '{"name":"consumer","private":true,"type":"module"}\n',
     );
-    await run(
+    await setupExec(
+      budget,
       "npm",
       ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", tarball],
-      { cwd: consumer, env: ENV, timeout: 900_000 },
+      { cwd: consumer, env: ENV },
     );
     await symlink(
       join(REPO, "node_modules/payload"),
