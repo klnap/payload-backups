@@ -58,7 +58,8 @@ export const libpqEnvironment = (connectionString: string): Record<string, strin
     );
   }
   const env: Record<string, string> = {};
-  if (url.hostname) env.PGHOST = decodeURIComponent(url.hostname);
+  // A URL keeps IPv6 hosts in brackets, but libpq resolves a bare address and fails on "[::1]".
+  if (url.hostname) env.PGHOST = decodeURIComponent(url.hostname).replace(/^\[(.*)\]$/, "$1");
   if (url.port) env.PGPORT = url.port;
   if (url.username) env.PGUSER = decodeURIComponent(url.username);
   if (url.password) env.PGPASSWORD = decodeURIComponent(url.password);
@@ -82,7 +83,9 @@ export const libpqEnvironment = (connectionString: string): Record<string, strin
 /** Identifies the database without exposing credentials, for logs and manifests. */
 export const redactedTarget = (connectionString: string): string => {
   const env = libpqEnvironment(connectionString);
-  return `${env.PGHOST ?? "localhost"}:${env.PGPORT ?? "5432"}/${env.PGDATABASE ?? ""}`;
+  const host = env.PGHOST ?? "localhost";
+  // Bracket IPv6 so the port colon stays unambiguous.
+  return `${host.includes(":") ? `[${host}]` : host}:${env.PGPORT ?? "5432"}/${env.PGDATABASE ?? ""}`;
 };
 
 const exec = async (
