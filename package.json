@@ -1,6 +1,6 @@
 {
   "name": "@klnap/payload-backups",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Headless PostgreSQL backups for Payload CMS with independent execution, configurable retention, integrity verification, encryption, and disaster recovery.",
   "type": "module",
   "private": false,
