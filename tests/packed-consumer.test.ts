@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { SETUP_BUDGET_MS, setupExec } from "./support/setup-exec.js";
 
 // Packed-artifact consumer check: packs this package, installs the tarball into a fresh Node ESM
 // consumer, and compares the runtime exports of every public entry with the expected list. Then the
@@ -69,14 +70,17 @@ const exec = (file: string, args: string[], cwd: string) =>
   run(file, args, { cwd, env: ENV, timeout: 600_000, maxBuffer: 16 * 1024 * 1024 });
 
 beforeAll(async () => {
+  const budget = AbortSignal.timeout(SETUP_BUDGET_MS);
+  const step = (file: string, args: string[], cwd: string) =>
+    setupExec(budget, file, args, { cwd, env: ENV });
   tmp = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "pb-packed-consumer-"));
   if (process.env.PAYLOAD_BACKUPS_TEST_TARBALL) {
     tarball = resolve(process.env.PAYLOAD_BACKUPS_TEST_TARBALL);
   } else {
-    await exec("bun", ["run", "build"], REPO);
+    await step("bun", ["run", "build"], REPO);
     const pack = join(tmp, "pack");
     await mkdir(pack);
-    await exec("bun", ["pm", "pack", "--destination", pack], REPO);
+    await step("bun", ["pm", "pack", "--destination", pack], REPO);
     tarball = join(pack, (await readdir(pack)).find((name) => name.endsWith(".tgz")) ?? "");
   }
   app = join(tmp, "consumer");
@@ -85,7 +89,7 @@ beforeAll(async () => {
     join(app, "package.json"),
     '{"name":"consumer","private":true,"type":"module"}\n',
   );
-  await exec(
+  await step(
     "npm",
     ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", tarball],
     app,
