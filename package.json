@@ -42,13 +42,18 @@
   "license": "MIT",
   "keywords": [
     "payload",
+    "payloadcms",
+    "payload-plugin",
     "payload-cms",
-    "plugin",
     "backup",
     "backups",
-    "disaster-recovery",
+    "postgresql",
     "postgres",
-    "cloudflare-r2"
+    "cloudflare-r2",
+    "disaster-recovery",
+    "encryption",
+    "retention",
+    "typescript"
   ],
   "publishConfig": {
     "access": "public",
