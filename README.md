@@ -2,7 +2,7 @@
 
 Headless PostgreSQL backups for Payload CMS, with independent execution, configurable retention, integrity verification, encryption, and disaster recovery.
 
-> This package is currently in active development. Its API may change before 1.0.0. Pin an exact version and review the changelog before upgrading.
+> **Maintenance status:** Feature development is complete. The API may change before 1.0.0. Pin an exact version and review the changelog before upgrading.
 
 See the [changelog](CHANGELOG.md) for the release history and breaking changes.
 

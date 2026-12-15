@@ -1,14 +1,12 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, expect, test } from "bun:test";
 import { listPostgresArchive } from "../src/adapters/database/postgres.js";
-import { recipientFingerprint } from "../src/encryption/age.js";
 import { readState } from "../src/core/coordination.js";
-import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 import {
   createSnapshot,
   listSnapshots,
@@ -17,8 +15,10 @@ import {
   SnapshotError,
   verifySnapshot,
 } from "../src/core/snapshots.js";
+import { recipientFingerprint } from "../src/encryption/age.js";
 import { createFilesystemStorage } from "../src/storage/filesystem.js";
 import { ageSupportsPostQuantum, generateIdentity, type TestIdentity } from "./support/age-keys.js";
+import { missingPrerequisites, suiteWith } from "./support/prerequisites.js";
 
 const run = promisify(execFile);
 const ADMIN_URL = process.env.PAYLOAD_BACKUPS_TEST_POSTGRES_URL;
@@ -323,10 +323,15 @@ suite("encrypted snapshots against a real PostgreSQL database", () => {
       source,
       "create table big as select md5(i::text) || md5((i + 1)::text) as v from generate_series(1, 3000000) as i",
     );
-    const child = spawn(process.execPath, [CHILD, root, NAMESPACE, source, first.recipient], {
-      env: process.env,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
+    // The interrupted lease and the next simulated day must use the same clock.
+    const child = spawn(
+      process.execPath,
+      [CHILD, root, NAMESPACE, source, first.recipient, String(clock)],
+      {
+        env: process.env,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
     const ageEncrypting = await new Promise<number>((resolve, reject) => {
       const deadline = Date.now() + 60_000;
       const poll = async () => {
