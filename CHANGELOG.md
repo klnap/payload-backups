@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3
+
+### Patch Changes
+
+- 01fe88d: Clarify maintenance status, retain the pre-1.0 upgrade warning and add PostgreSQL, retention and encryption keywords.
+
 ## 0.4.2
 
 ### Patch Changes
